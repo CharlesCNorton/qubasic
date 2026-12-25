@@ -14,7 +14,7 @@ import unittest
 import numpy as np
 
 from qubasic_core.editing import ProgramMgmtMixin
-from qubasic_core.terminal import QBasicTerminal
+from qubasic_core.terminal import QubasicTerminal
 
 
 def _has(*mods):
@@ -28,7 +28,7 @@ def _has(*mods):
 
 def run_script(lines, seed=42):
     """Feed lines through the CLI's loader; return (terminal, output)."""
-    t = QBasicTerminal()
+    t = QubasicTerminal()
     t._seed = seed
     np.random.seed(seed)
     buf = io.StringIO()

@@ -40,10 +40,6 @@ CHUNK_BYTES = 1 << 26        # scratch for chunked in-place numpy updates (64 Mi
 AER_FACTOR = 1.04
 HEADROOM = 0.85              # fraction of available memory one run may claim
 
-# Methods whose memory is set by register width; the others (stabilizer,
-# matrix_product_state, extended_stabilizer) scale with structure instead.
-WIDTH_BOUND = ('statevector', 'automatic', 'density_matrix', 'unitary', 'superop')
-
 GB = 1e9
 LIMIT_ENV = 'QUBASIC_MEMORY_LIMIT'
 
@@ -253,7 +249,7 @@ _MAT_ID   = np.eye(2, dtype=complex)
 _MAT_CX   = np.array([[1,0,0,0],[0,1,0,0],[0,0,0,1],[0,0,1,0]], dtype=complex)
 _MAT_CZ   = np.diag([1, 1, 1, -1]).astype(complex)
 _MAT_SWAP = np.array([[1,0,0,0],[0,0,1,0],[0,1,0,0],[0,0,0,1]], dtype=complex)
-_MAT_DCX  = np.array([[1,0,0,0],[0,0,0,1],[0,1,0,0],[0,0,1,0]], dtype=complex)
+_MAT_DCX  = np.array([[1,0,0,0],[0,0,1,0],[0,0,0,1],[0,1,0,0]], dtype=complex)
 _MAT_ISWAP = np.array([[1,0,0,0],[0,0,1j,0],[0,1j,0,0],[0,0,0,1]], dtype=complex)
 _MAT_SXDG = _MAT_SX.conj().T
 _MAT_CS   = np.diag([1, 1, 1, 1j]).astype(complex)
@@ -946,13 +942,40 @@ def n_qubits_of(sv: np.ndarray) -> int:
     return n
 
 
+def is_mixed(state: np.ndarray) -> bool:
+    """Whether a state is given as a density matrix (else a statevector)."""
+    shape = np.shape(state)
+    return len(shape) == 2 and shape[0] == shape[1] > 1
+
+
+def populations(state: np.ndarray) -> np.ndarray:
+    """The probability of each basis state in a statevector or a density matrix."""
+    if is_mixed(state):
+        return np.clip(np.real(np.diagonal(state)), 0.0, None)
+    flat = _flat(state)
+    return flat.real ** 2 + flat.imag ** 2
+
+
+def pauli_value(rho: np.ndarray, paulis: str, qubits: Sequence[int]) -> float:
+    """<P> on a density matrix, the letters of `paulis` acting on `qubits`."""
+    acting = [(p, q) for p, q in zip(paulis, qubits) if p != 'I']
+    if not acting:
+        return float(np.real(np.trace(rho)))
+    op = np.eye(1)
+    for p, _ in acting:
+        op = np.kron(op, _PAULI_1Q[p])
+    return float(np.real(np.sum(subsystem_rdm(rho, [q for _, q in acting]).T * op)))
+
+
 def subsystem_rdm(sv: np.ndarray, qubits: list[int], n: int | None = None) -> np.ndarray:
-    """Reduced density matrix of `qubits` (traces out the rest).
+    """Reduced density matrix of `qubits` of a statevector or a density
+    matrix (traces out the rest).
 
     The row index is MSB-first over `qubits` (qubits[0] is its most
     significant bit). Size 2^k x 2^k for k = len(qubits).
     """
-    flat = _flat(sv)
+    mixed = is_mixed(sv)
+    flat = np.asarray(sv)[0] if mixed else _flat(sv)
     n = n_qubits_of(flat) if n is None else n
     k = len(qubits)
     if len(set(qubits)) != k:
@@ -960,8 +983,13 @@ def subsystem_rdm(sv: np.ndarray, qubits: list[int], n: int | None = None) -> np
     for q in qubits:
         if q < 0 or q >= n:
             raise ValueError(f"qubit {q} out of range (0-{n - 1})")
-    psi = flat.reshape([2] * n)
     axes = [n - 1 - q for q in qubits]
+    if mixed:
+        order = axes + [a for a in range(n) if a not in axes]
+        t = np.asarray(sv).reshape([2] * (2 * n)).transpose(order + [n + a for a in order])
+        t = t.reshape(1 << k, 1 << (n - k), 1 << k, 1 << (n - k))
+        return np.asarray(np.einsum('ajbj->ab', t), dtype=complex)
+    psi = flat.reshape([2] * n)
     rho = np.zeros((1 << k, 1 << k), dtype=complex)
     for block in _blocks(psi, n, keep=tuple(axes)):
         m = np.moveaxis(block, axes, list(range(k))).reshape(1 << k, -1)
@@ -992,6 +1020,10 @@ def entropy_bits(eigs: np.ndarray) -> float:
 # Above this many qubits on the smaller side of a cut, the reduced density
 # matrix (4^k complex numbers) is refused rather than allocated.
 MAX_CUT_QUBITS = 13
+
+
+_PAULI_1Q = {'X': np.array([[0, 1], [1, 0]], dtype=complex), 'Y': np.array([[0, -1j], [1j, 0]]),
+             'Z': np.array([[1, 0], [0, -1]], dtype=complex)}
 
 
 def schmidt_probs(sv: np.ndarray, part_a: list[int], n: int | None = None) -> np.ndarray:
@@ -1222,12 +1254,6 @@ class QiskitBackend:
 
     def measure(self, qubit: int, classical_bit: Any) -> None:
         self._qc.measure(qubit, classical_bit)
-
-    def add_classical_register(self, name: str, size: int = 1) -> Any:
-        from qiskit.circuit import ClassicalRegister
-        cr = ClassicalRegister(size, name)
-        self._qc.add_register(cr)
-        return cr
 
     def h(self, qubit: int) -> None:
         self._qc.h(qubit)

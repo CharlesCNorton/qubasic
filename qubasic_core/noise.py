@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
@@ -199,6 +201,35 @@ def delay_us(op: Any) -> float:
     return float(op.duration) * _US[op.unit]
 
 
+def on_clock(qc: QuantumCircuit, target: Any) -> QuantumCircuit:
+    """qc with each DELAY the nearest wait the device can make: a multiple of
+    its clock cycle and of the alignment its controls keep."""
+    from qiskit.circuit import Delay
+    step = (target.dt or 0) * 1e6 * math.lcm(target.acquire_alignment, target.pulse_alignment)
+    if not step:
+        return qc
+    out = qc.copy_empty_like()
+    for inst in qc.data:
+        op = inst.operation
+        if op.name == 'delay' and op.unit in _US:
+            op = Delay(round(delay_us(op) / step) * step, 'us')
+        elif getattr(op, 'blocks', ()):
+            op = op.replace_blocks([on_clock(block, target) for block in op.blocks])
+        out.append(op, inst.qubits, inst.clbits)
+    return out
+
+
+def for_qubits(model: NoiseModel, used: set[int]) -> NoiseModel:
+    """The model with the errors of these qubits alone, for a run that uses no
+    other: a device's model holds every qubit's, and Aer prepares all it is
+    given for each run."""
+    small = copy.copy(model)
+    small._local_quantum_errors = {name: {q: err for q, err in per.items() if used.issuperset(q)}
+                                   for name, per in model._local_quantum_errors.items()}
+    small._local_readout_errors = {q: err for q, err in model._local_readout_errors.items() if used.issuperset(q)}
+    return small
+
+
 def defect_kraus(d: Defect, us: float) -> list[np.ndarray]:
     """Kraus operators of the exact channel on [qubit, defect] over `us`
     microseconds of idling, the qubit the low bit."""
@@ -312,17 +343,10 @@ class NoiseMixin(SimulationHost):
             self._noise_info()
             return
         if not arg or arg.upper() == 'OFF':
-            self.noise.model = None
-            self.noise.depol_p = 0.0
-            self.noise.locc_type = 'none'
-            self.noise.locc_param = 0.0
-            self.noise.spec = None
             self.noise.defects = ()
-            self.noise.idle = None
+            self.noise.per_qubit.clear()
             self._device_spec = None
-            if self.locc is not None:
-                self.locc.noise_param = 0.0
-                self.locc.noise_type = 'none'
+            self._use_noise(NoiseChannel())
             self.io.writeln("NOISE OFF")
             return
         m = re.match(r'DEFECT\b\s*(.*)$', arg, re.IGNORECASE)
@@ -364,24 +388,23 @@ class NoiseMixin(SimulationHost):
             for extra in readout[1:]:
                 total = total @ extra
             nm.add_all_qubit_readout_error(ReadoutError(total), warnings=False)
-        self.noise.model = nm
-        self.noise.spec = '; '.join(components)
-        self.noise.idle = None
-        self._device_spec = None
-        self._circuit_cache_key = None
-        self.noise.depol_p = next((float(p[0]) if p else 0.01
-                                    for k, p in kinds if k == 'depolarizing'), 0.0)
+        channel = NoiseChannel(nm, '; '.join(components), next(
+            (float(p[0]) if p else 0.01 for k, p in kinds if k == 'depolarizing'), 0.0))
         if len(kinds) == 1 and kinds[0][0] in _LOCC_TYPES:
-            self.noise.locc_type = kinds[0][0]
-            self.noise.locc_param = float(kinds[0][1][0]) if kinds[0][1] else 0.01
-        else:
-            self.noise.locc_type = 'none'
-            self.noise.locc_param = 0.0
-        if self.locc is not None:
-            self.locc.noise_type = self.noise.locc_type
-            self.locc.noise_param = self.noise.locc_param
+            channel = channel._replace(locc_type=kinds[0][0],
+                                       locc_param=float(kinds[0][1][0]) if kinds[0][1] else 0.01)
+        self._device_spec = None
+        self._use_noise(channel)
         for line in lines:
             self.io.writeln(f"NOISE {line}")
+
+    def _use_noise(self, channel: NoiseChannel) -> None:
+        """Make a channel the active noise, on the LOCC engine too, in place
+        of everything the last one set."""
+        self.noise.use(channel)
+        self._circuit_cache_key = None
+        if self.locc is not None:
+            self.locc.noise_type, self.locc.noise_param = channel.locc_type, channel.locc_param
 
     def _noise_defect(self, args: str) -> None:
         """NOISE DEFECT q kHz tau_us [p] | NOISE DEFECT OFF | NOISE DEFECT."""
@@ -443,16 +466,19 @@ class NoiseMixin(SimulationHost):
 #
 # MITIGATE READOUT calibrates each qubit's readout under the active noise
 # model (prepare all |0>, then all |1>, and measure: P(1|0) and P(0|1) per
-# qubit). While it is on, every RUN with MEASURE also shows the histogram
-# with that readout error inverted (the tensor product of the per-qubit
-# inverse matrices applied to the measured distribution, then projected back
-# onto probabilities), and keeps it as `last_mitigated`.
+# qubit). The qubits are the device's: a run is corrected with the errors of
+# those its bits were read from, wherever routing left them, and one not yet
+# calibrated is calibrated then. While it is on, every RUN with MEASURE also
+# shows the histogram with that readout error inverted (the tensor product of
+# the per-qubit inverse matrices applied to the measured distribution, then
+# projected back onto probabilities), and keeps it as `last_mitigated`.
 #
 # ZNE measures an observable on the program's circuit (which must end in its
 # final MEASURE, or have none, with no mid-circuit measurement) with the noise
-# amplified by gate folding: at odd scale lambda every gate g becomes
-# g (g^dagger g)^((lambda - 1) / 2), so the circuit is the same operation with
-# lambda times the gate noise. The noisy values are extrapolated to lambda = 0
+# amplified by gate folding: at odd scale lambda every gate g the device model
+# runs becomes g (g^dagger g)^((lambda - 1) / 2), so the circuit is the same
+# operation with lambda times the gate noise, and every DELAY lambda times as
+# long. The noisy values are extrapolated to lambda = 0
 # (a straight line by default; QUADRATIC, RICHARDSON through every point, or
 # an exponential decay) and printed beside the noiseless value.
 # ---------------------------------------------------------------------------
@@ -477,21 +503,41 @@ def correct_readout(counts: dict[str, int], errors: list[tuple[float, float]]) -
     return {format(i, f'0{n}b'): float(v) for i, v in enumerate(q_vec) if v > 1e-12}
 
 
-def readout_circuits(n: int) -> list[QuantumCircuit]:
-    """The two calibration circuits: every qubit measured from |0>, then from |1>."""
-    from qiskit import QuantumCircuit
+CALIBRATIONS = ('calib0', 'calib1')        # the registers the two calibration circuits measure into
+
+
+def readout_circuits(wires: Sequence[int]) -> list[QuantumCircuit]:
+    """The two calibration circuits of device qubits `wires`, each measured
+    into the bit of its place in the list: from |0>, then from |1>."""
+    from qiskit import ClassicalRegister, QuantumCircuit
     out = []
-    for prep in (0, 1):
-        qc = QuantumCircuit(n)
+    for prep, name in enumerate(CALIBRATIONS):
+        qc = QuantumCircuit(max(wires) + 1)
         if prep:
-            qc.x(range(n))
-        qc.measure_all()
+            qc.x(wires)
+        qc.barrier(wires)
+        bits = ClassicalRegister(len(wires), name)
+        qc.add_register(bits)
+        qc.measure(wires, bits)
         out.append(qc)
     return out
 
 
+def measured_qubits(qc: QuantumCircuit) -> list[int]:
+    """The qubit behind each bit of the register a program's histogram is read
+    from ('sub' or 'meas'), in the circuit's own numbering: the device's once
+    it is transpiled."""
+    final = next((r for r in reversed(qc.cregs) if r.name in ('sub', 'meas')), None)
+    place = {bit: i for i, bit in enumerate(final or ())}
+    wires = [0] * len(place)
+    for inst in qc.data:
+        if inst.operation.name == 'measure' and inst.clbits[0] in place:
+            wires[place[inst.clbits[0]]] = qc.find_bit(inst.qubits[0]).index
+    return wires
+
+
 def readout_errors(from0: dict[str, int], from1: dict[str, int], n: int) -> list[tuple[float, float]]:
-    """Each qubit's (P(1|0), P(0|1)) from the counts of readout_circuits(n)."""
+    """Each qubit's (P(1|0), P(0|1)) from the counts of readout_circuits."""
     marginals = []
     for counts in (from0, from1):
         shots = sum(counts.values())
@@ -512,22 +558,37 @@ def readout_errors(from0: dict[str, int], from1: dict[str, int], n: int) -> list
 
 
 def fold_circuit(qc: QuantumCircuit, scale: int) -> QuantumCircuit:
-    """qc with every gate g replaced by g (g^dagger g)^((scale - 1) / 2)."""
+    """qc with every gate g replaced by g (g^dagger g)^((scale - 1) / 2); a
+    DELAY repeats together with the mark of its defect."""
     if scale < 1 or scale % 2 == 0:
         raise ValueError(f"fold scales are odd integers, not {scale}")
     out = qc.copy_empty_like()
     k = (scale - 1) // 2
-    for inst in qc.data:
+    marks = {}                                   # a marked DELAY's place -> its mark
+    idle: dict[Any, int] = {}
+    for i, inst in enumerate(qc.data):
+        if inst.operation.name == 'delay':
+            idle[inst.qubits[0]] = i
+        elif (getattr(inst.operation, 'label', None) or '').startswith(DEFECT_MARK):
+            marks[idle[inst.qubits[0]]] = inst
+    for i, inst in enumerate(qc.data):
         op = inst.operation
         if op.name == 'barrier':
-            out.append(op, inst.qubits, inst.clbits)
+            if not (op.label or '').startswith(DEFECT_MARK):
+                out.append(op, inst.qubits, inst.clbits)
             continue
-        if op.name in ('measure', 'reset') or getattr(op, 'condition', None) is not None:
+        if op.name in ('measure', 'reset', 'if_else', 'kraus', 'quantum_channel', 'superop'):
             raise ValueError(f"ZNE folds gates only; the circuit has a {op.name}")
         out.append(op, inst.qubits, inst.clbits)
+        if op.name.startswith(('set_', 'initialize')):
+            continue                                       # a preparation is no gate to undo
+        if i in marks:
+            out.append(marks[i])
         for _ in range(k):
-            out.append(op.inverse(), inst.qubits, inst.clbits)
-            out.append(op, inst.qubits, inst.clbits)
+            for step in (op.inverse(), op):
+                out.append(step, inst.qubits, inst.clbits)
+                if i in marks:
+                    out.append(marks[i])
     return out
 
 
@@ -554,6 +615,18 @@ def extrapolate(scales: Sequence[float], values: Sequence[float], fit: str) -> f
     raise ValueError(f"FIT is LINEAR, QUADRATIC, RICHARDSON or EXP, not {fit}")
 
 
+class NoiseChannel(NamedTuple):
+    """What NOISE, DEVICE or LQUBITS sets as the active noise (the fields of
+    NoiseState of the same names)."""
+
+    model: NoiseModel | None = None
+    spec: str | None = None
+    depol_p: float = 0.0
+    locc_type: str = 'none'
+    locc_param: float = 0.0
+    idle: tuple[tuple[float, ...], tuple[float, ...]] | None = None
+
+
 @dataclass
 class NoiseState:
     """The active noise: the Aer model and the NOISE arguments that built it,
@@ -573,7 +646,25 @@ class NoiseState:
     # A device model's T1 and T2 per device qubit, in microseconds: how a
     # live run relaxes a qubit over a DELAY (Aer's runs use the model's pass).
     idle: tuple[tuple[float, ...], tuple[float, ...]] | None = None
-    readout: list[tuple[float, float]] | None = None                       # MITIGATE READOUT's calibration
+    readout: dict[int, tuple[float, float]] | None = None                  # MITIGATE READOUT's calibration by device qubit
+    readout_key: tuple | None = None                                       # the noise it was made under
+
+    def channel(self) -> NoiseChannel:
+        """The active noise, to bring back with use()."""
+        return NoiseChannel(*(getattr(self, name) for name in NoiseChannel._fields))
+
+    def use(self, channel: NoiseChannel) -> None:
+        """Make a channel the active noise, in place of everything the last
+        one set; defects, poked noise and the calibration stay."""
+        for name, value in channel._asdict().items():
+            setattr(self, name, value)
+
+    def key(self) -> tuple:
+        """What tells one active noise from another. str(NoiseModel) does not
+        vary with the channels' parameters, so the NOISE arguments, the model
+        itself and the poked noise stand for them."""
+        return (self.spec, id(self.model) if self.model is not None else None,
+                tuple(sorted(self.per_qubit.items())), self.defects)
 
 
 class MitigationMixin(SimulationHost):
@@ -589,7 +680,7 @@ class MitigationMixin(SimulationHost):
             if self.noise.readout is None:
                 self.io.writeln("MITIGATE READOUT OFF")
             else:
-                worst = max(max(e) for e in self.noise.readout)
+                worst = max((max(e) for e in self.noise.readout.values()), default=0.0)
                 self.io.writeln(f"MITIGATE READOUT ON ({len(self.noise.readout)} qubits, "
                                 f"worst flip probability {worst:.4f})")
             return
@@ -605,34 +696,41 @@ class MitigationMixin(SimulationHost):
         if n > MAX_MITIGATED_QUBITS:
             self.io.writeln(f"?MITIGATE READOUT corrects at most {MAX_MITIGATED_QUBITS} qubits")
             return
+        self.noise.readout = {}
         try:
-            self.noise.readout = self._calibrate_readout(n)
+            errors = self._readout_of(self._live_wires())
         except Exception as e:
+            self.noise.readout = None
             self.io.writeln(f"?MITIGATE ERROR: {e}")
             return
-        flips = ', '.join(f"q{q} {e0:.3f}/{e1:.3f}" for q, (e0, e1) in enumerate(self.noise.readout[:6]))
+        flips = ', '.join(f"q{q} {e0:.3f}/{e1:.3f}" for q, (e0, e1) in enumerate(errors[:6]))
         more = ' ...' if n > 6 else ''
         self.io.writeln(f"MITIGATE READOUT ON: P(1|0)/P(0|1) {flips}{more}")
 
-    def _calibrate_readout(self, n: int, shots: int = 4000) -> list[tuple[float, float]]:
-        from qiskit import transpile
-        from qiskit_aer import AerSimulator
-        backend = AerSimulator(noise_model=self.noise.model) if self.noise.model else AerSimulator()
-        from0, from1 = (backend.run(transpile(qc, backend), shots=shots, seed_simulator=self._seed)
-                        .result().get_counts() for qc in readout_circuits(n))
-        return readout_errors(from0, from1, n)
+    def _readout_of(self, wires: Sequence[int], shots: int = 4000) -> list[tuple[float, float]]:
+        """The readout errors of device qubits `wires` under the active noise,
+        calibrating those not calibrated since it was set."""
+        if self.noise.readout is None or self.noise.readout_key != self.noise.key():
+            self.noise.readout, self.noise.readout_key = {}, self.noise.key()
+        new = [w for w in dict.fromkeys(wires) if w not in self.noise.readout]
+        if new:
+            circuits = readout_circuits(new)
+            result = self._aer(circuits, shots, route=True, layout=range(circuits[0].num_qubits))
+            errors = readout_errors(result.get_counts(0), result.get_counts(1), len(new))
+            self.noise.readout.update(zip(new, errors))
+        return [self.noise.readout[w] for w in wires]
 
     def _mitigate_after_run(self) -> None:
         """Show the readout-corrected histogram of the run just finished."""
-        errors = self.noise.readout
-        if errors is None or not self.last_counts:
+        if self.noise.readout is None or not self.last_counts:
             return
-        key_len = len(next(iter(self.last_counts)).replace(' ', ''))
-        if key_len != len(errors):
-            self.io.writeln("  (readout mitigation skipped: recalibrate with MITIGATE READOUT ON "
-                            "after changing QUBITS)")
+        if len(self._measured_wires) > MAX_MITIGATED_QUBITS:
+            self.io.writeln(f"  (readout mitigation skipped: it corrects at most {MAX_MITIGATED_QUBITS} qubits)")
             return
-        self._show_mitigated(correct_readout(self.last_counts, errors))
+        try:
+            self._show_mitigated(correct_readout(self.last_counts, self._readout_of(self._measured_wires)))
+        except Exception as e:
+            self.io.writeln(f"  (readout not corrected: {e})")
 
     def _show_mitigated(self, dist: dict[str, float]) -> None:
         """Keep a readout-corrected distribution and print its top states."""
@@ -670,18 +768,18 @@ class MitigationMixin(SimulationHost):
             observable = self._zne_observable(text)
             if not self.program:
                 raise ValueError("no program to run")
-            qc, _ = self.build_circuit()
+            qc, _ = self._program_circuit()
             base = qc.remove_final_measurements(inplace=False)
             if base.num_qubits != observable.num_qubits:
                 if observable.num_qubits > base.num_qubits:
                     raise ValueError(f"the observable acts on {observable.num_qubits} qubits, "
                                      f"the program on {base.num_qubits}")
                 observable = _identity(base.num_qubits - observable.num_qubits).tensor(observable)
-            noisy = [self._noisy_expectation(fold_circuit(base, s), observable) for s in scales]
-            ideal = self._noisy_expectation(base, observable, noise=False)
+            noisy = [self._estimate(base, observable, scale=s) for s in scales]
+            ideal = self._estimate(base, observable, noise=False)
             estimate = extrapolate(scales, noisy, fit)
             self.io.writeln(f"\n  ZNE ({fit.lower()} fit) on {base.num_qubits} qubits, "
-                            f"{'noise model' if self.noise.model else 'no noise model'}:")
+                            f"{'noise model' if any(self.noise.key()) else 'no noise model'}:")
             for s, v in zip(scales, noisy):
                 self.io.writeln(f"    scale {s:<3} <O> = {v:+.6f}")
             self.io.writeln(f"    extrapolated  <O> = {estimate:+.6f}")
@@ -692,22 +790,6 @@ class MitigationMixin(SimulationHost):
             self.variables['_ZNE_IDEAL'] = ideal
         except Exception as e:
             self.io.writeln(f"?ZNE ERROR: {e}")
-
-    def _noisy_expectation(self, qc: QuantumCircuit, observable: SparsePauliOp, noise: bool = True) -> float:
-        from qiskit import transpile
-        from qiskit_aer import AerSimulator
-        model = self.noise.model if noise else None
-        circ = qc.copy()
-        circ.save_expectation_value(observable, list(range(circ.num_qubits)))
-        if model is not None and circ.num_qubits <= 12:
-            backend = AerSimulator(method='density_matrix', noise_model=model)
-            shots: Any = 1
-        else:
-            backend = AerSimulator(method='statevector', noise_model=model)
-            shots = 2000 if model is not None else 1
-        result = backend.run(transpile(circ, backend, optimization_level=0), shots=shots,
-                             seed_simulator=self._seed).result()
-        return float(np.real(result.data(0)['expectation_value']))
 
 
 def _identity(n: int) -> SparsePauliOp:

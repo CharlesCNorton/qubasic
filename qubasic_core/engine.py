@@ -107,7 +107,7 @@ class RunReport:
     bell: bool = False
 
 
-class QBasicError(Exception):
+class QubasicError(Exception):
     """Base for all QUBASIC errors."""
 
     def __init__(self, message: str, *, code: int = 0, line: int | None = None) -> None:
@@ -117,28 +117,51 @@ class QBasicError(Exception):
         super().__init__(message)
 
 
-class QBasicSyntaxError(QBasicError):
+class QubasicSyntaxError(QubasicError):
     """Parse-time or syntax error."""
 
 
-class QBasicRuntimeError(QBasicError):
+class QubasicRuntimeError(QubasicError):
     """Execution-time error."""
 
 
-class QBasicBuildError(QBasicError):
+class QubasicBuildError(QubasicError):
     """Circuit/program build error."""
 
 
-class QBasicRangeError(QBasicError):
+class QubasicRangeError(QubasicError):
     """Value out of range."""
 
 
-class QBasicIOError(QBasicError):
+class QubasicIOError(QubasicError):
     """File or I/O error."""
 
 
-class QBasicUndefinedError(QBasicError):
+class QubasicUndefinedError(QubasicError):
     """Reference to undefined name."""
+
+
+# The names these classes had before, for code that imports them.
+QBasicError = QubasicError
+QBasicSyntaxError = QubasicSyntaxError
+QBasicRuntimeError = QubasicRuntimeError
+QBasicBuildError = QubasicBuildError
+QBasicRangeError = QubasicRangeError
+QBasicIOError = QubasicIOError
+QBasicUndefinedError = QubasicUndefinedError
+
+
+class ProgramEnd(Exception):
+    """END or SYSTEM inside a FUNCTION: the program ends there."""
+
+
+class Transfer(Exception):
+    """Execution goes on at statement `ip` of the module, out of any FUNCTION
+    still running: RESUME line, from the handler of an error in one."""
+
+    def __init__(self, ip: int) -> None:
+        super().__init__(ip)
+        self.ip = ip
 
 
 class MidCircuitRead(ValueError):
@@ -161,13 +184,17 @@ class IOPort(Protocol):
 
 class NullIO:
     """Discards output and reads end-of-input: the IO of an inner run whose
-    output is not shown (COMPARE, PLOT, ANIMATE, MINIMIZE, STATS)."""
+    output is not shown (COMPARE, PLOT, ANIMATE, MINIMIZE, STATS). `error`
+    keeps the last ?... line, for the command to report."""
+
+    error: str | None = None
 
     def write(self, text: str) -> None:
         pass
 
     def writeln(self, text: str) -> None:
-        pass
+        if text.startswith('?'):
+            self.error = text[1:]
 
     def read_line(self, prompt: str) -> str:
         return ''
@@ -198,7 +225,7 @@ class StdIOPort:
 # TerminalProtocol names the state and methods an embedding or a front end
 # (the web REPL, the Jupyter kernel, qubasic_core.api) relies on, so
 # ``isinstance(obj, TerminalProtocol)`` tells whether an object can stand in
-# for a QBasicTerminal. The full contract between the mixins themselves, every
+# for a terminal. The full contract between the mixins themselves, every
 # shared attribute and method layer by layer, is the hosts in
 # qubasic_core/host.py, which mypy checks.
 # ---------------------------------------------------------------------------
@@ -244,15 +271,15 @@ class TerminalProtocol(Protocol):
     def _eval_condition(self, cond: str, run_vars: MutableMapping[str, Any]) -> bool: ...
     def _gate_info(self, name: str) -> tuple[int, int] | None: ...
     def _resolve_qubit(self, arg: str) -> int: ...
+    def _qubit_list(self, text: str) -> list[int]: ...
     def _expand_statement(self, stmt: str) -> list[str]: ...
-    def _tokenize_gate(self, stmt: str) -> list[str]: ...
     def _parse_syndrome(self, stmt: str, run_vars: MutableMapping[str, Any]) -> tuple[str, list[int], str] | None: ...
     def _split_colon_stmts(self, stmt: str) -> list[str]: ...
     def _print_statevector(self, sv: np.ndarray, n_qubits: int | None = None) -> None: ...
     def _print_bloch_single(self, sv: np.ndarray, qubit: int, n_qubits: int | None = None) -> None: ...
     def print_histogram(self, counts: dict[str, int]) -> None: ...
     def cmd_new(self, *, silent: bool = False) -> None: ...
-    def cmd_run(self) -> None: ...
+    def cmd_run(self, rest: str = '') -> None: ...
     def cmd_list(self, rest: str = '') -> None: ...
     def cmd_locc(self, rest: str) -> None: ...
     def process(self, line: str) -> None: ...
@@ -338,24 +365,27 @@ class ServicesMixin(CoreHost):
         """How many statements a run may execute: the configured limit
         (_max_iterations, POKE $D006) off a terminal and in agent mode, where
         nobody can interrupt a run, and no limit at an interactive terminal,
-        where Ctrl+C stops a program as it does in QBASIC."""
+        where Ctrl+C stops a program."""
         if self.agent_mode or not self._on_terminal():
             return self._max_iterations
         return sys.maxsize
 
     @contextmanager
-    def _silenced(self) -> Iterator[None]:
+    def _silenced(self) -> Iterator[NullIO]:
         """Run a block with its output discarded (the inner runs of COMPARE,
-        PLOT, ANIMATE, MINIMIZE, GRADIENT and STATS)."""
-        old, self.io = self.io, NullIO()
+        PLOT, ANIMATE, MINIMIZE, GRADIENT, SWEEP and STATS); the NullIO it
+        gives keeps the last error the block reported."""
+        old = self.io
+        quiet = self.io = NullIO()
         try:
-            yield
+            yield quiet
         finally:
             self.io = old
 
     @staticmethod
     def _sanitize_path(path: str) -> str:
-        """Path sanitization: reject null bytes, control characters, and traversal.
+        """Path sanitization: take the quotes off a quoted name, and reject
+        null bytes, control characters, and traversal.
 
         Blocks directory-traversal sequences (..) and absolute paths that
         escape the working directory.  For a local REPL the user already has
@@ -368,7 +398,9 @@ class ServicesMixin(CoreHost):
             raise ValueError("Path contains null bytes")
         if any(ord(c) < 32 for c in path):
             raise ValueError("Path contains control characters")
-        path = path.strip()
+        path = path.strip().strip('"').strip()
+        if not path:
+            raise ValueError("Empty path")
         # Reject traversal sequences — the primary injection vector
         normalized = os.path.normpath(path)
         if '..' in normalized.split(os.sep):

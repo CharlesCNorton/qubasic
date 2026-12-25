@@ -15,7 +15,7 @@ from qubasic_core.api import CaptureIO
 from qubasic_core.cli import run_script
 from qubasic_core.editing import ProgramMgmtMixin
 from qubasic_core.host import LAYERS as HOST_LAYERS
-from qubasic_core.terminal import QBasicTerminal
+from qubasic_core.terminal import QubasicTerminal
 
 # ---------------------------------------------------------------------------
 # Architecture: package layering, the layer hosts, command docstrings.
@@ -183,8 +183,8 @@ class TestHostContract(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        from qubasic_core.terminal import QBasicTerminal
-        cls.mro = [c for c in QBasicTerminal.__mro__ if c is not object and c.__name__ not in HOSTS]
+        from qubasic_core.terminal import QubasicTerminal
+        cls.mro = [c for c in QubasicTerminal.__mro__ if c is not object and c.__name__ not in HOSTS]
         cls.stubs, cls.hooks, cls.declared = {}, {}, {}
         for rank, host in enumerate(host_classes()):
             for n in host.body:
@@ -209,10 +209,13 @@ class TestHostContract(unittest.TestCase):
         ret = ast.unparse(fn.returns) if fn.returns is not None else ''
         return ast.unparse(args) + ' -> ' + ret
 
+    parsed: dict = {}
+
     def definitions(self, cls, name):
-        src = inspect.getsource(cls)
-        cnode = ast.parse(src.replace('\n    ', '\n') if src.startswith('    ') else src).body[0]
-        return [n for n in cnode.body if isinstance(n, ast.FunctionDef) and n.name == name]
+        if cls not in self.parsed:
+            src = inspect.getsource(cls)
+            self.parsed[cls] = ast.parse(src.replace('\n    ', '\n') if src.startswith('    ') else src).body[0]
+        return [n for n in self.parsed[cls].body if isinstance(n, ast.FunctionDef) and n.name == name]
 
     def test_stubs_and_hooks_match_their_definitions(self):
         mismatches = []
@@ -228,10 +231,10 @@ class TestHostContract(unittest.TestCase):
         self.assertEqual(mismatches, [], 'run tools/generate.py')
 
     def test_every_shared_method_is_declared(self):
-        from qubasic_core.terminal import QBasicTerminal
+        from qubasic_core.terminal import QubasicTerminal
         missing = []
         for cls in self.mro:
-            if cls is QBasicTerminal:
+            if cls is QubasicTerminal:
                 continue
             for name, val in cls.__dict__.items():
                 if inspect.isfunction(val) or isinstance(val, (staticmethod, classmethod, property)):
@@ -290,7 +293,7 @@ class TestHostContract(unittest.TestCase):
         from qubasic_core.interpreter import StatementMixin
         tables = (StatementMixin._LANGUAGE_STATEMENTS, QuantumStatementMixin._QUANTUM_STATEMENTS,
                   PrimitivesMixin._CIRCUIT_STATEMENTS)
-        merged = QBasicTerminal._STMT_KEYWORDS
+        merged = QubasicTerminal._STMT_KEYWORDS
         self.assertEqual(set(merged), set().union(*tables))
         for word, handlers in merged.items():
             self.assertEqual(handlers, tuple(h for t in tables for h in t.get(word, ())))
@@ -299,8 +302,8 @@ class TestHostContract(unittest.TestCase):
 class TestCommandDocstrings(unittest.TestCase):
 
     def test_each_command_documents_its_syntax(self):
-        from qubasic_core.terminal import QBasicTerminal
-        t = QBasicTerminal()
+        from qubasic_core.terminal import QubasicTerminal
+        t = QubasicTerminal()
         bad = []
         tables = dict(t._CMD_WITH_ARG) | dict(t._CMD_NO_ARG)
         for word, attr in tables.items():
@@ -350,7 +353,7 @@ class TestTutorial(unittest.TestCase):
                 os.chdir(cwd)
 
     def _run_section(self, section: str) -> None:
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.io = CaptureIO()
         t._seed = 7
         t.agent_mode = True
@@ -389,7 +392,7 @@ class TestReference(unittest.TestCase):
 class TestCatalog(unittest.TestCase):
 
     def test_every_dispatched_statement_keyword_is_described(self):
-        missing = [k for k in QBasicTerminal._STMT_KEYWORDS if not _covered(k)]
+        missing = [k for k in QubasicTerminal._STMT_KEYWORDS if not _covered(k)]
         self.assertEqual(missing, [])
 
     def test_control_flow_and_parsed_statements_are_described(self):
@@ -408,12 +411,12 @@ class TestCatalog(unittest.TestCase):
 
     def test_every_command_has_one_topic(self):
         placed = [n for _, names in parser.COMMAND_TOPICS for n in names]
-        commands = set(QBasicTerminal._CMD_WITH_ARG) | set(QBasicTerminal._CMD_NO_ARG)
+        commands = set(QubasicTerminal._CMD_WITH_ARG) | set(QubasicTerminal._CMD_NO_ARG)
         self.assertEqual(len(placed), len(set(placed)))
         self.assertEqual(set(placed), commands)
 
     def test_help_reads_the_catalog(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.io = CaptureIO()
         t.dispatch('HELP PRINT')
         t.dispatch('HELP LEN')
@@ -442,7 +445,7 @@ class TestExamples(unittest.TestCase):
             try:
                 for path in EXAMPLES:
                     with self.subTest(example=os.path.basename(path)):
-                        t = QBasicTerminal()
+                        t = QubasicTerminal()
                         t.io = CaptureIO()
                         t.agent_mode = True
                         t._seed = 1
@@ -454,7 +457,7 @@ class TestExamples(unittest.TestCase):
 
     def test_what_the_examples_compute(self):
         def run(name):
-            t = QBasicTerminal()
+            t = QubasicTerminal()
             t.io = CaptureIO()
             t.agent_mode = True
             run_script(os.path.join(os.path.dirname(EXAMPLES[0]), name), t)

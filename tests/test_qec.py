@@ -19,7 +19,7 @@ from qubasic_core.qec import (
     surface_memory,
     to_stim,
 )
-from qubasic_core.terminal import QBasicTerminal
+from qubasic_core.terminal import QubasicTerminal
 
 # ---------------------------------------------------------------------------
 # Surface-code geometry, detector models, lattice surgery and encoded logical qubits.
@@ -381,7 +381,7 @@ class TestCircuits(unittest.TestCase):
 class TestCommand(unittest.TestCase):
 
     def test_circuit_mode_needs_no_stim(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.io = ScriptIO()
         t._seed = 2
         t.dispatch('LOGICAL_ERROR_RATE SURFACE 3 0.003 CIRCUIT 1500')
@@ -394,7 +394,7 @@ class TestCommand(unittest.TestCase):
         self.assertIn('?LOGICAL_ERROR_RATE ERROR', t.io.text)
 
     def test_threshold_crossing_estimate(self):
-        cross = QBasicTerminal._threshold_crossing
+        cross = QubasicTerminal._threshold_crossing
         ps = [0.01, 0.02, 0.04]
         self.assertAlmostEqual(cross(ps, [[0.02, 0.01], [0.04, 0.04], [0.08, 0.16]]), 0.02)
         between = cross([0.01, 0.02], [[0.02, 0.01], [0.04, 0.08]])
@@ -403,7 +403,7 @@ class TestCommand(unittest.TestCase):
         self.assertIsNone(cross([0.01], [[0.1, 0.2]]))
 
     def test_threshold_modes(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.io = ScriptIO()
         t._seed = 4
         t.dispatch('THRESHOLD REP 0.005 0.02 2 3 5 TRIALS 300 CIRCUIT')
@@ -420,7 +420,7 @@ class TestCommand(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 def steane_run(lines, p, shots=1000, n=2):
-    t = QBasicTerminal()
+    t = QubasicTerminal()
     t.io = ScriptIO()
     t.shots = shots
     t._seed = 5
@@ -485,7 +485,7 @@ class TestLindbladExact(unittest.TestCase):
 
     def test_matches_superoperator_exponential(self):
         from scipy.linalg import expm
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.io = ScriptIO()
         t.num_qubits = 2
         t.process('10 H 0', track_undo=False)
@@ -508,7 +508,7 @@ class TestLindbladExact(unittest.TestCase):
         np.testing.assert_allclose(got, np.real(np.diag(rho)), atol=1e-9)
 
     def test_eight_qubits_run_exactly(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.io = ScriptIO()
         t.num_qubits = 8
         t.cmd_hamiltonian('H = ISING 1 0.5')

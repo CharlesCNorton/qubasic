@@ -1,5 +1,5 @@
 """QUBASIC terminal: Engine, which initializes every layer's state, and
-QBasicTerminal, which composes Engine with every layer's mixins and keeps the
+the terminal, which composes Engine with every layer's mixins and keeps the
 REPL, the command tables and the merged keyword-statement table.
 
 RUN (RunCommandMixin.cmd_run) runs a program through one of four execution
@@ -66,11 +66,11 @@ from qubasic_core.engine import (
     MAX_LOOP_ITERATIONS,
     MAX_UNDO_STACK,
     IOPort,
-    QBasicError,
+    QubasicError,
     ServicesMixin,
     StdIOPort,
 )
-from qubasic_core.expression import ExpressionMixin, StringMixin, SymbolState, VariableMixin
+from qubasic_core.expression import ExpressionMixin, NameTable, StringMixin, SymbolState, VariableMixin
 from qubasic_core.host import HostState
 from qubasic_core.interpreter import (
     ClassicMixin,
@@ -100,8 +100,8 @@ if TYPE_CHECKING:
 # QUBASIC engine state: the interpreter's state container.
 #
 # Engine initializes the program store, variables, arrays, run settings and
-# caches. QBasicTerminal inherits it together with the mixins that run
-# programs and commands, so programs run on a QBasicTerminal (or through
+# caches. The terminal inherits it together with the mixins that run
+# programs and commands, so programs run on a terminal (or through
 # qubasic_core.api); Engine alone holds state.
 # ---------------------------------------------------------------------------
 
@@ -131,11 +131,17 @@ class Engine(HostState):
         self._max_iterations: int = MAX_LOOP_ITERATIONS
 
         # Variables and arrays
-        self.variables: dict[str, Any] = {}
-        self.arrays: dict[str, Any] = {}
         self.symbols = SymbolState()
-        # Density matrix (and the measure-free circuit to solve it lazily)
-        # for a run with SET_DENSITY, computed on demand by DENSITY.
+        self.variables: NameTable = self.symbols.variable_table()
+        self.arrays: NameTable = self.symbols.array_table()
+        # What the next RUN starts from: the variables and arrays as the
+        # prompt left them, and the names it has written since.
+        self._inputs = self.variables.copy(), self.arrays.copy()
+        self.variables.written, self.arrays.written = set(), set()
+        self._run_from: int | None = None                 # RUN <line>: where this run starts
+        self._next_program: tuple[str, bool] | None = None       # CHAIN or RUN file$: (path, keep the variables)
+        # The density matrix of a run that left a mixed state, computed from
+        # its measure-free circuit when a command first reads it.
         self._last_density: np.ndarray | None = None
         self._last_density_qc: QuantumCircuit | None = None
 
@@ -157,7 +163,7 @@ class Engine(HostState):
         self._state_source: Callable[[], Any] | None = None
         self.last_circuit: QuantumCircuit | None = None
         self._circuit_cache_key: Any = None
-        self._circuit_cache: tuple[QuantumCircuit, AerSimulator] | None = None
+        self._circuit_cache: tuple[QuantumCircuit, AerSimulator, QuantumCircuit | None] | None = None
         self._pending_set_state: np.ndarray | None = None  # immediate SET_STATE for next RUN
         self._poke_state_prep: dict[Any, Any] = {}  # qubit prep from POKE $0100
 
@@ -188,15 +194,18 @@ class Engine(HostState):
         return p
 
     def clear(self) -> None:
-        """Reset all state (equivalent to cmd_new)."""
+        """Forget the program and everything it defined or left (NEW)."""
         self.program.clear()
         self._parsed.clear()
         self.subroutines.clear()
         self.registers.clear()
         self.variables.clear()
         self.arrays.clear()
-        self.symbols.array_dims.clear()
-        self.symbols.dimmed.clear()
+        self._inputs = self.variables.copy(), self.arrays.copy()
+        self.symbols.forget()
+        self.symbols.fns.clear()
+        self.symbols.types.clear()
+        self.symbols.option_base = 0
         self._last_density = None
         self._last_density_qc = None
         self.last_counts = None
@@ -213,17 +222,17 @@ class Engine(HostState):
 # The Terminal
 # ═══════════════════════════════════════════════════════════════════════
 
-class QBasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMixin, EditingMixin,
-                     Engine, ExecutorMixin, ExpressionMixin, DisplayMixin, DemoMixin,
-                     LOCCMixin, ControlFlowMixin, FileIOMixin, PersistenceMixin, ExportMixin, AnalysisMixin,
-                     SweepMixin, MemoryMixin, StringMixin, ScreenMixin, GraphicsMixin, SoundMixin, ClassicMixin,
-                     SubroutineMixin, DebugMixin, ProgramMgmtMixin, ProfilerMixin,
-                     NoiseMixin, MitigationMixin, StateDisplayMixin, VisualizeMixin, AssistMixin,
-                     PrimitivesMixin, OptimizeMixin, DynamicsMixin, CodesMixin, DecodingMixin, RatesMixin, LogicalMixin,
-                     BenchmarkingMixin, EstimationMixin, PhaseMixin, QMLMixin, FactoringMixin, HHLMixin,
-                     PauliPropMixin, QuditMixin, BosonicMixin, ResourceMixin, LiveMixin,
-                     VariationalMixin, OracleMixin, LatticeMixin, EncodedMixin, RunStateMixin,
-                     QuantumStatementMixin, ServicesMixin, RunCommandMixin, HardwareMixin):
+class QubasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMixin, EditingMixin,
+                      Engine, ExecutorMixin, ExpressionMixin, DisplayMixin, DemoMixin,
+                      LOCCMixin, ControlFlowMixin, FileIOMixin, PersistenceMixin, ExportMixin, AnalysisMixin,
+                      SweepMixin, MemoryMixin, StringMixin, ScreenMixin, GraphicsMixin, SoundMixin, ClassicMixin,
+                      SubroutineMixin, DebugMixin, ProgramMgmtMixin, ProfilerMixin,
+                      NoiseMixin, MitigationMixin, StateDisplayMixin, VisualizeMixin, AssistMixin,
+                      PrimitivesMixin, OptimizeMixin, DynamicsMixin, CodesMixin, DecodingMixin, RatesMixin, LogicalMixin,
+                      BenchmarkingMixin, EstimationMixin, PhaseMixin, QMLMixin, FactoringMixin, HHLMixin,
+                      PauliPropMixin, QuditMixin, BosonicMixin, ResourceMixin, LiveMixin,
+                      VariationalMixin, OracleMixin, LatticeMixin, EncodedMixin, RunStateMixin,
+                      QuantumStatementMixin, ServicesMixin, RunCommandMixin, HardwareMixin):
     """The QUBASIC session: Engine's state with every layer's mixins.
 
     Mixins, by layer (each derives from its layer's host in host.py):
@@ -276,10 +285,9 @@ class QBasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMixi
         # Device model for transpilation (None = unconstrained, all-to-all).
         self._coupling_map: list[list[int]] | None = None
         self._basis_gates: list[str] | None = None
-        # Mid-circuit measurement bits for dynamic (feedforward) circuits:
-        # variable name -> Qiskit classical register, populated by MEAS in the
-        # standard Aer path and consumed by IF <bit> THEN ... via if_test.
-        self._classical_bits: dict = {}
+        # Mid-circuit measurement bits for dynamic (feedforward) circuits,
+        # recorded by MEAS and read by IF <bit> THEN ... via if_test.
+        self._forget_bits()
         # Pending mixed-state injection (density matrix) for the next RUN.
         self._pending_set_density = None
 
@@ -386,10 +394,13 @@ class QBasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMixi
                     self.io.writeln(f"DELETED {num}")
             return
         # Immediate command (a trailing ' comment is dropped, as in a program)
-        self.dispatch(strip_comment(line))
+        try:
+            self.dispatch(strip_comment(line))
+        finally:
+            self._close_program()
 
     _CMD_NO_ARG = {
-        'RUN': 'cmd_run', 'NEW': 'cmd_new', 'STEP': 'cmd_step',
+        'NEW': 'cmd_new', 'STEP': 'cmd_step',
         'HIST': 'cmd_hist', 'PROBS': 'cmd_probs', 'DEFS': 'cmd_defs',
         'REGS': 'cmd_regs', 'VARS': 'cmd_vars',
         'CIRCUIT': 'cmd_circuit', 'DECOMPOSE': 'cmd_decompose',
@@ -414,7 +425,7 @@ class QBasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMixi
         'QSTATE': 'cmd_qstate',
     }
     _CMD_WITH_ARG = {
-        'LIST': 'cmd_list', 'QUBITS': 'cmd_qubits', 'SHOTS': 'cmd_shots',
+        'RUN': 'cmd_run', 'LIST': 'cmd_list', 'QUBITS': 'cmd_qubits', 'SHOTS': 'cmd_shots',
         'METHOD': 'cmd_method', 'DEF': 'cmd_def', 'REG': 'cmd_reg',
         'LET': 'cmd_let', 'STATE': 'cmd_state', 'BLOCH': 'cmd_bloch',
         'STATUS': 'cmd_status',
@@ -506,16 +517,20 @@ class QBasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMixi
         rest = parts[1].strip() if len(parts) > 1 else ''
 
         method_name = self._CMD_WITH_ARG.get(cmd) or self._CMD_NO_ARG.get(cmd)
+        if method_name and rest and cmd not in self._CMD_WITH_ARG and cmd in self._STMT_KEYWORDS:
+            method_name = None                              # CLS 2: the statement of that name
         if method_name:
             try:
                 method = getattr(self, method_name)
-                if cmd in self._CMD_WITH_ARG:
+                if rest and cmd not in self._CMD_WITH_ARG:
+                    self.io.writeln(f"?USAGE: {cmd}")
+                elif cmd in self._CMD_WITH_ARG:
                     method(rest)
                 else:
                     method()
             except EOFError:
                 raise
-            except QBasicError as e:
+            except QubasicError as e:
                 self.io.writeln(f"?{e.message}")
             except Exception as e:
                 self.io.writeln(f"?ERROR: {e}")
@@ -526,7 +541,7 @@ class QBasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMixi
             if RE_IMPLICIT_ASSIGN.match(line.strip()):
                 try:
                     self.cmd_let(line.strip())
-                except QBasicError as e:
+                except QubasicError as e:
                     self.io.writeln(f"?{e.message}")
                 except Exception as e:
                     self.io.writeln(f"?ERROR: {e}")
@@ -535,8 +550,12 @@ class QBasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMixi
             try:
                 self.run_immediate(line)
             except Exception as e:
-                self.io.writeln(f"?SYNTAX ERROR: {e}")
-                self._suggest_command(cmd)
+                message = str(e)
+                if message.startswith('UNKNOWN GATE'):
+                    self.io.writeln(f"?SYNTAX ERROR: {message}")
+                    self._suggest_command(cmd)
+                else:
+                    self.io.writeln(f"?{message}")
 
     def _quit(self) -> None:
         """BYE | QUIT | EXIT — leave the REPL."""
@@ -550,9 +569,6 @@ class QBasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMixi
     _EXPERIMENTAL_CMDS = frozenset({
         'PROBE',
     })
-    _PARTIAL_CMDS = frozenset({
-        'SAMPLE', 'ESTIMATE',  # SamplerV2/EstimatorV2 wrappers
-    })
 
     def cmd_help(self, rest: str = '') -> None:
         """HELP [command | statement | function | gate | STATUS] — the command reference, one entry, or the implementation status of every command."""
@@ -563,8 +579,6 @@ class QBasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMixi
             for cmd in all_cmds:
                 if cmd in self._EXPERIMENTAL_CMDS:
                     tag = 'experimental'
-                elif cmd in self._PARTIAL_CMDS:
-                    tag = 'partial'
                 else:
                     tag = 'native'
                 self.io.writeln(f"    {cmd:20s} [{tag}]")
@@ -716,8 +730,8 @@ class QBasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMixi
         else:
             width = (f"max ~{max_d} statevector"
                      + (f" ({max_s} single precision)" if max_s and max_s > max_d else ""))
-        if QBasicTerminal._gpu_cache is not None:
-            gpu_str = QBasicTerminal._gpu_cache
+        if QubasicTerminal._gpu_cache is not None:
+            gpu_str = QubasicTerminal._gpu_cache
         else:
             try:
                 gpu_str = ""
@@ -728,8 +742,12 @@ class QBasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMixi
                     gpu_str = f" | GPU: {r.stdout.strip().split(chr(10))[0]}"
             except Exception:
                 gpu_str = ""
-            QBasicTerminal._gpu_cache = gpu_str
+            QubasicTerminal._gpu_cache = gpu_str
         info_line = f"Python {platform.python_version()} | Qiskit {qver} | {ram_str}{gpu_str}"
         config_line = (f"{self.num_qubits} qubits | {self.shots} shots | "
                        f"{width}, 4096 stabilizer")
         self.io.writeln(BANNER_ART.format(info_line=info_line, config_line=config_line))
+
+
+# The name the class had before, for code that imports it.
+QBasicTerminal = QubasicTerminal

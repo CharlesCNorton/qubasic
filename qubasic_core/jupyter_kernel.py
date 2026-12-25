@@ -5,7 +5,7 @@ Install the kernelspec once, then pick "QUBASIC" in Jupyter:
     qubasic --install-kernel
     jupyter lab
 
-Each cell's lines feed the same QBasicTerminal the REPL uses (numbered lines
+Each cell's lines feed the same terminal the REPL uses (numbered lines
 build the program, bare commands execute immediately), so a notebook is an
 interactive session with persistent state. Requires ipykernel (installed with
 `pip install qubasic[jupyter]`).
@@ -22,7 +22,7 @@ def _make_kernel_class() -> type:
 
     from qubasic_core import __version__
     from qubasic_core.editing import ProgramMgmtMixin
-    from qubasic_core.terminal import QBasicTerminal
+    from qubasic_core.terminal import QubasicTerminal
 
     class QubasicKernel(Kernel):
         implementation = 'qubasic'
@@ -38,7 +38,7 @@ def _make_kernel_class() -> type:
 
         def __init__(self, **kwargs: Any) -> None:
             super().__init__(**kwargs)
-            self.term = QBasicTerminal()
+            self.term = QubasicTerminal()
             self.term.agent_mode = True   # confine file writes to the cwd
 
         def do_execute(self, code: str, silent: bool, store_history: bool = True,

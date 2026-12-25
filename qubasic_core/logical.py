@@ -12,6 +12,7 @@ import numpy as np
 
 from qubasic_core import qec as S
 from qubasic_core.host import ApplicationsHost
+from qubasic_core.noise import NoiseChannel
 
 if TYPE_CHECKING:
     from qiskit import ClassicalRegister, QuantumCircuit
@@ -660,7 +661,7 @@ def steane_decode(bits: str) -> int:
 
 
 class LogicalMixin(ApplicationsHost):
-    """LQUBITS logical-qubit mode for QBasicTerminal."""
+    """LQUBITS logical-qubit mode for the terminal."""
 
     def _init_logical(self) -> None:
         self._logical_mode: dict | None = None
@@ -722,14 +723,13 @@ class LogicalMixin(ApplicationsHost):
                                 f"phys p={lm['p']:g}  p_L={lm['pl']:.3e}/op (model)")
             return
         if arg.upper() == 'OFF':
-            saved = (self._logical_mode or {}).get('saved_noise')
+            if self._logical_mode is None:
+                self.io.writeln("LQUBITS OFF (physical mode)")
+                return
+            saved = self._logical_mode['saved_noise']
             self._logical_mode = None
-            if saved:
-                self.noise.model, self.noise.spec = saved
-            else:
-                self.noise.model = self.noise.spec = None
-            self._circuit_cache_key = None
-            restored = " (previous NOISE restored)" if saved and saved[0] is not None else ""
+            self._use_noise(saved)
+            restored = " (previous NOISE restored)" if saved.model is not None else ""
             self.io.writeln(f"LQUBITS OFF — back to physical qubits{restored}")
             return
         import re as _re
@@ -751,9 +751,8 @@ class LogicalMixin(ApplicationsHost):
                 d += 1
             p = float(self._eval_with_vars(m.group(4), {})) if m.group(4) else 1e-3
             if cname == 'STEANE':
-                saved = (self._logical_mode['saved_noise'] if self._logical_mode
-                         else (self.noise.model, self.noise.spec))
-                self.noise.model, self.noise.spec = saved    # no modeled channel
+                saved = self._logical_mode['saved_noise'] if self._logical_mode else self.noise.channel()
+                self._use_noise(saved)                       # no modeled channel
                 self._logical_mode = {'n': n, 'code': cname, 'd': 3, 'p': p,
                                       'pl': self._logical_pl(cname, 3, p),
                                       'encoded': True, 'patch': 7, 'saved_noise': saved}
@@ -778,10 +777,8 @@ class LogicalMixin(ApplicationsHost):
             nm.add_all_qubit_quantum_error(err1.tensor(err1), _2q)
             nm.add_all_qubit_readout_error(
                 ReadoutError([[1 - pl, pl], [pl, 1 - pl]]))
-            saved = (self._logical_mode['saved_noise'] if self._logical_mode
-                     else (self.noise.model, self.noise.spec))
-            self.noise.model = nm
-            self.noise.spec = None
+            saved = self._logical_mode['saved_noise'] if self._logical_mode else self.noise.channel()
+            self._use_noise(NoiseChannel(nm))
             self._logical_mode = {'n': n, 'code': cname, 'd': d, 'p': p, 'pl': pl,
                                   'saved_noise': saved, 'encoded': mode_word != 'MODEL',
                                   'force_encoded': mode_word == 'ENCODED'}

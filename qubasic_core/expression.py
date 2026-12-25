@@ -1,6 +1,6 @@
-"""QUBASIC expressions and variables: the expression grammar and
-evaluator, PRINT number formatting and PRINT USING, the string functions,
-the scope stack, typed variables, arrays and records.
+"""QUBASIC expressions and variables: names and typed values, the
+expression grammar and evaluator, PRINT number formatting and PRINT USING,
+the string functions, the scope stack, typed variables, arrays and records.
 """
 
 from __future__ import annotations
@@ -13,16 +13,216 @@ import operator
 import re
 import struct
 import time
-from collections.abc import ItemsView, Iterator, KeysView, MutableMapping, ValuesView
-from dataclasses import dataclass, field
+from collections.abc import ItemsView, Iterable, Iterator, KeysView, MutableMapping, MutableSet, ValuesView
 from decimal import ROUND_HALF_UP, Decimal
 from functools import lru_cache
+from itertools import product
 from typing import Any, Callable, NamedTuple
 
 from qubasic_core.host import LanguageHost
 
 # ---------------------------------------------------------------------------
-# QUBASIC expressions: a QBASIC-precedence parser and a tree evaluator.
+# Names and values.
+#
+# Names ignore the case of letters: Total, TOTAL and total are one variable. A
+# type suffix makes another name (a$ and a% are two variables)
+# unless it repeats the type the bare name already has: x! is x, and after
+# DEFINT A-Z k% is k. A NameTable looks names up that way and keeps the
+# spelling each was first stored under, so listings show what was written.
+#
+# Numbers are Python ints and floats. A DOUBLE is a Double, which arithmetic
+# carries along and PRINT shows to 16 digits; any other float is a SINGLE,
+# shown to seven. A measured qubit's outcome is a Bit.
+# ---------------------------------------------------------------------------
+
+
+class Double(float):
+    """A DOUBLE value."""
+
+    __slots__ = ()
+
+
+class Bit(int):
+    """A measured bit, 0 or 1. NOT, AND, OR, XOR, EQV and IMP of measured bits
+    are Boolean and give a bit, so NOT m is the other outcome; mixed with an
+    ordinary number a bit is that number."""
+
+    __slots__ = ()
+
+
+class NameTable(dict[str, Any]):
+    """A table of BASIC names. `fold` gives the form under which spellings of
+    one name meet (lower case, or SymbolState's folding of type suffixes).
+    While `written` is a set, it collects the names assigned or deleted."""
+
+    __slots__ = ('_fold', '_index', 'written')
+
+    def __init__(self, items: Any = (), fold: Callable[[str], str] = str.lower) -> None:
+        super().__init__()
+        self._fold = fold
+        self._index: dict[str, str] = {}      # folded name, or a spelling seen -> the key stored
+        self.written: set[str] | None = None
+        self.update(items)
+
+    def spelling(self, name: str) -> str | None:
+        """The key `name` is stored under, or None."""
+        if dict.__contains__(self, name):
+            return name
+        key = self._index.get(name)
+        if key is None:
+            key = self._index.get(self._fold(name))
+            if key is not None:
+                self._index[name] = key
+        return key
+
+    def __missing__(self, name: str) -> Any:
+        key = self.spelling(name)
+        if key is None:
+            raise KeyError(name)
+        return dict.__getitem__(self, key)
+
+    def __contains__(self, name: object) -> bool:
+        return dict.__contains__(self, name) or (isinstance(name, str) and self.spelling(name) is not None)
+
+    def __setitem__(self, name: str, value: Any) -> None:
+        if not dict.__contains__(self, name):
+            key = self.spelling(name)
+            if key is None:
+                self._index[self._fold(name)] = name
+            else:
+                name = key
+        dict.__setitem__(self, name, value)
+        if self.written is not None:
+            self.written.add(name)
+
+    def __delitem__(self, name: str) -> None:
+        key = self.spelling(name)
+        if key is None:
+            raise KeyError(name)
+        dict.__delitem__(self, key)
+        self._index = {k: v for k, v in self._index.items() if v != key}
+        if self.written is not None:
+            self.written.add(key)
+
+    def get(self, name: str, default: Any = None) -> Any:
+        key = self.spelling(name)
+        return default if key is None else dict.__getitem__(self, key)
+
+    def pop(self, name: str, *default: Any) -> Any:
+        key = self.spelling(name)
+        if key is None:
+            if default:
+                return default[0]
+            raise KeyError(name)
+        value = dict.__getitem__(self, key)
+        del self[key]
+        return value
+
+    def setdefault(self, name: str, default: Any = None) -> Any:
+        if name not in self:
+            self[name] = default
+        return self[name]
+
+    def update(self, *items: Any, **named: Any) -> None:
+        for name, value in dict(*items, **named).items():
+            self[name] = value
+
+    def clear(self) -> None:
+        if self.written is not None:
+            self.written.update(self)
+        super().clear()
+        self._index = {}
+
+    def touch(self, name: str) -> None:
+        """Count `name` as written: its array or record changed in place."""
+        key = self.spelling(name)
+        if self.written is not None and key is not None:
+            self.written.add(key)
+
+    def since(self, before: NameTable) -> NameTable:
+        """`before` with the names in `written` as they are now, or gone."""
+        out = before.copy()
+        for name in self.written or ():
+            out.pop(name, None)
+            if name in self:
+                out[name] = self[name]
+        return out
+
+    def copy(self) -> NameTable:
+        out: NameTable = NameTable.__new__(NameTable)
+        out._fold, out._index, out.written = self._fold, dict(self._index), None
+        dict.update(out, self)
+        return out
+
+    def assign(self, other: NameTable) -> None:
+        """Take the contents of a table with the same folding."""
+        super().clear()
+        super().update(other)
+        self._index = dict(other._index)
+
+    def reindex(self) -> None:
+        """Fold every name again, after the rules of the folding changed."""
+        self._index = {}
+        for name in self:
+            self._index.setdefault(self._fold(name), name)
+
+    def keep(self, names: Any) -> None:
+        """Drop every name not in `names`."""
+        kept = [(k, v) for k, v in self.items() if k in names] if names else []
+        written, self.written = self.written, None
+        self.clear()
+        if kept:
+            self.update(kept)
+        self.written = written
+
+
+class NameSet(MutableSet[str]):
+    """A set of BASIC names (see NameTable)."""
+
+    __slots__ = ('_fold', '_names')
+
+    def __init__(self, names: Iterable[str] = (), fold: Callable[[str], str] = str.lower) -> None:
+        self._fold = fold
+        self._names: dict[str, str] = {}
+        for name in names:
+            self.add(name)
+
+    def __contains__(self, name: object) -> bool:
+        return bool(self._names) and isinstance(name, str) and self._fold(name) in self._names
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._names.values())
+
+    def __len__(self) -> int:
+        return len(self._names)
+
+    def add(self, name: str) -> None:
+        self._names.setdefault(self._fold(name), name)
+
+    def discard(self, name: str) -> None:
+        self._names.pop(self._fold(name), None)
+
+    def clear(self) -> None:
+        self._names.clear()
+
+
+# The characters CHR$ gives: code page 437, one per byte value.
+CP437 = bytes(range(256)).decode('cp437')
+_CP437_CODE = {ch: code for code, ch in enumerate(CP437)}
+
+
+def text_of(data: bytes) -> str:
+    """The characters these bytes are in code page 437."""
+    return data.decode('cp437')
+
+
+def bytes_of(text: str) -> bytes:
+    """A string as bytes, one a character (? for one outside code page 437)."""
+    return text.encode('cp437', errors='replace')
+
+
+# ---------------------------------------------------------------------------
+# QUBASIC expressions: a precedence parser and a tree evaluator.
 #
 # An expression is tokenized and parsed once (cached by its text) into a small
 # tree of tuples, then evaluated against a name resolver, so a loop body or a
@@ -35,72 +235,160 @@ from qubasic_core.host import LanguageHost
 #     + -   MOD   \ //   * / %   unary - +   ^ (left to right) and ** (right to left)
 #     calls name(args), indexing name[args], atoms
 #
-# Comparisons and NOT give -1 for true and 0 for false. AND, OR, XOR, EQV and
-# IMP are bitwise on integers, so they also combine those truth values. MOD and
-# \ round their operands to integers (ties to even, as QBASIC converts); MOD
-# takes the sign of the dividend and \ truncates toward zero. `//`, `%` and
-# `**` keep their Python meanings. LBOUND and UBOUND take an array name, and
+# Comparisons give -1 for true and 0 for false, and NOT gives -1 for 0 and 0 for
+# anything else. AND, OR, XOR, EQV and IMP act on the bits of integers, so they
+# also combine those truth values. Among measured bits all six are Boolean (see
+# Bit). MOD and \ round their operands to integers (ties to even); MOD takes
+# the sign of the dividend and \ truncates toward zero. `//`, `%` and `**`
+# keep their Python meanings. LBOUND and UBOUND take an array name, and
 # `name()` as a call argument passes the whole array. `a(i).x` reads a field of
 # a record element (record variables are names: p.x).
+#
+# &HD000, $D000 and 0xD000 are hexadecimal, &O17 octal and &B11 binary. A
+# number with a # suffix, a D exponent or more than seven digits is a DOUBLE.
+# `%` after a number is its suffix unless an operand follows it, as in 7%3.
 # ---------------------------------------------------------------------------
 
 _TOKEN = re.compile(r"""
     (?P<ws>\s+)
   | (?P<pyint>0[xX][0-9A-Fa-f]+|0[bB][01]+|0[oO][0-7]+)
-  | (?P<hex>&[Hh][0-9A-Fa-f]+|\$[0-9A-Fa-f]+(?![\w$]))
+  | (?P<addr>\$[0-9A-Fa-f]+(?![\w$]))
   | (?P<bin>&[Bb][01]+)
-  | (?P<oct>&[Oo]?[0-7]+)
-  | (?P<num>(?:\d+\.?\d*|\.\d+)(?:[eEdD][+-]?\d+)?[!#]?)
+  | (?P<based>&(?:[Hh][0-9A-Fa-f]+|[Oo]?[0-7]+)(?:&|%(?!\s*[\w.("&$]))?)
+  | (?P<num>(?:\d+\.?\d*|\.\d+)(?:[eEdD][+-]?\d+)?(?:[!\#&]|%(?!\s*[\w.("&$]))?)
   | (?P<field>\.[A-Za-z_]\w*[$%!#&]?)
-  | (?P<str>"[^"]*"|'[^']*')
+  | (?P<str>"[^"]*(?:"|$)|'[^']*')
   | (?P<name>[A-Za-z_][\w.]*[$%!#&]?)
   | (?P<filenum>\#)
-  | (?P<op>\*\*|//|<=|>=|<>|><|==|!=|[-+*/\\^%=<>(),\[\]])
+  | (?P<op>\*\*|//|<=|=<|>=|=>|<>|><|==|!=|[-+*/\\^%=<>(),\[\]])
 """, re.VERBOSE)
 
 _WORD_OPS = frozenset({'AND', 'OR', 'NOT', 'XOR', 'EQV', 'IMP', 'MOD'})
 _BOUND_FUNCS = frozenset({'LBOUND', 'UBOUND'})
+_ADDRESS_FUNCS = frozenset({'VARSEG', 'VARPTR'})
+_POINTER_KIND = {'INTEGER': '\x02', 'STRING': '\x03', 'SINGLE': '\x04', 'DOUBLE': '\x08', 'LONG': '\x14'}
 _CMP_OPS = frozenset({'=', '==', '<>', '!=', '><', '<', '>', '<=', '>='})
+_OP_SPELLINGS = {'=<': '<=', '=>': '>='}
+_SINGLE_DIGITS = 7
 
 
-def _tokenize(text: str) -> list[tuple[str, Any]]:
-    tokens: list[tuple[str, Any]] = []
+def based_literal(text: str) -> int:
+    """The value of an &H or &O literal (&17 is octal too)."""
+    body = text.rstrip('%&')
+    letter = body[1].upper()
+    return int(body[2:], 16) if letter == 'H' else int(body[2:] if letter == 'O' else body[1:], 8)
+
+
+def decimal_literal(text: str) -> int | float:
+    """The value of a decimal literal, typed by its suffix, exponent and digits."""
+    suffix = text[-1] if text[-1] in '!#%&' else ''
+    body = text.rstrip('!#%&').lower()
+    if not suffix and body.isdigit() or suffix in ('%', '&'):
+        return int(body) if body.isdigit() else round_half_even(float(body.replace('d', 'e')))
+    value = float(body.replace('d', 'e'))
+    digits = body.split('e')[0].split('d')[0].replace('.', '').lstrip('0')
+    if suffix == '#' or 'd' in body or not suffix and 'e' not in body and len(digits) > _SINGLE_DIGITS:
+        return Double(value)
+    return value
+
+
+def _scan(text: str) -> Iterator[tuple[str, Any, int, int]]:
+    """(kind, value, start, end) for each token of an expression."""
     pos, n = 0, len(text)
+    before: Any = None
     while pos < n:
         m = _TOKEN.match(text, pos)
         if m is None:
             raise ValueError(f"SYNTAX ERROR: unexpected '{text[pos]}' at column {pos + 1}")
-        pos = m.end()
+        start, pos = pos, m.end()
         kind = m.lastgroup
         tok = m.group()
         if kind == 'ws':
             continue
+        value: Any = tok
         if kind == 'num':
-            body = tok.rstrip('!#').replace('d', 'e').replace('D', 'E')
-            value: Any = float(body) if any(c in body for c in '.eE') else int(body)
-            tokens.append(('num', value))
+            value = decimal_literal(tok)
         elif kind == 'pyint':
-            tokens.append(('num', int(tok, 0)))
-        elif kind == 'hex':
-            tokens.append(('num', int(tok[2:] if tok[0] == '&' else tok[1:], 16)))
+            kind, value = 'num', int(tok, 0)
+        elif kind == 'based':
+            kind, value = 'num', based_literal(tok)
+        elif kind == 'addr':
+            kind, value = 'num', int(tok[1:], 16)
         elif kind == 'bin':
-            tokens.append(('num', int(tok[2:], 2)))
-        elif kind == 'oct':
-            tokens.append(('num', int(tok[2:] if tok[1] in 'Oo' else tok[1:], 8)))
+            kind, value = 'num', int(tok[2:], 2)
         elif kind == 'str':
-            tokens.append(('str', tok[1:-1]))
+            value = tok[1:-1] if len(tok) > 1 and tok[-1] == tok[0] else tok[1:]
         elif kind == 'field':
-            tokens.append(('field', tok[1:]))
+            value = tok[1:]
         elif kind == 'filenum':
             # INPUT$(n, #f): the # marks a file number in an argument list.
-            if not tokens or tokens[-1] not in (('op', '('), ('op', ',')):
+            if before not in (('op', '('), ('op', ',')):
                 raise ValueError(f"SYNTAX ERROR: unexpected '#' at column {pos}")
+            continue
         elif kind == 'name':
-            up = tok.upper()
-            tokens.append(('op', up) if up in _WORD_OPS else ('name', tok))
+            if tok.upper() in _WORD_OPS:
+                kind, value = 'op', tok.upper()
         else:
-            tokens.append(('op', tok))
-    return tokens
+            value = _OP_SPELLINGS.get(tok, tok)
+        before = (kind, value)
+        yield str(kind), value, start, pos
+
+
+def _tokenize(text: str) -> list[tuple[str, Any]]:
+    return [(kind, value) for kind, value, _, _ in _scan(text)]
+
+
+def _adjacent(text: str) -> list[str]:
+    """A PRINT item split where one operand directly follows another:
+    PRINT "x is" x means PRINT "x is"; x."""
+    try:
+        tokens = list(_scan(text))
+    except ValueError:
+        return [text]
+    cuts = []
+    depth = 0
+    for (kind, value, _, _), (nkind, nvalue, start, _) in zip(tokens, tokens[1:]):
+        if kind == 'op':
+            depth += (value in '([') - (value in ')]')
+        ends = kind in ('num', 'str', 'name', 'field') or kind == 'op' and value in (')', ']')
+        begins = nkind in ('num', 'str', 'name') or nvalue == '(' and nkind == 'op' and kind in ('num', 'str')
+        if depth == 0 and ends and begins and not (kind == 'name' and value.upper() == 'FN'):
+            cuts.append(start)
+    return [text[a:b].strip() for a, b in zip([0, *cuts], [*cuts, len(text)])]
+
+
+@lru_cache(maxsize=4096)
+def print_items(text: str) -> tuple[tuple[str, str], ...]:
+    """A PRINT list as (item, separator after it) pairs. ; and , separate
+    items outside quotes and brackets, items written side by side are joined
+    as by ;, and the last item's separator is '' when nothing follows it."""
+    items: list[tuple[str, str]] = []
+    buf = ''
+    depth = 0
+    quote: str | None = None
+
+    def close(sep: str) -> None:
+        parts = _adjacent(buf.strip())
+        items.extend((part, ';') for part in parts[:-1])
+        items.append((parts[-1], sep))
+
+    for ch in text:
+        if quote:
+            buf += ch
+            if ch == quote:
+                quote = None
+        elif ch in ('"', "'"):
+            quote = ch
+            buf += ch
+        elif ch in ';,' and depth == 0:
+            close(ch)
+            buf = ''
+        else:
+            depth = max(0, depth + (ch in '([') - (ch in ')]'))
+            buf += ch
+    if buf.strip():
+        close('')
+    return tuple(items)
 
 
 class _Parser:
@@ -189,6 +477,8 @@ class _Parser:
         return self._left_assoc(self.unary, ('*', '/', '%'))
 
     def unary(self) -> tuple:
+        if self.take_op('NOT'):            # x * NOT y: an operand may start with NOT
+            return ('not', self.not_())
         op = self.take_op('-', '+')
         if op is not None:
             return ('neg', self.unary()) if op == '-' else self.unary()
@@ -260,7 +550,7 @@ class _Parser:
         if t == ('op', '('):
             node = self.imp()
             self.expect(')')
-            return node
+            return ('value', node) if node[0] in ('name', 'call', 'field') else node
         raise ValueError(f"SYNTAX ERROR: unexpected '{t[1]}' in {self.text!r}")
 
 
@@ -276,8 +566,8 @@ def parse(text: str) -> tuple:
 # ── Operators ───────────────────────────────────────────────────────────
 
 def round_half_even(x: Any) -> int:
-    """A number converted to an integer as QBASIC converts one (CINT, integer
-    variables, MOD, \\, the bitwise operators): to the nearest integer, ties
+    """A number converted to an integer (by CINT, integer variables, MOD, \\
+    and the bitwise operators): to the nearest integer, ties
     to the even one, so 2.5 is 2 and 3.5 is 4."""
     if isinstance(x, int) and not isinstance(x, bool):
         return x
@@ -288,16 +578,30 @@ def round_half_even(x: Any) -> int:
 
 
 def _as_int(x: Any) -> int:
-    """A BASIC value as an integer for the bitwise operators (non-numbers are
-    0 or 1 by truth)."""
-    if isinstance(x, bool):
-        return int(x)
+    """A BASIC number as an integer for the bitwise operators."""
     if isinstance(x, int):
-        return x
+        return int(x)
+    if isinstance(x, str):
+        raise ValueError("TYPE MISMATCH: NOT, AND, OR, XOR, EQV and IMP need numbers")
     try:
         return round_half_even(x)
-    except (TypeError, ValueError):
+    except TypeError:
         return 1 if x else 0
+
+
+def _logic(fn: Callable[[int, int], int]) -> Callable[[Any, Any], int]:
+    """A bitwise operator, Boolean between two measured bits."""
+    def op(a: Any, b: Any) -> int:
+        r = fn(_as_int(a), _as_int(b))
+        return Bit(r & 1) if type(a) is Bit and type(b) is Bit else r
+    return op
+
+
+def _not(x: Any) -> int:
+    """True (-1) for 0 and false (0) for anything else; the other outcome for
+    a measured bit."""
+    _numeric('NOT', x, x)
+    return Bit(x ^ 1) if type(x) is Bit else 0 if x else -1
 
 
 def _round_int(x: Any) -> int:
@@ -366,6 +670,11 @@ def _mod(a: Any, b: Any) -> int:
     return int(math.fmod(ia, ib))
 
 
+def _caret(a: Any, b: Any) -> Any:
+    """a ^ b, a floating-point number."""
+    return _pow(float(a) if isinstance(a, int) else a, b)
+
+
 def _pow(a: Any, b: Any) -> Any:
     _numeric('^', a, b)
     try:
@@ -381,18 +690,33 @@ def _pow(a: Any, b: Any) -> Any:
 
 _BINARY: dict[str, Callable[[Any, Any], Any]] = {
     '+': _add, '-': _sub, '*': _mul, '/': _div, '\\': _idiv, '//': _floordiv,
-    '%': _pymod, 'MOD': _mod, '^': _pow, '**': _pow,
-    'AND': lambda a, b: _as_int(a) & _as_int(b),
-    'OR': lambda a, b: _as_int(a) | _as_int(b),
-    'XOR': lambda a, b: _as_int(a) ^ _as_int(b),
-    'EQV': lambda a, b: ~(_as_int(a) ^ _as_int(b)),
-    'IMP': lambda a, b: (~_as_int(a)) | _as_int(b),
+    '%': _pymod, 'MOD': _mod, '^': _caret, '**': _pow,
+    'AND': _logic(operator.and_),
+    'OR': _logic(operator.or_),
+    'XOR': _logic(operator.xor),
+    'EQV': _logic(lambda a, b: ~(a ^ b)),
+    'IMP': _logic(lambda a, b: ~a | b),
 }
 
 
-def _compare(op: str, a: Any, b: Any) -> bool:
+def _same_single(a: Any, b: Any) -> bool:
+    """Whether two numbers, neither a DOUBLE, are one number in single
+    precision. Whole numbers are always told apart."""
+    if type(a) is Double or type(b) is Double or not (isinstance(a, (int, float)) and isinstance(b, (int, float))):
+        return False
+    return (math.isclose(a, b, rel_tol=1.2e-7) and not (float(a).is_integer() and float(b).is_integer())
+            and single(a) == single(b))
+
+
+def compare(op: str, a: Any, b: Any) -> bool:
+    """a op b. A SINGLE holds the number evaluated, but compares to single
+    precision, so .1 + .2 = .3."""
     if isinstance(a, str) != isinstance(b, str):
         raise ValueError("TYPE MISMATCH: cannot compare a string and a number")
+    if isinstance(a, str) and not (a.isascii() and b.isascii()):        # by the characters' CHR$ codes
+        a, b = ([_CP437_CODE.get(ch, 256 + ord(ch)) for ch in text] for text in (a, b))
+    if (type(a) is float or type(b) is float) and a != b and _same_single(a, b):
+        b = a
     if op in ('=', '=='):
         return a == b
     if op in ('<>', '!=', '><'):
@@ -408,26 +732,35 @@ def _compare(op: str, a: Any, b: Any) -> bool:
 
 def evaluate(node: tuple, names: Any) -> Any:
     """Evaluate a parsed expression. `names` resolves identifiers:
-    name(n), call(n, args), index(n, args) and bound(LBOUND|UBOUND, n, args),
-    and may offer length(node), the size LEN gives a variable of fixed size."""
+    name(n), call(n, args, nodes), index(n, args) and bound(LBOUND|UBOUND, n,
+    args), and may offer length(node), the size LEN gives a variable of fixed
+    size."""
     kind = node[0]
     if kind == 'num' or kind == 'str':
         return node[1]
     if kind == 'name':
         return names.name(node[1])
+    if kind == 'value':                    # (x): what x holds, not x itself
+        return evaluate(node[1], names)
     if kind == 'bin':
-        return _BINARY[node[1]](evaluate(node[2], names), evaluate(node[3], names))
+        a, b = evaluate(node[2], names), evaluate(node[3], names)
+        r = _BINARY[node[1]](a, b)
+        return Double(r) if type(r) is float and (type(a) is Double or type(b) is Double) else r
     if kind == 'call':
         args = node[2]
         if node[1].upper() in _BOUND_FUNCS and args and args[0][0] == 'name':
             return names.bound(node[1].upper(), args[0][1],
                                [evaluate(a, names) for a in args[1:]])
+        if node[1].upper() in _ADDRESS_FUNCS and len(args) == 1 and args[0][0] == 'call' and hasattr(names, 'address'):
+            return names.address(node[1].upper(), args[0][1], [evaluate(a, names) for a in args[0][2]])
+        if node[1].upper() == 'VARPTR$' and len(args) == 1 and args[0][0] in ('name', 'call') and hasattr(names, 'pointer'):
+            return names.pointer(args[0][1], [evaluate(a, names) for a in args[0][2]] if args[0][0] == 'call' else None)
         if (node[1].upper() == 'LEN' and len(args) == 1 and args[0][0] in ('name', 'call', 'field')
                 and hasattr(names, 'length')):
             size = names.length(args[0])
             if size is not None:
                 return size
-        return names.call(node[1], [_argument(a, names) for a in args])
+        return names.call(node[1], [_argument(a, names) for a in args], args)
     if kind == 'field':
         rec = evaluate(node[1], names)
         if not isinstance(rec, dict):
@@ -440,18 +773,18 @@ def evaluate(node: tuple, names: Any) -> Any:
         v = evaluate(node[1], names)
         if isinstance(v, str):
             raise ValueError("TYPE MISMATCH: cannot negate a string")
-        return -v
+        return Double(-v) if type(v) is Double else -v
     if kind == 'cmp':
         ops, operands = node[1], node[2]
         left = evaluate(operands[0], names)
         for op, operand in zip(ops, operands[1:]):
             right = evaluate(operand, names)
-            if not _compare(op, left, right):
+            if not compare(op, left, right):
                 return 0
             left = right
         return -1
     if kind == 'not':
-        return 0 if evaluate(node[1], names) else -1
+        return _not(evaluate(node[1], names))
     if kind == 'index':
         return names.index(node[1], [evaluate(a, names) for a in node[2]])
     raise ValueError(f"UNSUPPORTED EXPRESSION: {kind}")
@@ -484,7 +817,7 @@ def names_in(node: tuple) -> set[str]:
         elif kind == 'bin':
             walk(n[2])
             walk(n[3])
-        elif kind in ('neg', 'not', 'field'):
+        elif kind in ('neg', 'not', 'field', 'value'):
             walk(n[1])
         elif kind == 'cmp':
             for a in n[2]:
@@ -494,15 +827,15 @@ def names_in(node: tuple) -> set[str]:
 
 
 # ---------------------------------------------------------------------------
-# QUBASIC number formatting: PRINT, STR$ and PRINT USING as QBASIC writes them.
+# QUBASIC number formatting: PRINT, STR$ and PRINT USING.
 #
-# PRINT and STR$ show a floating-point value the way QBASIC shows a SINGLE:
-# seven significant digits, no leading zero before the decimal point (.5,
-# -.25), whole values without a point, and E notation (1E+20, 2.5E-05) when the
-# exponent falls outside the range plain digits can show. Integers print in
-# full.
+# PRINT and STR$ show a SINGLE to seven significant digits and a DOUBLE to 16,
+# with no leading zero before the decimal point (.5, -.25) and whole values
+# without a point. An exponent (1E+20, 1D+20 for a DOUBLE) stands in for digits
+# past those before the point, and below .0001 for more than seven decimals, 15
+# for a DOUBLE (.000025 but 1.1E-07). Integers print in full.
 #
-# PRINT USING follows the QBASIC format language:
+# PRINT USING's formats are made of:
 #
 #     #       digit position              .       decimal point
 #     ,       thousands separator (left of the point, also a digit position)
@@ -527,23 +860,34 @@ def _is_int(v: Any) -> bool:
 
 
 def number_text(v: Any) -> str:
-    """The digits QBASIC prints for a number (sign included, no padding)."""
+    """The digits PRINT shows for a number (sign included, no padding)."""
     if _is_int(v):
         return str(int(v))
     f = float(v)
+    if -1e7 < f < 1e7 and f.is_integer():
+        return str(int(f))
     if f != f or f in (math.inf, -math.inf):
         return str(f)
-    s = f"{f:.7g}"
-    if 'e' in s:
-        mant, exp = s.split('e')
-        sign = exp[0]
-        digits = exp[1:].lstrip('0').rjust(2, '0')
-        s = f"{mant}E{sign}{digits}"
-    if s.startswith('0.'):
-        s = s[1:]
-    elif s.startswith('-0.'):
-        s = '-' + s[2:]
-    return s
+    double = type(v) is Double
+    places = 16 if double else 7
+    mant, exp = f"{abs(f):.{places - 1}e}".split('e')
+    digits, e = mant.replace('.', '').rstrip('0'), int(exp)
+    sign = '-' if f < 0 else ''
+    if e >= places or e < -4 and len(digits) - 1 - e > (15 if double else 7):
+        point = '.' + digits[1:] if len(digits) > 1 else ''
+        return f"{sign}{digits[0]}{point}{'D' if double else 'E'}{'-' if e < 0 else '+'}{abs(e):02d}"
+    if e < 0:
+        return f"{sign}.{'0' * (-e - 1)}{digits}"
+    whole, rest = digits[:e + 1].ljust(e + 1, '0'), digits[e + 1:]
+    return f"{sign}{whole}.{rest}" if rest else sign + whole
+
+
+def single(x: float) -> float:
+    """The 32-bit number nearest x, or x where none is near (out of its range)."""
+    try:
+        return struct.unpack('<f', struct.pack('<f', x))[0] or x
+    except OverflowError:
+        return x
 
 
 def print_text(v: Any) -> str:
@@ -785,7 +1129,7 @@ def format_using(fmt: str, values: list[Any]) -> str:
 # ---------------------------------------------------------------------------
 
 def _count(n: Any, what: str) -> int:
-    k = int(round(float(n)))
+    k = round_half_even(n)
     if k < 0:
         raise ValueError(f"ILLEGAL FUNCTION CALL: {what} needs a non-negative count")
     return k
@@ -800,21 +1144,19 @@ def _right(s: str, n: float) -> str:
     return s[-k:] if k > 0 else ''
 
 
-def _mid(s: str, start: float, length: float = -1) -> str:
-    i = int(round(float(start)))
+def _mid(s: str, start: float, length: float | None = None) -> str:
+    i = round_half_even(start)
     if i < 1:
         raise ValueError("ILLEGAL FUNCTION CALL: MID$ start must be 1 or more")
     i -= 1  # 1-based in BASIC
-    if length < 0:
-        return s[i:]
-    return s[i:i + int(round(float(length)))]
+    return s[i:] if length is None else s[i:i + _count(length, 'MID$')]
 
 
 def _instr(*args: Any) -> int:
     """INSTR([start,] haystack$, needle$): 1-based position, 0 when absent."""
     if len(args) == 3:
         start, haystack, needle = args
-        begin = int(round(float(start)))
+        begin = round_half_even(start)
         if begin < 1:
             raise ValueError("ILLEGAL FUNCTION CALL: INSTR start must be 1 or more")
     elif len(args) == 2:
@@ -827,12 +1169,22 @@ def _instr(*args: Any) -> int:
     return pos + 1 if pos >= 0 else 0
 
 
-def _asc(s: str) -> float:
-    return float(ord(s[0])) if s else 0.0
+def _asc(s: str) -> int:
+    """ASC: the code of the first character in code page 437 (in Unicode for a
+    character outside it)."""
+    if not s:
+        raise ValueError("ILLEGAL FUNCTION CALL: ASC needs a character")
+    return _CP437_CODE.get(s[0], ord(s[0]))
 
 
-def _chr_fn(n: float) -> str:
-    return chr(int(n))
+def _chr_fn(n: Any) -> str:
+    """CHR$: the character of a code: 0-255 in code page 437, above that Unicode."""
+    code = round_half_even(n)
+    if 0 <= code < 256:
+        return CP437[code]
+    if not 256 <= code < 0x110000:
+        raise ValueError(f"ILLEGAL FUNCTION CALL: CHR$({code})")
+    return chr(code)
 
 
 def _str_fn(n: float) -> str:
@@ -845,37 +1197,39 @@ _RE_VAL_NUMBER = re.compile(r'[+-]?(?:\d+\.?\d*|\.\d+)(?:[EeDd][+-]?\d+)?')
 
 
 def _val_fn(s: str) -> float:
-    """VAL: the number at the start of a string, as QBASIC reads it. Blanks
-    are ignored, &H/&O/&B prefixes read hex/octal/binary, and reading stops
+    """VAL: the number at the start of a string. Blanks are ignored,
+    &H/&O/&B prefixes read hex/octal/binary, and reading stops
     at the first character that cannot continue a number (VAL("12ab") = 12)."""
     if not isinstance(s, str):
         raise ValueError("TYPE MISMATCH: VAL takes a string")
     t = re.sub(r'[ \t\n\r]', '', s)
-    m = re.match(r'&([HhOoBb]?)([0-9A-Fa-f]*)', t)
+    m = re.match(r'&(?:[Hh][0-9A-Fa-f]+|[Oo]?[0-7]+)&?', t)
     if m:
-        base = {'H': 16, 'O': 8, 'B': 2, '': 8}[m.group(1).upper()]
-        digits = ''
-        for ch in m.group(2):
-            if int(ch, 16) >= base:
-                break
-            digits += ch
-        return float(int(digits, base)) if digits else 0.0
+        return Double(based_literal(m.group()))
+    m = re.match(r'&[Bb]([01]+)', t)
+    if m:
+        return Double(int(m.group(1), 2))
     m = _RE_VAL_NUMBER.match(t)
-    if not m:
-        return 0.0
-    return float(m.group().replace('d', 'e').replace('D', 'E'))
+    return Double(m.group().replace('d', 'e').replace('D', 'E')) if m else Double(0)
+
+
+def _unsigned(n: Any) -> int:
+    """An integer as HEX$ and OCT$ show it: a negative one as its 32-bit
+    two's complement."""
+    v = round_half_even(n)
+    return v if v >= 0 else v & 0xFFFFFFFF
 
 
 def _hex_fn(n: float) -> str:
-    return format(int(round(float(n))) & 0xFFFFFFFF if float(n) < 0 else int(round(float(n))), 'X')
+    return format(_unsigned(n), 'X')
 
 
 def _oct_fn(n: float) -> str:
-    return format(int(round(float(n))) & 0xFFFFFFFF if float(n) < 0 else int(round(float(n))), 'o')
+    return format(_unsigned(n), 'o')
 
 
 def _bin_fn(n: float) -> str:
-    return format(int(n), 'b')
+    return format(_unsigned(n), 'b')
 
 
 def _len_fn(x: Any) -> float:
@@ -897,15 +1251,19 @@ def _string_fn(n: float, c: Any) -> str:
         if not c:
             raise ValueError("ILLEGAL FUNCTION CALL: STRING$ needs a character")
         return c[0] * k
-    return chr(int(round(float(c)))) * k
+    return _chr_fn(c) * k
+
+
+_UPPER = {c: c - 32 for c in range(ord('a'), ord('z') + 1)}
+_LOWER = {c: c + 32 for c in range(ord('A'), ord('Z') + 1)}
 
 
 def _mk(fmt: str, name: str) -> Any:
-    """MKI$/MKL$/MKS$/MKD$: a number as the bytes QBASIC stores (one character each)."""
+    """MKI$/MKL$/MKS$/MKD$: a number as the bytes a file holds (one character each)."""
     def mk(x: float) -> str:
         v = int(round(float(x))) if fmt in ('<h', '<i') else float(x)
         try:
-            return struct.pack(fmt, v).decode('latin-1')
+            return text_of(struct.pack(fmt, v))
         except struct.error:
             raise ValueError(f"OVERFLOW: {name}({x})") from None
     return mk
@@ -918,26 +1276,27 @@ def _cv(fmt: str, name: str) -> Any:
     def cv(s: str) -> float:
         if not isinstance(s, str) or len(s) < size:
             raise ValueError(f"ILLEGAL FUNCTION CALL: {name} needs {size} characters")
-        return float(struct.unpack(fmt, s[:size].encode('latin-1', errors='replace'))[0])
+        value = struct.unpack(fmt, bytes_of(s[:size]))[0]
+        return Double(value) if fmt == '<d' else value
     return cv
 
 
 def _mksmbf(x: float) -> str:
-    """MKSMBF$: a number as Microsoft Binary Format single precision."""
+    """MKSMBF$: a number as MBF (pre-IEEE) single precision."""
     if float(x) == 0:
         return '\x00' * 4
     b = struct.pack('<f', float(x))
     exp = (((b[3] & 0x7F) << 1) | (b[2] >> 7)) + 2
     if exp > 255:
         raise ValueError(f"OVERFLOW: MKSMBF$({x})")
-    return bytes([b[0], b[1], (b[2] & 0x7F) | (b[3] & 0x80), exp]).decode('latin-1')
+    return text_of(bytes([b[0], b[1], (b[2] & 0x7F) | (b[3] & 0x80), exp]))
 
 
 def _cvsmbf(s: str) -> float:
-    """CVSMBF: the number a Microsoft Binary Format single holds."""
+    """CVSMBF: the number an MBF single holds."""
     if not isinstance(s, str) or len(s) < 4:
         raise ValueError("ILLEGAL FUNCTION CALL: CVSMBF needs 4 characters")
-    m = s[:4].encode('latin-1', errors='replace')
+    m = bytes_of(s[:4])
     if m[3] == 0:
         return 0.0
     exp = m[3] - 2
@@ -946,7 +1305,7 @@ def _cvsmbf(s: str) -> float:
 
 
 def _mkdmbf(x: float) -> str:
-    """MKDMBF$: a number as Microsoft Binary Format double precision."""
+    """MKDMBF$: a number as MBF (pre-IEEE) double precision."""
     if float(x) == 0:
         return '\x00' * 8
     bits = struct.unpack('<Q', struct.pack('<d', float(x)))[0]
@@ -954,19 +1313,19 @@ def _mkdmbf(x: float) -> str:
     if not 0 < exp < 256:
         raise ValueError(f"OVERFLOW: MKDMBF$({x})")
     body = ((bits & ((1 << 52) - 1)) << 3) | ((bits >> 63) << 55)
-    return (body.to_bytes(7, 'little') + bytes([exp])).decode('latin-1')
+    return text_of(body.to_bytes(7, 'little') + bytes([exp]))
 
 
 def _cvdmbf(s: str) -> float:
-    """CVDMBF: the number a Microsoft Binary Format double holds."""
+    """CVDMBF: the number an MBF double holds."""
     if not isinstance(s, str) or len(s) < 8:
         raise ValueError("ILLEGAL FUNCTION CALL: CVDMBF needs 8 characters")
-    raw = s[:8].encode('latin-1', errors='replace')
+    raw = bytes_of(s[:8])
     if raw[7] == 0:
-        return 0.0
+        return Double(0)
     body = int.from_bytes(raw[:7], 'little')
     bits = (((body >> 55) & 1) << 63) | ((raw[7] + 894) << 52) | ((body & ((1 << 55) - 1)) >> 3)
-    return float(struct.unpack('<d', struct.pack('<Q', bits))[0])
+    return Double(struct.unpack('<d', struct.pack('<Q', bits))[0])
 
 
 def _no_address(name: str) -> Any:
@@ -979,7 +1338,7 @@ def _no_address(name: str) -> Any:
 STRING_FUNCS: dict[str, Any] = {
     'LEFT$': _left, 'RIGHT$': _right, 'MID$': _mid,
     'CHR$': _chr_fn, 'STR$': _str_fn, 'HEX$': _hex_fn, 'OCT$': _oct_fn, 'BIN$': _bin_fn,
-    'UCASE$': lambda s: s.upper(), 'LCASE$': lambda s: s.lower(),
+    'UCASE$': lambda s: s.translate(_UPPER), 'LCASE$': lambda s: s.translate(_LOWER),
     'LTRIM$': lambda s: s.lstrip(' '), 'RTRIM$': lambda s: s.rstrip(' '),
     'SPACE$': _space, 'STRING$': _string_fn,
     'MKI$': _mk('<h', 'MKI$'), 'MKL$': _mk('<i', 'MKL$'), 'MKS$': _mk('<f', 'MKS$'),
@@ -992,28 +1351,14 @@ MIXED_FUNCS: dict[str, Any] = {
     'CVI': _cv('<h', 'CVI'), 'CVL': _cv('<i', 'CVL'), 'CVS': _cv('<f', 'CVS'),
     'CVD': _cv('<d', 'CVD'), 'CVSMBF': _cvsmbf, 'CVDMBF': _cvdmbf,
     'VARPTR': _no_address('VARPTR'), 'VARSEG': _no_address('VARSEG'), 'SADD': _no_address('SADD'),
-    'VARPTR$': _no_address('VARPTR$'),
+    'VARPTR$': _no_address('VARPTR$'),              # VARPTR$ of a variable: _Names.pointer
     # No joystick, light pen or device-control channel is attached.
     'STICK': lambda n=0: 0, 'STRIG': lambda n=0: 0, 'PEN': lambda n=0: 0, 'IOCTL$': lambda n=0: '',
 }
 
 
 class StringMixin(LanguageHost):
-    """String variable and function support for QBasicTerminal."""
-
-    def _is_string_var(self, name: str) -> bool:
-        return name.endswith('$')
-
-    def _get_string_ns(self) -> dict[str, Any]:
-        """Return namespace entries for string functions."""
-        ns: dict[str, Any] = {}
-        ns.update(STRING_FUNCS)
-        ns.update(MIXED_FUNCS)
-        # String variables
-        for k, v in self.variables.items():
-            if isinstance(v, str):
-                ns[k] = v
-        return ns
+    """String variable and function support for the terminal."""
 
     def _eval_string_expr(self, expr: str, run_vars: MutableMapping[str, Any] | None = None) -> str | float:
         """Evaluate an expression that may return a string or a number.
@@ -1046,8 +1391,13 @@ class Scope(MutableMapping[str, Any]):
     that is not there does nothing.
     """
 
-    def __init__(self, persistent: dict[str, Any]) -> None:
+    def __init__(self, persistent: NameTable) -> None:
         self._persistent = persistent
+
+    @property
+    def table(self) -> NameTable:
+        """The variable table behind the view."""
+        return self._persistent
 
     def __getitem__(self, name: str) -> Any:
         return self._persistent[name]
@@ -1079,21 +1429,18 @@ class Scope(MutableMapping[str, Any]):
     def values(self) -> ValuesView[Any]:
         return self._persistent.values()
 
-    def as_dict(self) -> dict[str, Any]:
-        """A copy of the variables, for expression evaluation."""
-        return dict(self._persistent)
-
 
 # ---------------------------------------------------------------------------
 # QUBASIC variables and arrays: types, records, declarations and storage.
 #
-# Types follow QBASIC. A name's suffix fixes its type (% INTEGER, & LONG,
-# ! SINGLE, # DOUBLE, $ STRING); otherwise `DIM name AS <type>` or a
+# A name's suffix fixes its type (% INTEGER, & LONG, ! SINGLE, # DOUBLE,
+# $ STRING); otherwise `DIM name AS <type>` or a
 # DEFINT/DEFLNG/DEFSNG/DEFDBL/DEFSTR letter range does; otherwise the name is
 # SINGLE. INTEGER and LONG values round on assignment (ties to even) and
-# overflow outside 16 and 32 bits; SINGLE and DOUBLE hold the evaluated number;
-# a STRING holds text, and a `STRING * n` holds exactly n characters (padded
-# with spaces, or cut).
+# overflow outside 16 and 32 bits; SINGLE and DOUBLE hold the evaluated number,
+# so an angle keeps its precision, and a SINGLE is compared and shown to single
+# precision; a STRING holds text, and a `STRING * n` holds exactly n characters
+# (padded with spaces, or cut).
 #
 # A TYPE block declares a record type; its fields take any of those types or
 # another record type:
@@ -1113,13 +1460,17 @@ class Scope(MutableMapping[str, Any]):
 # declarations to a DIM. Subscripts round to integers and are checked against
 # the declared bounds. An array used without DIM is created on first use: one
 # dimension grows as it is written, several dimensions get 0 (or OPTION BASE)
-# to 10 each, as QBASIC dimensions an undeclared array. LBOUND and UBOUND
-# report the bounds. CONST names a value that cannot be assigned again.
+# to 10 each. LBOUND and UBOUND report the bounds, and REDIM PRESERVE keeps
+# each element under its subscripts. CONST names a value that cannot be
+# assigned again.
+#
+# PI, TAU, E, SQRT2, TRUE and FALSE have values until a program uses the name
+# itself: one that assigns to e has an ordinary variable e from its first line.
 # ---------------------------------------------------------------------------
 
 SUFFIX_KIND = {'%': 'INTEGER', '&': 'LONG', '!': 'SINGLE', '#': 'DOUBLE', '$': 'STRING'}
 TYPE_NAMES = frozenset({'INTEGER', 'LONG', 'SINGLE', 'DOUBLE', 'STRING'})
-# Field types the TYPE command has always taken, as the QBASIC types they mean.
+# Field types the TYPE command has always taken, as the types they mean.
 _TYPE_ALIASES = {'FLOAT': 'DOUBLE', 'QUBIT': 'INTEGER'}
 _INT_RANGE = {'INTEGER': (-32768, 32767), 'LONG': (-2 ** 31, 2 ** 31 - 1)}
 _DEF_KIND = {'DEFINT': 'INTEGER', 'DEFLNG': 'LONG', 'DEFSNG': 'SINGLE',
@@ -1128,7 +1479,7 @@ IMPLICIT_UPPER = 10            # an undeclared multi-dimensional array spans bas
 MAX_RECORD_DEPTH = 16
 
 _RE_DEFTYPE = re.compile(r'(DEFINT|DEFLNG|DEFSNG|DEFDBL|DEFSTR)\s+(.+)$', re.IGNORECASE)
-_RE_DECL = re.compile(r'([A-Za-z_]\w*[$%!#&]?)\s*(?:\((.*)\))?\s*'
+_RE_DECL = re.compile(r'([A-Za-z_][\w.]*[$%!#&]?)\s*(?:\((.*)\))?\s*'
                       r'(?:AS\s+([A-Za-z_]\w*)(?:\s*\*\s*(\d+))?)?\s*$', re.IGNORECASE)
 _RE_LVALUE = re.compile(r'\s*([A-Za-z_][\w.]*[$%!#&]?)\s*'
                         r'(?:\((.*)\)((?:\s*\.\s*[A-Za-z_]\w*[$%!#&]?)*))?\s*$')
@@ -1144,6 +1495,117 @@ class Record(dict):
 
     def __deepcopy__(self, memo: dict) -> Record:
         return Record(self.type_name, {k: copy.deepcopy(v, memo) for k, v in self.items()})
+
+
+class RawFloat(float):
+    """A SINGLE or DOUBLE that is not a number, with the bytes it stands for:
+    GET stores a picture's bytes in an array whatever numbers they make."""
+
+    __slots__ = ('raw',)
+    raw: bytes
+
+    def __new__(cls, value: float, raw: bytes) -> RawFloat:
+        self = super().__new__(cls, value)
+        self.raw = raw
+        return self
+
+
+# How an element lies in memory.
+ELEMENT_FORMAT = {'INTEGER': 'h', 'LONG': 'i', 'SINGLE': 'f', 'DOUBLE': 'd'}
+
+
+class BasicArray(list[Any]):
+    """An array's elements, row by row, with how it was declared: the lower
+    bound and the size of each dimension (None for an array that grows as it
+    is written) and its element type from DIM ... AS."""
+
+    __slots__ = ('lows', 'sizes', 'type')
+
+    def __init__(self, data: Iterable[Any] = (), lows: list[int] | None = None,
+                 sizes: list[int] | None = None, type: str | None = None) -> None:
+        super().__init__(data)
+        self.lows = lows
+        self.sizes = sizes
+        self.type = type
+
+    def copy(self) -> BasicArray:
+        return BasicArray(self, self.lows, self.sizes, self.type)
+
+
+def snapshot(table: NameTable) -> NameTable:
+    """A copy of a variable or array table that the program's later changes
+    do not reach: its arrays and records are copied too."""
+    out = table.copy()
+    for name, value in table.items():
+        if isinstance(value, Record):
+            out[name] = copy.deepcopy(value)
+        elif isinstance(value, list):
+            array = value.copy()
+            if array and isinstance(array[0], Record):
+                array[:] = [copy.deepcopy(record) for record in array]
+            out[name] = array
+    return out
+
+
+def _memory_places(array: list[Any], start: int, count: int) -> Any:
+    """Where elements start, start + 1, ... of an array's memory are in it: in
+    memory the first subscript changes fastest."""
+    sizes = getattr(array, 'sizes', None)
+    if sizes is None or len(sizes) == 1:
+        return range(start, start + count)
+    places = []
+    for m in range(start, start + count):
+        at = 0
+        for k in range(len(sizes) - 1, 0, -1):          # the last subscript is the slowest
+            step = math.prod(sizes[:k])
+            sub, m = divmod(m, step)
+            at += sub * math.prod(sizes[k + 1:])
+        places.append(at + m * math.prod(sizes[1:]))
+    return places
+
+
+def array_bytes(array: list[Any], kind: str, offset: int, count: int) -> bytes:
+    """`count` bytes of an array's memory from byte `offset`."""
+    code = ELEMENT_FORMAT[kind]
+    size = struct.calcsize('<' + code)
+    first, last = offset // size, (offset + count - 1) // size
+    out = bytearray()
+    for at in _memory_places(array, first, last - first + 1):
+        value = array[at] if at < len(array) else 0
+        out += value.raw if type(value) is RawFloat else struct.pack('<' + code, value)
+    skip = offset - first * size
+    return bytes(out[skip:skip + count])
+
+
+def store_bytes(array: list[Any], kind: str, offset: int, data: bytes) -> None:
+    """Put bytes into an array's memory from byte `offset`."""
+    if not data:
+        return
+    code = ELEMENT_FORMAT[kind]
+    size = struct.calcsize('<' + code)
+    first, last = offset // size, (offset + len(data) - 1) // size
+    start = first * size
+    whole = bytearray(array_bytes(array, kind, start, (last - first + 1) * size))
+    whole[offset - start:offset - start + len(data)] = data
+    places = _memory_places(array, first, last - first + 1)
+    if getattr(array, 'sizes', None) is None and last >= len(array):
+        array.extend([0] * (last + 1 - len(array)))
+    elif max(places) >= len(array):
+        raise ValueError("ILLEGAL FUNCTION CALL: the array is too small")
+    for k, at in enumerate(places):
+        raw = bytes(whole[k * size:(k + 1) * size])
+        value = struct.unpack('<' + code, raw)[0]
+        if code in 'fd':
+            value = RawFloat(value, raw) if value != value else Double(value) if code == 'd' else value
+        array[at] = value
+
+
+def _offset(lows: list[int], sizes: list[int], subs: tuple[int, ...]) -> int:
+    """The position of an element among the rows of its array."""
+    at = 0
+    for low, size, sub in zip(lows, sizes, subs):
+        at = at * size + sub - low
+    return at
 
 
 class LValue(NamedTuple):
@@ -1191,24 +1653,57 @@ def letter_ranges(spec: str) -> list[str]:
     return letters
 
 
-@dataclass
+_PLAIN_NAMES: dict[str, str] = {}      # a name without a type suffix -> its lower case, which it always folds to
+
+
 class SymbolState:
     """How the program's names are declared: variable types (DIM AS) and
-    DEFtype letter ranges, CONSTs, SHARED globals, array bounds and element
-    types, OPTION BASE, TYPE definitions and DEF FN functions."""
+    DEFtype letter ranges, CONSTs, SHARED globals, OPTION BASE, TYPE
+    definitions and DEF FN functions. It also makes the variable and array
+    tables, whose names fold by those types."""
 
-    var_types: dict[str, str] = field(default_factory=dict)                # name -> declared type (DIM x AS ...)
-    deftypes: dict[str, str] = field(default_factory=dict)                 # first letter -> type (DEFINT and the rest)
-    consts: set[str] = field(default_factory=set)
-    shared: set[str] = field(default_factory=set)                          # DIM SHARED and COMMON SHARED names
-    array_dims: dict[str, list[int]] = field(default_factory=dict)         # upper bounds per dimension
-    array_lb: dict[str, list[int]] = field(default_factory=dict)           # lower bounds per dimension
-    array_types: dict[str, str] = field(default_factory=dict)              # element type
-    dimmed: set[str] = field(default_factory=set)                          # DIM'd arrays enforce their bounds on write
-    option_base: int = 0
-    types: dict[str, list[tuple[str, str]]] = field(default_factory=dict)  # TYPE name -> (field, type)
-    pending_type: dict | None = None                                       # a TYPE block being entered
-    fns: dict[str, dict[str, Any]] = field(default_factory=dict)           # DEF FN functions
+    def __init__(self) -> None:
+        self.var_types: NameTable = NameTable()                # name -> declared type (DIM x AS ...)
+        self.deftypes: dict[str, str] = {}                     # first letter -> type (DEFINT and the rest)
+        self.consts: NameSet = NameSet(fold=self.fold)
+        self.shared: NameSet = NameSet(fold=self.fold)         # DIM SHARED and COMMON SHARED names
+        self.hidden: frozenset[str] = frozenset()              # built-in constants the program uses as variables
+        self.option_base: int = 0
+        self.types: dict[str, list[tuple[str, str]]] = {}      # TYPE name -> (field, type)
+        self.pending_type: dict | None = None                  # a TYPE block being entered
+        self.fns: dict[str, dict[str, Any]] = {}               # DEF FN functions
+
+    def forget(self) -> None:
+        """No declarations: what a run starts with."""
+        self.var_types.clear()
+        self.consts.clear()
+        self.shared.clear()
+        self.deftypes.clear()
+        self.hidden = frozenset()
+
+    def _fold_as(self, name: str, declared: Callable[[str], str | None]) -> str:
+        plain = _PLAIN_NAMES.get(name)
+        if plain is not None:
+            return plain
+        low = name.lower()
+        kind = SUFFIX_KIND.get(low[-1:])
+        if kind is None:
+            _PLAIN_NAMES[name] = low
+            return low
+        base = low[:-1]
+        return base if (declared(base) or self.deftypes.get(base[:1].upper(), 'SINGLE')).split('*')[0] == kind else low
+
+    def fold(self, name: str) -> str:
+        """The one form of a variable's spellings: lower case, without a type
+        suffix that repeats the bare name's own type."""
+        return self._fold_as(name, self.var_types.get)
+
+    def variable_table(self) -> NameTable:
+        return NameTable(fold=self.fold)
+
+    def array_table(self) -> NameTable:
+        table = NameTable(fold=lambda name: self._fold_as(name, lambda base: getattr(table.get(base), 'type', None)))
+        return table
 
 
 class VariableMixin(LanguageHost):
@@ -1217,14 +1712,11 @@ class VariableMixin(LanguageHost):
     def _reset_declarations(self, prog: Any = None) -> None:
         """Forget the last run's declarations, then apply the program's
         DEFtype statements (they hold for the whole program, wherever they
-        sit, as in QBASIC) and its TYPE blocks."""
-        self.symbols.var_types.clear()
-        self.symbols.consts.clear()
-        self.symbols.shared.clear()
-        self.symbols.deftypes.clear()
-        if prog is None:
-            return
-        for text in prog.texts:
+        sit), its TYPE blocks and the built-in constants whose names it uses
+        for variables."""
+        self.symbols.forget()
+        self.symbols.hidden = frozenset(getattr(prog, 'constant_variables', ()))
+        for text in prog.texts if prog is not None else ():
             m = _RE_DEFTYPE.match(text.strip())
             if m:
                 kind = _DEF_KIND[m.group(1).upper()]
@@ -1232,6 +1724,8 @@ class VariableMixin(LanguageHost):
                     self.symbols.deftypes[letter] = kind
         for name, fields in getattr(prog, 'types', {}).items():
             self.symbols.types[name] = list(fields)
+        self.variables.reindex()
+        self.arrays.reindex()
 
     # ── Types ────────────────────────────────────────────────────────
 
@@ -1283,14 +1777,14 @@ class VariableMixin(LanguageHost):
             return self._new_record(kind, depth)
         if is_string_kind(kind):
             return ' ' * fixed_length(kind)
-        return 0 if kind in _INT_RANGE else 0.0
+        return 0 if kind in _INT_RANGE else Double(0) if kind == 'DOUBLE' else 0.0
 
     def _default_value(self, name: str, kind: str | None = None) -> Any:
         return self._default_of_kind(kind or self._kind(name))
 
     def _coerce(self, name: str, value: Any, kind: str | None = None) -> Any:
         """`value` converted for storage in variable `name` (or an element of
-        array `name`), raising TYPE MISMATCH or OVERFLOW as QBASIC does."""
+        array `name`), raising TYPE MISMATCH or OVERFLOW."""
         kind = kind or self._kind(name)
         if kind in self.symbols.types:
             if not (isinstance(value, Record) and value.type_name == kind):
@@ -1306,6 +1800,8 @@ class VariableMixin(LanguageHost):
         if isinstance(value, str):
             raise ValueError(f"TYPE MISMATCH: '{name}' is numeric; use '{name.rstrip('%&!#')}$' "
                              f"for strings")
+        if type(value) is Bit or type(value) is RawFloat and kind not in _INT_RANGE:
+            return value
         if kind in _INT_RANGE:
             v = round_half_even(value)
             lo, hi = _INT_RANGE[kind]
@@ -1313,7 +1809,7 @@ class VariableMixin(LanguageHost):
                 raise ValueError(f"OVERFLOW: {v} does not fit {kind} '{name}'")
             return v
         try:
-            return float(value)
+            return Double(value) if kind == 'DOUBLE' else float(value)
         except TypeError:
             try:
                 from qiskit.circuit import ParameterExpression
@@ -1364,6 +1860,8 @@ class VariableMixin(LanguageHost):
         self._assert_assignable(name)
         field = self._record_of(name, run_vars)
         if field is not None:
+            if self.variables.written is not None:
+                self.variables.touch(name.split('.', 1)[0])
             return self._record_set(field[0], field[1], value)
         v = self._coerce(name, value)
         if run_vars is not None and run_vars is not self.variables:
@@ -1374,15 +1872,12 @@ class VariableMixin(LanguageHost):
     # ── CONST and DEFtype ────────────────────────────────────────────
 
     def _stmt_const(self, stmt: str, run_vars: Any) -> bool:
-        """CONST name = value [, ...]. A CONST may take the name of a built-in
-        constant (CONST PI = 3.14159, CONST TRUE = -1, as QBASIC programs
-        declare them) and then stands for it; assigning to one stays an
-        error."""
+        """CONST name = value [, ...]; assigning to one is an error."""
         m = re.match(r'CONST\s+(.+)$', stmt, re.IGNORECASE)
         if not m:
             return False
         for decl in self._split_arg_list(m.group(1)):
-            dm = re.match(r'([A-Za-z_]\w*[$%!#&]?)\s*=\s*(.+)$', decl)
+            dm = re.match(r'([A-Za-z_][\w.]*[$%!#&]?)\s*=\s*(.+)$', decl)
             if not dm:
                 raise ValueError(f"SYNTAX ERROR: CONST {decl}")
             name = dm.group(1)
@@ -1438,25 +1933,35 @@ class VariableMixin(LanguageHost):
             raise ValueError(f"OUT OF MEMORY: {name} would hold {total} elements")
         if typ is not None:
             self._check_type(typ)
-            self.symbols.array_types[name] = typ
-        else:
-            self.symbols.array_types.pop(name, None)
-        kind = self._array_kind(name)
-        old = self.arrays.get(name)
+        kind = typ or self._kind(name)
         if kind in self.symbols.types:
-            data = [self._new_record(kind) for _ in range(total)]
+            array = BasicArray((self._new_record(kind) for _ in range(total)), lows, sizes, typ)
         else:
-            data = [self._default_of_kind(kind)] * total
-        if preserve and isinstance(old, list):
-            keep = min(len(old), total)
-            data[:keep] = old[:keep]
-        self.arrays[name] = data
-        self.symbols.array_dims[name] = sizes
-        self.symbols.array_lb[name] = lows
-        self.symbols.dimmed.add(name)
+            array = BasicArray([self._default_of_kind(kind)] * total, lows, sizes, typ)
+        if preserve and name in self.arrays:
+            self._carry_over(name, self.arrays[name], array)
+        self.arrays[name] = array
+
+    def _array_shape(self, array: Any) -> tuple[list[int], list[int]]:
+        """(lower bounds, sizes) of an array; one that grows spans what it holds."""
+        if getattr(array, 'sizes', None) is None:
+            return [self.symbols.option_base], [len(array)]
+        return array.lows, array.sizes
+
+    def _carry_over(self, name: str, old: Any, new: BasicArray) -> None:
+        """REDIM PRESERVE: the elements whose subscripts both arrays have."""
+        lows, sizes = self._array_shape(old)
+        new_lows, new_sizes = self._array_shape(new)
+        if len(sizes) != len(new_sizes):
+            raise ValueError(f"WRONG NUMBER OF DIMENSIONS: {name} has {len(sizes)}")
+        spans = [range(max(a, c), min(a + b, c + d)) for a, b, c, d in zip(lows, sizes, new_lows, new_sizes)]
+        run = spans.pop()
+        for outer in product(*spans) if run else ():
+            at, to = _offset(lows, sizes, (*outer, run[0])), _offset(new_lows, new_sizes, (*outer, run[0]))
+            new[to:to + len(run)] = old[at:at + len(run)]
 
     def _array_kind(self, name: str) -> str:
-        return self.symbols.array_types.get(name) or self._kind(name)
+        return getattr(self.arrays.get(name), 'type', None) or self._kind(name)
 
     def _try_exec_dim(self, stmt: str, run_vars: Any = None) -> bool:
         """DIM [SHARED] decl[, decl ...] — arrays, typed scalars and records."""
@@ -1473,7 +1978,8 @@ class VariableMixin(LanguageHost):
             if shared:
                 self.symbols.shared.add(name)
             if bounds is not None and bounds.strip():
-                self._make_array(name, bounds, typ, run_vars)
+                if not self._is_static_array(name):       # a STATIC array is dimensioned once
+                    self._make_array(name, bounds, typ, run_vars)
                 continue
             if typ is not None:
                 self._check_type(typ)
@@ -1497,102 +2003,98 @@ class VariableMixin(LanguageHost):
                 run_vars[name] = value
         return True
 
-    def _try_exec_dim_type(self, stmt: str) -> bool:
-        """DIM name AS TypeName (kept for callers of the record form)."""
-        return self._try_exec_dim(stmt)
-
-    def _dim_record(self, var_name: str, type_name: str) -> None:
-        self.symbols.var_types[var_name] = type_name.upper()
-        self.variables[var_name] = self._new_record(type_name)
-
     def _try_exec_redim(self, stmt: str, run_vars: Any = None) -> bool:
-        """REDIM [PRESERVE] name(bounds) [AS type][, ...] — plain REDIM clears,
-        PRESERVE keeps the existing elements."""
-        m = re.match(r'REDIM\s+(PRESERVE\s+)?(.+)$', stmt.strip(), re.IGNORECASE)
+        """REDIM [SHARED] [PRESERVE] name(bounds) [AS type][, ...] — plain
+        REDIM clears, PRESERVE keeps the existing elements."""
+        m = re.match(r'REDIM\s+((?:(?:PRESERVE|SHARED)\s+)*)(.+)$', stmt.strip(), re.IGNORECASE)
         if not m:
             return False
-        preserve = bool(m.group(1))
+        preserve = 'PRESERVE' in m.group(1).upper()
         for decl in self._split_arg_list(m.group(2)):
             dm = _RE_DECL.match(decl)
             if not dm or not dm.group(2):
                 raise ValueError(f"SYNTAX ERROR: REDIM {decl}")
+            if 'SHARED' in m.group(1).upper():
+                self.symbols.shared.add(dm.group(1))
             typ = (type_text(dm.group(3), dm.group(4)) if dm.group(3)
-                   else self.symbols.array_types.get(dm.group(1)))
+                   else getattr(self.arrays.get(dm.group(1)), 'type', None))
             self._make_array(dm.group(1), dm.group(2), typ, run_vars, preserve=preserve)
         return True
 
     def _try_exec_erase(self, stmt: str) -> bool:
-        """ERASE name[, name ...] — delete arrays."""
+        """ERASE name[, name ...] — every element back to 0 or ""; the bounds
+        stay until the array is dimensioned again."""
         m = re.match(r'ERASE\s+(.+)$', stmt.strip(), re.IGNORECASE)
         if not m:
             return False
         for name in (n.strip() for n in m.group(1).split(',')):
-            if name:
-                self._drop_array(name)
+            if name in self.arrays:
+                self._erase_array(name)
         return True
 
-    def _drop_array(self, name: str) -> None:
-        self.arrays.pop(name, None)
-        self.symbols.array_dims.pop(name, None)
-        self.symbols.array_lb.pop(name, None)
-        self.symbols.array_types.pop(name, None)
-        self.symbols.dimmed.discard(name)
+    def _erase_array(self, name: str) -> None:
+        array = self.arrays[name]
+        if getattr(array, 'sizes', None) is None:       # never dimensioned: it starts again
+            del self.arrays[name]
+            return
+        self.arrays.touch(name)
+        kind = self._array_kind(name)
+        array[:] = ([self._new_record(kind) for _ in array] if kind in self.symbols.types
+                    else [self._default_of_kind(kind)] * len(array))
 
     # ── Element access ───────────────────────────────────────────────
 
+    def _assert_own_array(self, name: str) -> None:
+        """Refuse an array a procedure neither declares nor shares when the main
+        program has one of the name: it would silently be another, empty one."""
+        scopes = self.procs.scopes
+        if scopes and name in scopes[0].arrays:
+            raise ValueError(f"SUBSCRIPT OUT OF RANGE: {name}() is the main program's array: SHARED {name}() "
+                             f"uses it here, DIM {name}(...) makes a separate one")
+
     def _array_flat_index(self, name: str, indices: list, *, for_write: bool = False) -> int:
         """Flat (row-major) position of an element; creates an undeclared
-        array on first use (see the module docstring)."""
+        array on first use, and lengthens one that grows to be written past
+        its end (see the module docstring)."""
+        base = self.symbols.option_base
         if name not in self.arrays:
+            self._assert_own_array(name)
             if len(indices) > 1:
-                sizes = [IMPLICIT_UPPER - self.symbols.option_base + 1] * len(indices)
-                total = 1
-                for s in sizes:
-                    total *= s
-                self.arrays[name] = [self._default_value(name) for _ in range(total)]
-                self.symbols.array_dims[name] = sizes
-                self.symbols.array_lb[name] = [self.symbols.option_base] * len(indices)
-                self.symbols.dimmed.add(name)
+                sizes = [IMPLICIT_UPPER - base + 1] * len(indices)
+                self.arrays[name] = BasicArray([self._default_value(name)] * math.prod(sizes),
+                                               [base] * len(indices), sizes)
             else:
-                self.arrays[name] = []
+                self.arrays[name] = BasicArray()
         data = self.arrays[name]
-        dims = self.symbols.array_dims.get(name)
-        lows = self.symbols.array_lb.get(name)
-        subs = [round_half_even(i) for i in indices]
-        if dims is not None and len(subs) != len(dims):
-            raise ValueError(f"WRONG NUMBER OF DIMENSIONS: {name} has {len(dims)}")
-        if lows is None:
-            lows = [self.symbols.option_base] * len(subs)
-        if len(subs) == 1 and dims is None:
-            idx = subs[0] - lows[0]
-            if idx < 0:
+        subs = tuple(round_half_even(i) for i in indices)
+        if getattr(data, 'sizes', None) is None and len(subs) == 1:
+            at = subs[0] - base
+            if at < 0 or at >= len(data) and not for_write and subs[0] > IMPLICIT_UPPER:
                 raise ValueError(f"SUBSCRIPT OUT OF RANGE: {name}({subs[0]})")
-            if idx >= len(data):
-                if not for_write:
-                    raise ValueError(f"SUBSCRIPT OUT OF RANGE: {name}({subs[0]})")
+            if at >= len(data) and for_write:
                 kind = self._array_kind(name)
-                data.extend(self._default_of_kind(kind) for _ in range(idx + 1 - len(data)))
-            return idx
-        flat, stride = 0, 1
-        for k in range(len(subs) - 1, -1, -1):
-            size = dims[k] if dims is not None else len(data)
-            i = subs[k] - lows[k]
-            if i < 0 or i >= size:
-                shown = ', '.join(str(s) for s in subs)
-                raise ValueError(f"SUBSCRIPT OUT OF RANGE: {name}({shown})")
-            flat += i * stride
-            stride *= size
-        return flat
+                data.extend(self._default_of_kind(kind) for _ in range(at + 1 - len(data)))
+            return at
+        lows, sizes = self._array_shape(data)
+        if len(subs) != len(sizes):
+            raise ValueError(f"WRONG NUMBER OF DIMENSIONS: {name} has {len(sizes)}")
+        if not all(low <= sub < low + size for low, size, sub in zip(lows, sizes, subs)):
+            raise ValueError(f"SUBSCRIPT OUT OF RANGE: {name}({', '.join(map(str, subs))})")
+        return _offset(lows, sizes, subs)
 
     def _array_read(self, name: str, indices: list) -> Any:
         """Element of a BASIC array (OPTION BASE and declared bounds applied;
         several indices address a multi-dimensional array)."""
-        return self.arrays[name][self._array_flat_index(name, indices)]
+        at = self._array_flat_index(name, indices)
+        data = self.arrays[name]
+        return data[at] if at < len(data) else self._default_of_kind(self._array_kind(name))
 
     def _array_write(self, name: str, indices: list, value: Any, field: str | None = None) -> None:
         """Assign an element of array `name`, or field path `field` of a record element."""
         self._assert_assignable(name)
         idx = self._array_flat_index(name, indices, for_write=True)
+        if self.arrays.written is not None:
+            self.arrays.touch(name)
         if field:
             elem = self.arrays[name][idx]
             if not isinstance(elem, Record):
@@ -1601,16 +2103,31 @@ class VariableMixin(LanguageHost):
             return
         self.arrays[name][idx] = self._coerce(name, value, self._array_kind(name))
 
+    def _memory_index(self, name: str, subs: list) -> tuple[Any, int, str]:
+        """(array, byte offset, element type) of an element in its array's
+        memory, the array created when the program did not declare it."""
+        if name not in self.arrays:
+            self.arrays[name] = BasicArray()
+        self.arrays.touch(name)
+        array, kind = self.arrays[name], self._array_kind(name)
+        if kind not in ELEMENT_FORMAT:
+            raise ValueError(f"TYPE MISMATCH: {name}() does not hold numbers")
+        lows, sizes = self._array_shape(array)
+        places = [round_half_even(s) - low for s, low in zip(subs, lows)] or [0] * len(sizes)
+        if len(places) != len(sizes) or any(p < 0 for p in places):
+            raise ValueError(f"SUBSCRIPT OUT OF RANGE: {name}({', '.join(map(str, subs))})")
+        at = sum(p * math.prod(sizes[:k]) for k, p in enumerate(places))
+        return array, at * struct.calcsize('<' + ELEMENT_FORMAT[kind]), kind
+
     def _array_bound(self, fn: str, name: str, dim: Any = 1) -> int:
         """LBOUND(name[, dim]) / UBOUND(name[, dim])."""
         if name not in self.arrays:
             raise ValueError(f"SUBSCRIPT OUT OF RANGE: array {name} is not dimensioned")
         k = round_half_even(dim) - 1
-        dims = self.symbols.array_dims.get(name) or [len(self.arrays[name])]
-        lows = self.symbols.array_lb.get(name) or [self.symbols.option_base] * len(dims)
-        if not 0 <= k < len(dims):
-            raise ValueError(f"SUBSCRIPT OUT OF RANGE: {name} has {len(dims)} dimension(s)")
-        return lows[k] if fn == 'LBOUND' else lows[k] + dims[k] - 1
+        lows, sizes = self._array_shape(self.arrays[name])
+        if not 0 <= k < len(sizes):
+            raise ValueError(f"SUBSCRIPT OUT OF RANGE: {name} has {len(sizes)} dimension(s)")
+        return lows[k] if fn == 'LBOUND' else lows[k] + sizes[k] - 1
 
     # ── Lvalues (SWAP, INPUT, READ, MID$, by-reference arguments) ──────
 
@@ -1629,7 +2146,7 @@ class VariableMixin(LanguageHost):
     def _lvalue_kind(self, lv: LValue) -> str:
         """The type a value assigned through `lv` takes."""
         if lv.field:
-            elem_type = self.symbols.array_types.get(lv.name, '')
+            elem_type = self._array_kind(lv.name)
             if elem_type not in self.symbols.types:
                 raise ValueError(f"TYPE MISMATCH: {lv.name}() elements are not records")
             return self._path_kind(elem_type, lv.field)
@@ -1658,7 +2175,7 @@ class VariableMixin(LanguageHost):
 
 
 # ---------------------------------------------------------------------------
-# QUBASIC expression evaluation on the QBASIC-precedence engine (basic_expr).
+# QUBASIC expression evaluation: names, functions and conditions.
 # ---------------------------------------------------------------------------
 
 def _basic_round(x: Any, ndigits: Any = None) -> float:
@@ -1678,7 +2195,7 @@ def _sgn(x: Any) -> int:
 
 
 def _cint(x: Any) -> int:
-    """CINT: nearest integer, ties to even (QBASIC), within -32768..32767."""
+    """CINT: nearest integer, ties to even, within -32768..32767."""
     v = round_half_even(x)
     if not -32768 <= v <= 32767:
         raise ValueError("OVERFLOW")
@@ -1697,71 +2214,101 @@ class _Names:
     """Identifier resolution for one evaluation: the caller's run variables,
     then program variables, constants, arrays and functions."""
 
-    __slots__ = ('t', 'extra')
+    __slots__ = ('t', 'extra', 'variables')
 
     def __init__(self, terminal: Any, extra: Any) -> None:
         self.t = terminal
+        self.variables = terminal.variables
+        if isinstance(extra, Scope):
+            extra = extra.table
+        if extra is self.variables:
+            extra = None
+        elif extra is not None and not isinstance(extra, NameTable):
+            extra = NameTable(extra, terminal.symbols.fold)
         self.extra = extra
 
-    def _variable(self, name: str) -> tuple[bool, Any]:
-        extra = self.extra
-        if extra is not None and name in extra:
-            return True, extra[name]
-        variables = self.t.variables
-        if name in variables:
-            return True, variables[name]
-        return False, None
-
     def name(self, name: str) -> Any:
-        t = self.t
-        cb = t._classical_bits
-        if cb and name in cb:
-            # A mid-circuit measurement bit read as a number: the run goes live.
+        if self.t._classical_bits:
+            self._read_bit(name, name)
+        if self.extra is not None and name in self.extra:
+            return self.extra[name]
+        try:
+            return self.variables[name]
+        except KeyError:
+            return self._unassigned(name)
+
+    def _read_bit(self, key: str, name: str) -> None:
+        """A mid-circuit measurement bit read as a number: a circuit has no
+        one value for it, so the run goes live."""
+        if key in self.t._classical_bits:
             from qubasic_core.engine import MidCircuitRead
-            t._live_needed = True
-            raise MidCircuitRead(f"'{name}' is a mid-circuit measurement bit")
-        found, val = self._variable(name)
-        if found:
-            return val
+            self.t._live_needed = True
+            raise MidCircuitRead(f"'{name}' HAS A VALUE IN EACH SHOT: it was measured inside the circuit, "
+                                 "so only the program can read it")
+
+    def _unassigned(self, name: str) -> Any:
+        """The value of a name that is no variable: a record's field, a
+        constant, a function without arguments, a whole array, and otherwise 0
+        (or "") where the program runs and an error where operands are strict."""
+        t = self.t
         if '.' in name:
             base, path = name.split('.', 1)
-            found, rec = self._variable(base)
-            if found and isinstance(rec, dict):
+            rec = self.extra.get(base) if self.extra is not None else None
+            rec = self.variables.get(base) if rec is None else rec
+            if isinstance(rec, dict):
                 return t._record_get(rec, path)
         up = name.upper()
-        if up in _CONSTANTS:
+        if up in _CONSTANTS and up not in t.symbols.hidden:
             return _CONSTANTS[up]
         if up in _ZERO_ARG:
             return getattr(t, _ZERO_ARG[up])()
+        if up in t.symbols.fns:
+            return t._call_def_fn(up, ())
+        function = t._function_key(up)
+        if function is not None and not t._running_function(function):
+            return t._invoke_function(function, [], t._function_lines())
         if name in t.arrays:
             return t.arrays[name]
         if not t._strict_names:
-            # Classic BASIC: an unassigned variable reads as 0 ("" for name$).
-            return '' if name.endswith('$') else 0
+            return '' if is_string_kind(t._kind(name)) else 0
         raise ValueError(f"UNDEFINED: {name}")
 
-    def call(self, name: str, args: list) -> Any:
+    def call(self, name: str, args: list, nodes: tuple = ()) -> Any:
         t = self.t
         if name in t.arrays:
+            if t._classical_bits:
+                self._read_bit(f'{name}(', name)
             return t._array_read(name, args)
-        found, val = self._variable(name)
-        if found and callable(val):
-            return _apply(name, val, args)
         up = name.upper()
-        fns = t.symbols.fns
         key = up if up.startswith('FN') else 'FN' + up
-        if key in fns:
-            f = fns[key]
-            return t._call_user_fn_expr(f['params'], f['body'], tuple(args))
-        if up in t.procs.functions:
-            return t._invoke_function(up, list(args), t._function_lines())
+        if key in t.symbols.fns:
+            return t._call_def_fn(key, tuple(args))
+        function = t._function_key(up)
+        if function is not None:
+            return t._invoke_function(function, list(args), t._function_lines(), self._references(nodes))
         fn = t._builtin(up)
         if fn is None:
             if not t._strict_names:
-                # An array used before DIM reads as zero, as in QBASIC.
-                return '' if name.endswith('$') else 0
+                # An array used before DIM reads as zero.
+                t._assert_own_array(name)
+                return '' if is_string_kind(t._kind(name)) else 0
             raise ValueError(f"NOT A FUNCTION: {name}")
         return _apply(name, fn, args)
+
+    def _references(self, nodes: tuple) -> list[LValue | None]:
+        """What each argument of a FUNCTION names, for passing it by
+        reference: a variable or an array element, or None for a value."""
+        t = self.t
+        refs: list[LValue | None] = []
+        for node in nodes:
+            ref = None
+            if node[0] == 'name' and node[1] not in t.symbols.consts and node[1] in self.variables:
+                ref = LValue(node[1])
+            elif (node[0] == 'call' and node[2] and node[1] in t.arrays
+                  and not any(_calls(sub) for sub in node[2])):
+                ref = LValue(node[1], [evaluate(sub, self) for sub in node[2]])
+            refs.append(ref)
+        return refs
 
     def index(self, name: str, args: list) -> Any:
         if name in self.t.arrays and len(args) == 1:
@@ -1771,9 +2318,29 @@ class _Names:
     def bound(self, fn: str, name: str, args: list) -> int:
         return self.t._array_bound(fn, name, args[0] if args else 1)
 
+    def address(self, fn: str, name: str, subs: list) -> int:
+        """VARSEG and VARPTR of an array element: a segment of the emulated
+        memory that is this array's, and the element's place in it."""
+        t = self.t
+        if name not in t.arrays:
+            raise ValueError(f"ILLEGAL FUNCTION CALL: {fn}: {name} is not an array")
+        return t._array_segment(name) if fn == 'VARSEG' else t._memory_index(name, subs)[1] & 0xFFFF
+
+    def pointer(self, name: str, subs: list | None) -> str:
+        """VARPTR$ of a variable or element: a type byte and two that name it
+        to DRAW and PLAY (X runs the string there, = reads the number)."""
+        t = self.t
+        lv = LValue(name, subs)
+        key = (name, *(subs or ()))
+        held = t._pointers.setdefault(key, (len(t._pointers), lv))
+        code = _POINTER_KIND.get(re.sub(r'\*.*', '', t._lvalue_kind(lv)))
+        if code is None:
+            raise ValueError(f"TYPE MISMATCH: VARPTR$({name})")
+        return code + CP437[held[0] & 0xFF] + CP437[held[0] >> 8 & 0xFF]
+
     def length(self, node: tuple) -> int | None:
         """LEN of a variable, element or field whose type has a fixed size:
-        the bytes QBASIC stores it in (INTEGER 2, LONG 4, SINGLE 4, DOUBLE 8,
+        the bytes a file stores it in (INTEGER 2, LONG 4, SINGLE 4, DOUBLE 8,
         STRING * n n, a record the sum of its fields). None for a
         variable-length string, which LEN measures by its value."""
         t = self.t
@@ -1783,8 +2350,8 @@ class _Names:
             kind = t._kind(node[1])
         elif node[0] == 'call' and node[1] in t.arrays:
             kind = t._array_kind(node[1])
-        elif node[0] == 'field' and node[1][0] == 'call' and node[1][1] in t.symbols.array_types:
-            kind = t._path_kind(t.symbols.array_types[node[1][1]], node[2])
+        elif node[0] == 'field' and node[1][0] == 'call' and t._array_kind(node[1][1]) in t.symbols.types:
+            kind = t._path_kind(t._array_kind(node[1][1]), node[2])
         else:
             return None
         value = evaluate(node, self)
@@ -1809,19 +2376,30 @@ _ZERO_ARG = {
 }
 
 
+def _calls(node: Any) -> bool:
+    """Whether an expression calls anything, which evaluating it twice would repeat."""
+    return isinstance(node, tuple) and (node[:1] in (('call',), ('index',)) or any(map(_calls, node)))
+
+
 def _apply(name: str, fn: Any, args: list) -> Any:
+    """Call a built-in function; a DOUBLE argument makes a floating-point
+    result DOUBLE, as SQR(2#) is."""
     try:
-        return fn(*args)
+        value = fn(*args)
     except ValueError as e:
         raise ValueError(f"{name}: {e}") from None
     except ZeroDivisionError:
         raise ValueError("DIVISION BY ZERO") from None
+    if type(value) is float and any(type(a) is Double for a in args) and name.upper() != 'CSNG':
+        return Double(value)
+    return value
 
 
 _CONSTANTS = {
     'PI': math.pi, 'TAU': math.tau, 'E': math.e, 'SQRT2': math.sqrt(2),
-    'TRUE': True, 'FALSE': False,
+    'TRUE': -1, 'FALSE': 0,
 }
+BUILTIN_CONSTANTS = frozenset(_CONSTANTS)
 
 # Matrix literals take complex arguments to these.
 _COMPLEX_FUNCS = {'exp': cmath.exp, 'sqrt': cmath.sqrt, 'log': cmath.log,
@@ -1841,7 +2419,7 @@ def _builtin_table(safe_funcs: dict[str, Any]) -> dict[str, Any]:
 
 
 class ExpressionMixin(LanguageHost):
-    """Expression evaluation for QBasicTerminal (no eval())."""
+    """Expression evaluation for the terminal (no eval())."""
 
     # Unassigned names are an error while this is set. A running program
     # clears it, so its unassigned variables read as 0 (or ""), as in BASIC;
@@ -1853,14 +2431,14 @@ class ExpressionMixin(LanguageHost):
         'asin': math.asin, 'acos': math.acos, 'atan': math.atan,
         'atan2': math.atan2,
         'sqrt': math.sqrt, 'log': math.log, 'exp': math.exp,
-        # INT floors toward negative infinity, as in QBASIC (INT(-3.2) = -4).
+        # INT floors toward negative infinity (INT(-3.2) = -4).
         # FIX truncates toward zero (FIX(-3.2) = -3) for the other convention.
         'abs': abs, 'int': math.floor, 'fix': math.trunc, 'float': float,
         'min': min, 'max': max, 'round': _basic_round, 'len': len,
         'ceil': math.ceil, 'floor': math.floor,
-        # QBASIC spellings: SGN, SQR, ATN, and the conversions (CINT rounds).
+        # The BASIC spellings: SGN, SQR, ATN, and the conversions (CINT rounds).
         'sgn': _sgn, 'sqr': math.sqrt, 'atn': math.atan,
-        'cint': _cint, 'clng': _clng, 'csng': float, 'cdbl': float,
+        'cint': _cint, 'clng': _clng, 'csng': float, 'cdbl': Double,
     }
     _SAFE_CONSTS = {
         'PI': math.pi, 'pi': math.pi,
@@ -1956,12 +2534,10 @@ class ExpressionMixin(LanguageHost):
             raise ValueError(f"CANNOT EVALUATE: {expr}")
 
     def _eval_int(self, expr: Any, run_vars: MutableMapping[str, Any] | None = None) -> int:
-        """Evaluate to an exact integer for qubit indices and memory addresses.
-
-        Avoids the float round-trip of eval_expr so large hex/bit values and
-        indices keep full integer precision.
-        """
-        return int(self._safe_eval(expr, extra_ns=run_vars))
+        """Evaluate to an integer for memory addresses. Avoids the float
+        round-trip of eval_expr, so large hex and bit values keep full integer
+        precision."""
+        return round_half_even(self._safe_eval(expr, extra_ns=run_vars))
 
     def _eval_with_vars(self, expr: str, run_vars: Any) -> float | Any:
         """Evaluate expression with runtime variables.
@@ -1983,8 +2559,11 @@ class ExpressionMixin(LanguageHost):
             raise
 
     def _eval_condition(self, cond: str, run_vars: Any) -> bool:
-        """Evaluate a condition: any non-zero value is true."""
-        return bool(self._safe_eval(cond, extra_ns=run_vars))
+        """Evaluate a condition: any non-zero number is true."""
+        value = self._safe_eval(cond, extra_ns=run_vars)
+        if isinstance(value, str):
+            raise ValueError("TYPE MISMATCH: a condition needs a number")
+        return bool(value)
 
     # ── Matrix literals ─────────────────────────────────────────────────
 
@@ -2039,21 +2618,13 @@ class ExpressionMixin(LanguageHost):
 
     # ── Names ───────────────────────────────────────────────────────────
 
-    # Built-in constant names that may not be used as variable/array names, so a
-    # value like E never silently shadows (or is shadowed by) the constant.
-    _RESERVED_CONST_NAMES = frozenset({'PI', 'TAU', 'E', 'SQRT2', 'TRUE', 'FALSE'})
-
     def _assert_assignable(self, name: str) -> None:
-        """Reject assignment to a built-in constant name (case-insensitive)
-        or to a CONST."""
+        """Reject assignment to a CONST."""
         if name in self.symbols.consts:
             raise ValueError(f"DUPLICATE DEFINITION: '{name}' is a CONST")
-        if name.upper() in self._RESERVED_CONST_NAMES:
-            raise ValueError(
-                f"RESERVED: '{name}' is a built-in constant; choose another name")
 
     def _run_timer(self) -> float:
-        """TIMER: seconds since midnight, local time (as in QBASIC)."""
+        """TIMER: seconds since midnight, local time."""
         now = time.localtime()
         return now.tm_hour * 3600 + now.tm_min * 60 + now.tm_sec + (time.time() % 1.0)
 
@@ -2067,15 +2638,19 @@ class ExpressionMixin(LanguageHost):
         """TIME$: the time of day as hh:mm:ss."""
         return time.strftime('%H:%M:%S')
 
-    def _call_user_fn_expr(self, params: list[str], body: str, args: tuple) -> float:
-        """Call a DEF FN function from within expression evaluation."""
-        if len(args) < len(params):
-            missing = params[len(args):]
-            raise ValueError(
-                f"DEF FN requires {len(params)} argument(s), got {len(args)}; "
-                f"missing: {', '.join(missing)}"
-            )
-        ns: dict[str, Any] = {}
-        for i, pname in enumerate(params):
-            ns[pname] = args[i]
-        return float(self._safe_eval(body, extra_ns=ns))
+    def _call_def_fn(self, key: str, args: tuple) -> Any:
+        """The value of a one-line DEF FN function: its expression with the
+        arguments under its parameters' names, converted to the type its own
+        name gives it (FNup$ returns a string)."""
+        fn = self.symbols.fns[key]
+        params = fn['params']
+        if len(args) != len(params):
+            raise ValueError(f"ARGUMENT-COUNT MISMATCH: {key} takes {len(params)} argument(s), got {len(args)}")
+        given = NameTable(fold=self.symbols.fold)
+        for text, value in zip(params, args):
+            m = _RE_DECL.match(text)
+            if not m:
+                raise ValueError(f"SYNTAX ERROR: parameter '{text}' of {key}")
+            kind = type_text(m.group(3), m.group(4)) if m.group(3) else None
+            given[m.group(1)] = self._coerce(m.group(1), value, kind)
+        return self._coerce(key, self._safe_eval(fn['body'], extra_ns=given))

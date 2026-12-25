@@ -10,11 +10,11 @@ from typing import TYPE_CHECKING, Any, Callable
 import numpy as np
 
 from qubasic_core.host import ApplicationsHost
+from qubasic_core.noise import NoiseChannel
 from qubasic_core.simtools import heavy_hex_edges
 
 if TYPE_CHECKING:
     from qiskit import QuantumCircuit
-    from qiskit_aer import AerSimulator
 
 
 # ---------------------------------------------------------------------------
@@ -38,9 +38,12 @@ class BenchmarkingMixin(ApplicationsHost):
 
     # ── helpers ──────────────────────────────────────────────────────────
 
-    def _bench_backend(self) -> AerSimulator:
-        from qiskit_aer import AerSimulator
-        return AerSimulator(noise_model=self.noise.model) if self.noise.model else AerSimulator()
+    def _bench_counts(self, circuits: list[QuantumCircuit], shots: int) -> list[dict[str, int]]:
+        """Each benchmark circuit's histogram, from one job under the active
+        noise and device model with every gate run as written."""
+        layout = self._layout[:circuits[0].num_qubits] if self._layout else None
+        result = self._aer(circuits, shots, route=True, level=0, layout=layout)
+        return [dict(result.get_counts(k)) for k in range(len(circuits))]
 
     def _random_circuit(self, n: int, depth: int, rng: np.random.Generator) -> QuantumCircuit:
         """Brickwork random circuit: random U3 layer + CZ entangling layer."""
@@ -66,27 +69,23 @@ class BenchmarkingMixin(ApplicationsHost):
         perfect sampling, so F = 1 ideal with no finite-dimension bias (the raw
         estimator tops out at (D-1)/(D+1), only 0.6 at 2 qubits) and F decays
         toward 0 as noise scrambles the output."""
-        from qiskit import transpile
         parts = rest.split()
         n = int(parts[0]) if len(parts) > 0 else min(self.num_qubits, 4)
         depth = int(parts[1]) if len(parts) > 1 else 10
         trials = int(parts[2]) if len(parts) > 2 else 20
         rng = np.random.default_rng(self._seed)
-        backend = self._bench_backend()
         shots = max(500, self.shots)
         num_sum = 0.0
         den_sum = 0.0
         try:
             from qiskit.quantum_info import Statevector
+            circuits, ideal = [], []
             for _ in range(trials):
                 qc = self._random_circuit(n, depth, rng)
-                probs = np.abs(Statevector(qc).data) ** 2
-                qcm = qc.copy()
-                qcm.measure_all()
-                kw = {'shots': shots}
-                if self._seed is not None:
-                    kw['seed_simulator'] = int(rng.integers(1 << 30))
-                counts = backend.run(transpile(qcm, backend), **kw).result().get_counts()
+                ideal.append(np.abs(Statevector(qc).data) ** 2)
+                qc.measure_all()
+                circuits.append(qc)
+            for probs, counts in zip(ideal, self._bench_counts(circuits, shots)):
                 acc = 0.0
                 for bits, c in counts.items():
                     acc += probs[int(bits, 2)] * c
@@ -108,7 +107,6 @@ class BenchmarkingMixin(ApplicationsHost):
         computes each circuit's heavy outputs (probability above the median), and
         measures the heavy-output probability through the active noise model. The
         width passes if HOP > 2/3; quantum volume is then 2^n."""
-        from qiskit import transpile
         from qiskit.quantum_info import Statevector, random_unitary
         parts = rest.split()
         n = int(parts[0]) if len(parts) > 0 else min(self.num_qubits, 4)
@@ -118,11 +116,11 @@ class BenchmarkingMixin(ApplicationsHost):
             return
         rng = np.random.default_rng(self._seed)
         np.random.seed(self._seed if self._seed is not None else None)
-        backend = self._bench_backend()
         shots = max(500, self.shots)
         hops = []
         try:
             from qiskit import QuantumCircuit
+            circuits, ideal = [], []
             for _ in range(trials):
                 qc = QuantumCircuit(n)
                 for _layer in range(n):
@@ -130,13 +128,12 @@ class BenchmarkingMixin(ApplicationsHost):
                     for i in range(0, n - 1, 2):
                         a, b = perm[i], perm[i + 1]
                         qc.append(random_unitary(4, seed=int(rng.integers(1 << 30))), [a, b])
-                probs = np.abs(Statevector(qc).data) ** 2
+                ideal.append(np.abs(Statevector(qc).data) ** 2)
+                qc.measure_all()
+                circuits.append(qc)
+            for probs, counts in zip(ideal, self._bench_counts(circuits, shots)):
                 median = float(np.median(probs))
-                qcm = qc.copy()
-                qcm.measure_all()
-                counts = backend.run(transpile(qcm, backend), shots=shots).result().get_counts()
-                hop = sum(c for b, c in counts.items() if probs[int(b, 2)] > median) / shots
-                hops.append(hop)
+                hops.append(sum(c for b, c in counts.items() if probs[int(b, 2)] > median) / shots)
             mean_hop = float(np.mean(hops))
             passed = mean_hop > 2.0 / 3.0
             self.io.writeln(f"\n  Quantum volume test: width {n}, {trials} circuits")
@@ -152,14 +149,12 @@ class BenchmarkingMixin(ApplicationsHost):
     def _rb_survival(self, lengths: list[int], samples: int, interleave: tuple[list[str], np.ndarray] | None, rng: np.random.Generator) -> list[float]:
         """Mean survival per length for single-qubit RB, optionally interleaving
         a fixed gate-word after each random Clifford."""
-        from qiskit import QuantumCircuit, transpile
+        from qiskit import QuantumCircuit
         cliffords = self._single_qubit_cliffords()
         gate_method = {'H': 'h', 'S': 's'}
-        backend = self._bench_backend()
         shots = max(300, self.shots)
-        out = []
+        circuits = []
         for m in lengths:
-            ps = []
             for _ in range(samples):
                 qc = QuantumCircuit(1, 1)
                 net = np.eye(2, dtype=complex)
@@ -179,11 +174,9 @@ class BenchmarkingMixin(ApplicationsHost):
                 for g in cliffords[ridx][0]:
                     getattr(qc, gate_method[g])(0)
                 qc.measure(0, 0)
-                counts = backend.run(transpile(qc, backend, optimization_level=0),
-                                     shots=shots).result().get_counts()
-                ps.append(counts.get('0', 0) / sum(counts.values()))
-            out.append(float(np.mean(ps)))
-        return out
+                circuits.append(qc)
+        survived = [counts.get('0', 0) / shots for counts in self._bench_counts(circuits, shots)]
+        return [float(np.mean(survived[i:i + samples])) for i in range(0, len(survived), samples)]
 
     @staticmethod
     def _fit_decay(lengths: Sequence[int], survival: Sequence[float], fit_fn: Callable[..., tuple[list[float], float]]) -> float:
@@ -235,13 +228,12 @@ class BenchmarkingMixin(ApplicationsHost):
         Applies a random Clifford layer sequence then its exact inverse and
         measures the probability of returning to |0...0>, which decays with depth
         under noise. Scales beyond RB because it needs no full Clifford group."""
-        from qiskit import QuantumCircuit, transpile
+        from qiskit import QuantumCircuit
         parts = rest.split()
         max_len = int(parts[0]) if len(parts) > 0 else 16
         samples = int(parts[1]) if len(parts) > 1 else 10
         n = self.num_qubits
         rng = np.random.default_rng(self._seed)
-        backend = self._bench_backend()
         shots = max(300, self.shots)
         lengths = []
         m = 1
@@ -251,29 +243,22 @@ class BenchmarkingMixin(ApplicationsHost):
         try:
             self.io.writeln(f"\n  Mirror benchmarking ({n} qubits):")
             self.io.writeln(f"  {'length':>8}  {'return P':>9}")
+            circuits = []
             for m in lengths:
-                ps = []
                 for _ in range(samples):
                     qc = QuantumCircuit(n, n)
-                    layers = []
                     for _d in range(m):
-                        layer = []
                         for q in range(n):
-                            gate = ('h', 's', 'x', 'id')[int(rng.integers(4))]
-                            getattr(qc, gate)(q)
-                            layer.append((gate, q))
+                            getattr(qc, ('h', 's', 'x', 'id')[int(rng.integers(4))])(q)
                         for q in range(0, n - 1, 2):
                             qc.cx(q, q + 1)
-                            layer.append(('cx', q))
-                        layers.append(layer)
                     qc.barrier()
-                    qc2 = qc.inverse()
-                    full = qc.compose(qc2)
+                    full = qc.compose(qc.inverse())
                     full.measure(range(n), range(n))
-                    counts = backend.run(transpile(full, backend, optimization_level=0),
-                                         shots=shots).result().get_counts()
-                    ps.append(counts.get('0' * n, 0) / sum(counts.values()))
-                self.io.writeln(f"  {m:>8}  {float(np.mean(ps)):>9.4f}")
+                    circuits.append(full)
+            back = [counts.get('0' * n, 0) / shots for counts in self._bench_counts(circuits, shots)]
+            for k, m in enumerate(lengths):
+                self.io.writeln(f"  {m:>8}  {float(np.mean(back[k * samples:(k + 1) * samples])):>9.4f}")
         except Exception as e:
             self.io.writeln(f"?MIRROR ERROR: {e}")
 
@@ -285,8 +270,10 @@ class BenchmarkingMixin(ApplicationsHost):
         Prepares an informationally complete product-fiducial set, evolves each
         input through the circuit, measures every Pauli-basis setting, and
         linear-inverts the expectations into the process Pauli Transfer Matrix
-        (4x4 for one qubit, 16x16 for two). With a noise model active the
-        estimate reflects the noisy channel."""
+        (4x4 for one qubit, 16x16 for two). The same experiment without the
+        program calibrates the preparations and the measurements, so with a
+        noise model active the estimate is the program's noisy channel, in
+        the frame of the measurements GST cannot tell from the ideal one."""
         n = self.num_qubits
         if n not in (1, 2):
             self.io.writeln("?GST is implemented for 1-2 qubits (set QUBITS 1 or 2)")
@@ -296,15 +283,11 @@ class BenchmarkingMixin(ApplicationsHost):
             return
         import itertools as _it
 
-        from qiskit import QuantumCircuit, transpile
+        from qiskit import QuantumCircuit
         preps1 = {'Z+': [], 'Z-': [('x',)], 'X+': [('h',)], 'Y+': [('h',), ('s',)]}
         meas1 = {'Z': [], 'X': [('h',)], 'Y': [('sdg',), ('h',)]}
-        # Pauli vectors (I, X, Y, Z components) of the fiducial inputs.
-        sb = {'Z+': (1, 0, 0, 1), 'Z-': (1, 0, 0, -1),
-              'X+': (1, 1, 0, 0), 'Y+': (1, 0, 1, 0)}
         try:
-            base, _ = self.build_circuit()
-            backend = self._bench_backend()
+            base, _ = self._program_circuit()
             shots = max(2000, self.shots)
             prep_names = list(_it.product(preps1, repeat=n))   # index 0 = qubit 0
             set_names = list(_it.product(meas1, repeat=n))
@@ -312,41 +295,46 @@ class BenchmarkingMixin(ApplicationsHost):
             # Pauli index: base-4 digits per qubit (I,X,Y,Z), qubit 0 least
             # significant. Every sub-Pauli of a setting (I on any subset)
             # marginalizes out of the same counts.
-            E = np.zeros((len(prep_names), dim))
-            E[:, 0] = 1.0
-            for pi, pn in enumerate(prep_names):
-                for sn in set_names:
-                    qc = QuantumCircuit(n, n)
-                    for q in range(n):
-                        for g in preps1[pn[q]]:
-                            getattr(qc, g[0])(q)
-                    qc = qc.compose(base)
-                    for q in range(n):
-                        for g in meas1[sn[q]]:
-                            getattr(qc, g[0])(q)
-                    qc.measure(range(n), range(n))
-                    counts = backend.run(transpile(qc, backend), shots=shots).result().get_counts()
-                    tot = sum(counts.values())
-                    for mask in range(1, 2 ** n):
-                        idx = sum((('X', 'Y', 'Z').index(sn[q]) + 1) * 4 ** q
-                                  for q in range(n) if mask >> q & 1)
-                        acc = 0.0
-                        for bits, c in counts.items():
-                            sgn = 1
-                            for q in range(n):
-                                if mask >> q & 1 and bits[len(bits) - 1 - q] == '1':
-                                    sgn = -sgn
-                            acc += sgn * c
-                        E[pi, idx] = acc / tot
-            # Input matrix S (products of fiducial Pauli vectors, qubit 0 as the
-            # least-significant kron factor); the PTM solves E = S R^T.
-            S = np.zeros((len(prep_names), dim))
-            for pi, pn in enumerate(prep_names):
-                v = np.array([1.0])
-                for q in range(n - 1, -1, -1):
-                    v = np.kron(v, np.array(sb[pn[q]], dtype=float))
-                S[pi] = v
-            R = np.linalg.lstsq(S, E, rcond=None)[0].T
+            circuits = []
+            for body in (None, base):                  # the fiducials alone, then around the program
+                for pn in prep_names:
+                    for sn in set_names:
+                        qc = QuantumCircuit(n, n)
+                        for q in range(n):
+                            for g in preps1[pn[q]]:
+                                getattr(qc, g[0])(q)
+                        qc.barrier()
+                        if body is not None:
+                            qc = qc.compose(body)
+                            qc.barrier()
+                        for q in range(n):
+                            for g in meas1[sn[q]]:
+                                getattr(qc, g[0])(q)
+                        qc.measure(range(n), range(n))
+                        circuits.append(qc)
+            histograms = iter(self._bench_counts(circuits, shots))
+            tables = []
+            for _body in range(2):
+                E = np.zeros((len(prep_names), dim))
+                E[:, 0] = 1.0
+                for pi in range(len(prep_names)):
+                    for sn in set_names:
+                        counts = next(histograms)
+                        for mask in range(1, 2 ** n):
+                            idx = sum((('X', 'Y', 'Z').index(sn[q]) + 1) * 4 ** q
+                                      for q in range(n) if mask >> q & 1)
+                            acc = 0.0
+                            for bits, c in counts.items():
+                                sgn = 1
+                                for q in range(n):
+                                    if mask >> q & 1 and bits[len(bits) - 1 - q] == '1':
+                                        sgn = -sgn
+                                acc += sgn * c
+                            E[pi, idx] = acc / shots
+                tables.append(E)
+            # Rows of a table are S (R M)^T for inputs S and measurements M, so
+            # the program's R is what turns the empty experiment's into its own.
+            R = np.linalg.lstsq(tables[0], tables[1], rcond=None)[0].T
 
             def _label(idx: int) -> str:
                 return ''.join('IXYZ'[(idx >> (2 * q)) & 3]
@@ -371,7 +359,7 @@ class BenchmarkingMixin(ApplicationsHost):
         """CONCURRENCE [a b] — Wootters concurrence of the two-qubit pair (a, b).
 
         0 for a product state, 1 for a maximally entangled (Bell) pair."""
-        sv = self._active_sv
+        sv = self._active_state
         if sv is None:
             self._no_state()
             return
@@ -393,7 +381,7 @@ class BenchmarkingMixin(ApplicationsHost):
 
         Partial-transposes subsystem A (the listed qubits, default qubit 0) and
         returns N = (||rho^{T_A}||_1 - 1) / 2. 0.5 for a Bell pair."""
-        sv = self._active_sv
+        sv = self._active_state
         if sv is None:
             self._no_state()
             return
@@ -406,7 +394,8 @@ class BenchmarkingMixin(ApplicationsHost):
                     raise ValueError(f"qubit {q} out of range (0-{n - 1})")
             # A pure state's negativity follows from its Schmidt coefficients
             # across A | rest, so the 4^n partial transpose is never built.
-            neg, logneg = st.negativity_pure(st.schmidt_probs(sv, A, n))
+            neg, logneg = (st.negativity_mixed(sv, A, n) if st.is_mixed(sv)
+                           else st.negativity_pure(st.schmidt_probs(sv, A, n)))
             self.io.writeln(f"  Negativity (A={A}) = {neg:.6f}")
             self.io.writeln(f"  Logarithmic negativity = {logneg:.6f}")
             self.variables['_NEGATIVITY'] = float(neg)
@@ -478,7 +467,6 @@ class ResourceMixin(ApplicationsHost):
     """Resource estimation, calibrated device models, and circuit optimization."""
 
     _SC_THRESHOLD = SC_THRESHOLD
-    _SC_A = SC_A
 
     def cmd_resources(self, rest: str) -> None:
         """RESOURCES <target_logical_error> <physical_error> — surface-code distance, physical qubits and runtime for a target logical error rate.
@@ -549,8 +537,9 @@ class ResourceMixin(ApplicationsHost):
         device with no network.
         DEVICE IBM <device> builds Aer's noise model from a real IBM device's
         current calibration (its T1, T2, gate and readout errors) and routes on
-        its coupling map, through the saved Qiskit Runtime account. DEVICE OFF
-        clears it."""
+        its coupling map, through the saved Qiskit Runtime account. A run that
+        goes shot by shot is not routed: each gate takes the errors of the
+        device's own gates it compiles to. DEVICE OFF clears it."""
         parts = rest.split()
         if not parts:
             coupling = 'set' if self._coupling_map else 'none'
@@ -558,13 +547,10 @@ class ResourceMixin(ApplicationsHost):
                             f"coupling={coupling}")
             return
         if parts[0].upper() in ('OFF', 'NONE'):
-            self.noise.model = None
-            self.noise.spec = None
-            self.noise.idle = None
+            self._use_noise(NoiseChannel())
             self._device_spec = None
             self._coupling_map = None
             self._device_target = None
-            self._circuit_cache_key = None
             self.io.writeln("DEVICE OFF")
             return
         if parts[0].upper() == 'IBM':
@@ -573,19 +559,17 @@ class ResourceMixin(ApplicationsHost):
                     raise ValueError("DEVICE IBM needs a device name (QPU LIST shows them)")
                 from qiskit_aer.noise import NoiseModel
                 backend = self._ibm_service().backend(parts[1])
-                self.noise.model = NoiseModel.from_backend(backend)
-                self.noise.spec = None
+                model = NoiseModel.from_backend(backend)
                 props = backend.target.qubit_properties or []
 
                 def us(value: Any) -> float:
                     return float(value) * 1e6 if value else float('inf')
-                self.noise.idle = (tuple(us(p.t1 if p else None) for p in props),
-                                   tuple(us(p.t2 if p else None) for p in props))
+                self._use_noise(NoiseChannel(model, idle=(tuple(us(p.t1 if p else None) for p in props),
+                                                          tuple(us(p.t2 if p else None) for p in props))))
                 self._device_target = backend.target
                 self._coupling_map = None
                 self._basis_gates = None
                 self._device_spec = f"IBM {parts[1]}"
-                self._circuit_cache_key = None
                 self.io.writeln(f"DEVICE IBM {parts[1]}: {backend.num_qubits} qubits; noise from its "
                                 f"current calibration, routed on its coupling map")
             except Exception as e:
@@ -639,13 +623,10 @@ class ResourceMixin(ApplicationsHost):
             from qiskit_aer.noise import RelaxationNoisePass
             width = max(n, self.num_qubits)
             nm._custom_noise_passes.append(RelaxationNoisePass([t1] * width, [t2] * width, op_types=Delay))
-            self.noise.model = nm
-            self.noise.idle = ((t1 * 1e6,) * width, (t2 * 1e6,) * width)
+            self._use_noise(NoiseChannel(nm, idle=((t1 * 1e6,) * width, (t2 * 1e6,) * width)))
             self._device_target = None
             self._coupling_map = edges if topo not in ('all', 'full') else None
-            self.noise.spec = None
             self._device_spec = f"{topo} {n} {t1 * 1e6:g} {t2 * 1e6:g}"
-            self._circuit_cache_key = None
             self.io.writeln(f"DEVICE {topo}: {n} qubits, T1={t1 * 1e6:.0f}us T2={t2 * 1e6:.0f}us, "
                             f"thermal noise + coupling map loaded")
         except Exception as e:
@@ -697,8 +678,10 @@ class ResourceMixin(ApplicationsHost):
 # gives. A job costs a fixed overhead beyond its shots, so a SWEEP sends all
 # its points together, up to the 300 circuits a job holds, and MITIGATE
 # READOUT's two calibration circuits travel in the same job, on the device
-# qubits the program landed on. Programs that read measured bits as numbers
-# run live, shot by shot, and stay on the simulator.
+# qubits the results were read from. They measure into registers of their own
+# (noise.CALIBRATIONS), so QPU JOB knows them in any session. Programs that
+# read measured bits as numbers run live, shot by shot, and stay on the
+# simulator.
 # ---------------------------------------------------------------------------
 
 QPU_MAX_CIRCUITS = 300
@@ -719,9 +702,9 @@ class HardwareMixin(ApplicationsHost):
     def _init_hardware(self) -> None:
         self._ibm: Any = None                       # the QiskitRuntimeService, made on first use
         self._ibm_jobs: list[tuple[str, str]] = []  # (job id, device) of each QPU run
-        # job id -> (the SWEEP's variable and values, or None; the program qubits
-        # behind each result bit when the job ends with readout calibrations, or None)
-        self._ibm_runs: dict[str, tuple[tuple[str, list[float]] | None, list[int] | None]] = {}
+        # job id -> (the SWEEP's variable and values, or None; the calibration's
+        # bit for each result bit of each circuit, or None without one)
+        self._ibm_runs: dict[str, tuple[tuple[str, list[float]] | None, list[list[int]] | None]] = {}
 
     def _ibm_service(self) -> Any:
         if self._ibm is None:
@@ -804,8 +787,10 @@ class HardwareMixin(ApplicationsHost):
         var = None
         if sweep is not None:
             var, start, end, steps = sweep
-            if not 1 <= steps <= QPU_MAX_CIRCUITS:
-                raise ValueError(f"SWEEP takes 1 to {QPU_MAX_CIRCUITS} steps, the most a job holds")
+            most = QPU_MAX_CIRCUITS - (0 if self.noise.readout is None else 2)
+            if not 1 <= steps <= most:
+                beside = " beside MITIGATE READOUT's calibrations" if most < QPU_MAX_CIRCUITS else ""
+                raise ValueError(f"SWEEP takes 1 to {most} steps, the most a job holds{beside}")
             values = [start] if steps == 1 else [start + (end - start) * k / (steps - 1) for k in range(steps)]
         had, prior = (var in self.variables, self.variables.get(var)) if var else (False, None)
         circuits = []
@@ -841,19 +826,20 @@ class HardwareMixin(ApplicationsHost):
 
         from qiskit.transpiler import generate_preset_pass_manager
 
-        from qubasic_core.noise import readout_circuits
+        from qubasic_core.noise import measured_qubits, on_clock, readout_circuits
         layout = self._layout_for(n) if self._layout else None
-        measured = None
+        bits = None
         with warnings.catch_warnings():                 # a DELAY rounded to the device's clock cycle
             warnings.filterwarnings('ignore', message=r'Duration is rounded', category=UserWarning)
-            isa = generate_preset_pass_manager(backend=backend, optimization_level=1,
-                                               initial_layout=layout).run(circuits)
-            if self.noise.readout is not None:          # calibrate the qubits the program landed on
-                placed = layout or (list(isa[0].layout.initial_index_layout(filter_ancillas=True))
-                                    if isa[0].layout is not None else None)
-                isa += generate_preset_pass_manager(backend=backend, optimization_level=1,
-                                                    initial_layout=placed).run(readout_circuits(n))
-                measured = list(self._measure_subset or range(n))
+            isa = generate_preset_pass_manager(backend=backend, optimization_level=1, initial_layout=layout).run(
+                [on_clock(qc, backend.target) for qc in circuits])
+            if self.noise.readout is not None:          # calibrate the qubits the results are read from
+                read = [measured_qubits(qc) for qc in isa]
+                wires = list(dict.fromkeys(q for each in read for q in each))
+                bits = [[wires.index(q) for q in each] for each in read]
+                isa += generate_preset_pass_manager(
+                    backend=backend, optimization_level=1,
+                    initial_layout=list(range(max(wires) + 1))).run(readout_circuits(wires))
         sampler = _runtime().SamplerV2(mode=backend)
         if 'DD' in flags:
             sampler.options.dynamical_decoupling.enable = True
@@ -863,8 +849,8 @@ class HardwareMixin(ApplicationsHost):
             sampler.options.twirling.enable_measure = True
         job = sampler.run(isa, shots=shots)
         self._ibm_jobs.append((job.job_id(), name))
-        self._ibm_runs[job.job_id()] = ((sweep[0], values) if sweep and values else None, measured)
-        calib = " and 2 readout calibrations" if measured is not None else ""
+        self._ibm_runs[job.job_id()] = ((sweep[0], values) if sweep and values else None, bits)
+        calib = " and 2 readout calibrations" if bits is not None else ""
         if values is None:
             two = sum(1 for inst in isa[0].data if inst.operation.num_qubits == 2)
             self.io.writeln(f"QPU {name}: job {job.job_id()} queued, {shots} shots{calib}, depth {isa[0].depth()}, "
@@ -876,24 +862,31 @@ class HardwareMixin(ApplicationsHost):
 
     def _qpu_collect(self, job: Any) -> None:
         """Wait for a job, then keep and show its histogram, or for a sweep
-        a row per point and the chart, readout-corrected when the job ends
-        with calibrations, and the QPU time it spent."""
+        a row per point and the chart, readout-corrected when the job holds
+        calibrations, and the QPU time it spent."""
+        from qubasic_core.noise import CALIBRATIONS, correct_readout, readout_errors
         result = job.result()
         counts = []
+        calibration: dict[str, dict[str, int]] = {}
         for k in range(len(result)):
             data = result[k].data
             registers = list(data.keys())
-            name = next((r for r in ('sub', 'meas') if r in registers), registers[0])
-            counts.append(dict(getattr(data, name).get_counts()))
-        sweep, measured = self._ibm_runs.get(job.job_id(), (None, None))
+            name = next((r for r in (*CALIBRATIONS, 'sub', 'meas') if r in registers), registers[0])
+            found = dict(getattr(data, name).get_counts())
+            if name in CALIBRATIONS:
+                calibration[name] = found
+            else:
+                counts.append(found)
+        sweep, bits = self._ibm_runs.get(job.job_id(), (None, None))
         mitigated = None
-        if measured is not None and len(counts) >= 3:
-            from qubasic_core.noise import correct_readout, readout_errors
-            from0, from1 = counts[-2], counts[-1]
-            counts = counts[:-2]
+        if len(calibration) == 2:
             try:
-                full = readout_errors(from0, from1, len(next(iter(from0)).replace(' ', '')))
-                mitigated = [correct_readout(c, [full[q] for q in measured]) for c in counts]
+                from0, from1 = (calibration[name] for name in CALIBRATIONS)
+                width = len(next(iter(from0)).replace(' ', ''))
+                errors = readout_errors(from0, from1, width)
+                if bits is None:                       # sent by another session
+                    bits = self._calibrated_bits(job, len(counts), width)
+                mitigated = [correct_readout(c, [errors[b] for b in each]) for c, each in zip(counts, bits)]
             except ValueError as e:
                 self.io.writeln(f"  (readout not corrected: {e})")
         self.last_counts = counts[-1]
@@ -923,3 +916,20 @@ class HardwareMixin(ApplicationsHost):
             shown = [{k: round(v * shots) for k, v in m.items() if round(v * shots)} for m in mitigated]
         tops = [self._sweep_row(var, val, c) for val, c in zip(values, shown)]
         self._sweep_chart(var, values, tops)
+
+    @staticmethod
+    def _calibrated_bits(job: Any, points: int, width: int) -> list[list[int]]:
+        """For each result bit of a job's circuits, the bit of its readout
+        calibration (`width` bits) that measured the same device qubit, from
+        the circuits the job was sent with. A lone circuit's calibration has
+        its bits in its order."""
+        from qubasic_core.noise import CALIBRATIONS, measured_qubits
+        if points == 1:
+            return [list(range(width))]
+        try:
+            circuits = [getattr(pub, 'circuit', None) or pub[0] for pub in job.inputs['pubs']]
+            wires = next([qc.find_bit(inst.qubits[0]).index for inst in qc.data if inst.operation.name == 'measure']
+                         for qc in circuits if qc.cregs[-1].name == CALIBRATIONS[0])
+            return [[wires.index(q) for q in measured_qubits(qc)] for qc in circuits[:points]]
+        except Exception as e:
+            raise ValueError(f"the job's circuits, which place its calibrations, cannot be read: {e}") from None

@@ -346,10 +346,6 @@ def _pmul(a: str, b: str) -> str:
         raise ValueError(f"Pauli strings must be over IXYZ (got {e.args[0]})") from None
 
 
-def _weight(p: str) -> int:
-    return sum(1 for c in p if c != 'I')
-
-
 class CodesMixin(ApplicationsHost):
     """Named stabilizer codes, their parameters and encoding demonstrations."""
 

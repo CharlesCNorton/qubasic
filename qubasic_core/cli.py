@@ -11,10 +11,10 @@ import secrets
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from qubasic_core.editing import ProgramMgmtMixin
-from qubasic_core.terminal import QBasicTerminal
+if TYPE_CHECKING:
+    from qubasic_core.terminal import QubasicTerminal
 
 # ---------------------------------------------------------------------------
 # QUBASIC — command-line entry point.
@@ -66,16 +66,17 @@ USAGE = (
 )
 
 
-def run_script(path: str, terminal: 'QBasicTerminal') -> None:
-    """Run a .qb script file (multi-line DEF blocks included), or a QBASIC
+def run_script(path: str, terminal: 'QubasicTerminal') -> None:
+    """Run a .qb script file (multi-line DEF blocks included), or a BASIC
     source file (.bas), which is numbered and RUN.
 
     After loading all lines, auto-runs the program if it contains
     numbered lines with a MEASURE statement.
     """
+    from qubasic_core.editing import ProgramMgmtMixin
     if path.lower().endswith('.bas'):
-        # QBASIC source runs from the top, as RUN does in QBASIC.
-        terminal._load_bas(path)
+        # BASIC source runs from the top, whether or not it measures.
+        terminal._replace_program(path)
         terminal.cmd_run()
         return
     with open(path, 'r', encoding='utf-8-sig') as f:
@@ -86,7 +87,7 @@ def run_script(path: str, terminal: 'QBasicTerminal') -> None:
     # Auto-run if the program has a reachable MEASURE (incl. in subs / IF
     # clauses), unless the script already issued an explicit RUN (which would
     # otherwise execute and print the program twice).
-    explicit_run = any(l.strip().upper() == 'RUN' for l in lines)
+    explicit_run = any(l.upper().split()[:1] == ['RUN'] for l in lines)
     if (terminal.program and not explicit_run
             and terminal._program_has_measure(sorted(terminal.program))):
         terminal.cmd_run()
@@ -135,6 +136,9 @@ def main() -> None:
         print("Type HELP inside the REPL for full command reference.")
         sys.exit(0)
 
+    # The interpreter brings in Qiskit, which --help and --version do without.
+    from qubasic_core.terminal import QubasicTerminal
+
     if kernel_install:
         try:
             from qubasic_core.jupyter_kernel import install_kernelspec
@@ -161,7 +165,7 @@ def main() -> None:
         from qubasic_core.parser import GATE_TABLE
 
         def _doc_parts(mname: str) -> tuple[str, str]:
-            doc = (getattr(getattr(QBasicTerminal, mname, None), '__doc__', '') or '').strip()
+            doc = (getattr(getattr(QubasicTerminal, mname, None), '__doc__', '') or '').strip()
             line = doc.split('\n')[0].strip()
             # Docstrings format the first line as "SIGNATURE — description".
             for sep in ('—', ' - '):
@@ -171,8 +175,8 @@ def main() -> None:
             return '', line
 
         cmds = []
-        for tbl, takes in ((QBasicTerminal._CMD_WITH_ARG, True),
-                           (QBasicTerminal._CMD_NO_ARG, False)):
+        for tbl, takes in ((QubasicTerminal._CMD_WITH_ARG, True),
+                           (QubasicTerminal._CMD_NO_ARG, False)):
             for cname, mname in tbl.items():
                 sig, hlp = _doc_parts(mname)
                 cmds.append({'name': cname, 'takes_arg': takes,
@@ -196,7 +200,7 @@ def main() -> None:
         print(_json.dumps(spec, indent=2))
         sys.exit(0)
 
-    term = QBasicTerminal()
+    term = QubasicTerminal()
     # JSON mode implies agent use, so confine file writes to the working dir.
     term.agent_mode = agent_mode or json_mode
     if seed_val is not None:
@@ -259,7 +263,7 @@ if __name__ == '__main__':
 #     qubasic --web 9000       Custom port
 #     QUBASIC_WEB_HOST=0.0.0.0 qubasic --web    Expose on the LAN
 #
-# One QBasicTerminal per server (a session, like the REPL). The page POSTs each
+# One terminal per server (a session, like the REPL). The page POSTs each
 # line to /run and appends the output. A random URL token gates every request;
 # the server binds to localhost unless QUBASIC_WEB_HOST says otherwise. No
 # external assets, no dependencies beyond the standard library.
@@ -287,7 +291,7 @@ class BufferIO:
         raise EOFError
 
 
-def run_line(term: QBasicTerminal, line: str, port: BufferIO) -> str:
+def run_line(term: QubasicTerminal, line: str, port: BufferIO) -> str:
     """Process one line on `term` with its output captured through `port`
     (and stdout, for the few paths that print directly)."""
     old_io, old_stdout = term.io, sys.stdout
@@ -353,9 +357,9 @@ inp.addEventListener('keydown', async (e) => {
 def make_server(port: int = 8811, host: str | None = None) -> tuple[ThreadingHTTPServer, str]:
     """(server, token): a ready HTTP server with its own terminal. Port 0
     picks a free port (server.server_address has it)."""
-    from qubasic_core.terminal import QBasicTerminal
+    from qubasic_core.terminal import QubasicTerminal
 
-    term = QBasicTerminal()
+    term = QubasicTerminal()
     term.agent_mode = True                     # confine file writes to the cwd
     token = secrets.token_urlsafe(12)
     host = host or os.environ.get('QUBASIC_WEB_HOST', '127.0.0.1')

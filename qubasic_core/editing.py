@@ -14,9 +14,18 @@ from pathlib import Path
 from typing import Any, Callable
 
 from qubasic_core.engine import MAX_INCLUDE_DEPTH
-from qubasic_core.expression import Record
+from qubasic_core.expression import BasicArray, Record, text_of
 from qubasic_core.host import LanguageHost
-from qubasic_core.parser import GATE_TABLE, RE_CHAIN, RE_DEF_BEGIN, RE_DEF_SINGLE, RE_MERGE, parse_stmt
+from qubasic_core.parser import (
+    GATE_TABLE,
+    RE_CHAIN,
+    RE_DEF_BEGIN,
+    RE_DEF_SINGLE,
+    RE_MERGE,
+    _split_colon_stmts,
+    parse_stmt,
+    strip_comment,
+)
 
 # ---------------------------------------------------------------------------
 # QUBASIC program editing commands: LIST, NEW, DELETE, RENUM, DEF, TYPE, CIRCUIT_DEF, REG, LET, UNDO.
@@ -25,21 +34,26 @@ from qubasic_core.parser import GATE_TABLE, RE_CHAIN, RE_DEF_BEGIN, RE_DEF_SINGL
 # Line-number references RENUM rewrites: the keyword (group 1) and the
 # number or comma list of numbers after it (group 2).
 _RENUM_REFS = (
-    re.compile(r'(\b(?:GOTO|GOSUB)\s+)(\d+(?:\s*,\s*\d+)*)', re.IGNORECASE),
+    re.compile(r'(\bGO\s*(?:TO|SUB)\s+)(\d+(?:\s*,\s*\d+)*)', re.IGNORECASE),
     re.compile(r'(\b(?:RETURN|RESTORE|RESUME)\s+)(\d+)\b', re.IGNORECASE),
     re.compile(r'(\bTHEN\s+)(\d+)(?=\s*(?:$|ELSE\b|:))', re.IGNORECASE),
     re.compile(r'(\bELSE\s+)(\d+)(?=\s*(?:$|:))', re.IGNORECASE),
+    re.compile(r'(\bERL\s*[=<>]+\s*)(\d+)\b', re.IGNORECASE),
 )
 
 
 def renumber_refs(text: str, line_map: dict[int, int]) -> str:
     """`text` with every line-number reference mapped through line_map,
-    outside string literals; a comment line is left as it is."""
+    outside string literals and comments."""
     stripped = text.lstrip()
     if stripped.upper().startswith('REM') or stripped.startswith("'"):
         return text
+    code = strip_comment(text)
+    text, comment = (code, text[len(code):]) if text.startswith(code) else (text, '')
 
     def remap(m: re.Match) -> str:
+        if m.group(2) == '0' and re.search(r'(\bERROR\s+GO\s*TO|\bRESUME)\s*$', m.string[:m.end(1)], re.IGNORECASE):
+            return m.group()                    # ON ERROR GOTO 0 and RESUME 0 name no line
         nums = re.sub(r'\d+', lambda d: str(line_map.get(int(d.group()), int(d.group()))),
                       m.group(2))
         return m.group(1) + nums
@@ -48,11 +62,11 @@ def renumber_refs(text: str, line_map: dict[int, int]) -> str:
     for i in range(0, len(pieces), 2):
         for pattern in _RENUM_REFS:
             pieces[i] = pattern.sub(remap, pieces[i])
-    return '"'.join(pieces)
+    return '"'.join(pieces) + comment
 
 
 class EditingMixin(LanguageHost):
-    """Program editing and definition commands for QBasicTerminal."""
+    """Program editing and definition commands for the terminal."""
 
     def cmd_list(self, rest: str = '') -> None:
         """LIST [SUBS | VARS | ARRAYS] — show the program, or its procedures, variables or arrays."""
@@ -120,7 +134,7 @@ class EditingMixin(LanguageHost):
             self.debug.breakpoints = {line_map.get(b, b) for b in self.debug.breakpoints}
         self.io.writeln(f"RENUMBERED {len(new_prog)} LINES (start={start}, step={step})")
         # Computed jumps (ON <var> GOTO via runtime values) can't be remapped statically.
-        if any(re.search(r'\bON\b.*\bGO(TO|SUB)\b', s, re.IGNORECASE)
+        if any(re.search(r'\bON\b.*\bGO\s*(TO|SUB)\b', s, re.IGNORECASE)
                for s in new_prog.values()):
             self.io.writeln("  (note: verify any computed ON..GOTO/GOSUB targets)")
 
@@ -135,15 +149,12 @@ class EditingMixin(LanguageHost):
 
         # DEF FN name(params) = expr — a user expression function, same as the
         # in-program form, so it works at the prompt too.
-        if upper.startswith('FN'):
-            from qubasic_core.parser import RE_DEF_FN
-            fm = RE_DEF_FN.match(f"DEF {rest}")
-            if fm:
-                fparams = [p.strip() for p in fm.group(2).split(',') if p.strip()]
-                self.symbols.fns['FN' + fm.group(1).upper()] = {
-                    'params': fparams, 'body': fm.group(3).strip()}
-                self.io.writeln(f"DEF FN {fm.group(1).upper()}({', '.join(fparams)})")
-                return
+        from qubasic_core.parser import DefFnStmt
+        fn = parse_stmt(f"DEF {rest}")
+        if isinstance(fn, DefFnStmt):
+            params = self._define_fn(fn)['params']
+            self.io.writeln(f"DEF FN {fn.name.upper()}({', '.join(params)})")
+            return
 
         m = RE_DEF_SINGLE.match(rest)
         if not m:
@@ -154,8 +165,8 @@ class EditingMixin(LanguageHost):
         params = [p.strip() for p in m.group(2).split(',')] if m.group(2) else []
         body = [s.strip() for s in m.group(3).split(':') if s.strip()]
         if name in GATE_TABLE:
-            from qubasic_core.engine import QBasicSyntaxError
-            raise QBasicSyntaxError(f"CANNOT REDEFINE BUILT-IN GATE {name}")
+            from qubasic_core.engine import QubasicSyntaxError
+            raise QubasicSyntaxError(f"CANNOT REDEFINE BUILT-IN GATE {name}")
         self.subroutines[name] = {'body': body, 'params': params}
         if params:
             self.io.writeln(f"DEF {name}({', '.join(params)}) ({len(body)} gates)")
@@ -171,8 +182,8 @@ class EditingMixin(LanguageHost):
         name = m.group(1).upper()
         params = [p.strip() for p in m.group(2).split(',')] if m.group(2) else []
         if name in GATE_TABLE:
-            from qubasic_core.engine import QBasicSyntaxError
-            raise QBasicSyntaxError(f"CANNOT REDEFINE BUILT-IN GATE {name}")
+            from qubasic_core.engine import QubasicSyntaxError
+            raise QubasicSyntaxError(f"CANNOT REDEFINE BUILT-IN GATE {name}")
 
         body = []
         self.io.writeln(f"  DEF {name} (type gates, DEF END to finish)")
@@ -243,10 +254,8 @@ class EditingMixin(LanguageHost):
             return
         name = m.group(1).upper()
         start, end = int(m.group(2)), int(m.group(3))
-        body = []
-        for ln in sorted(self.program.keys()):
-            if start <= ln <= end:
-                body.append(self.program[ln])
+        body = [part for ln in sorted(self.program) if start <= ln <= end
+                for part in _split_colon_stmts(strip_comment(self.program[ln]))]
         if not body:
             self.io.writeln(f"?NO LINES IN RANGE {start}-{end}")
             return
@@ -266,8 +275,8 @@ class EditingMixin(LanguageHost):
         # Allocate starting after existing registers
         start = sum(s for _, s in self.registers.values())
         if start + size > self.num_qubits:
-            from qubasic_core.engine import QBasicRangeError
-            raise QBasicRangeError(f"NOT ENOUGH QUBITS (need {start+size}, have {self.num_qubits})")
+            from qubasic_core.engine import QubasicRangeError
+            raise QubasicRangeError(f"NOT ENOUGH QUBITS (need {start+size}, have {self.num_qubits})")
 
         self.registers[name] = (start, size)
         self.io.writeln(f"REG {name} = qubits {start}-{start+size-1}")
@@ -379,7 +388,7 @@ class EditorState:
 
 
 class ProgramMgmtMixin(LanguageHost):
-    """Program management commands for QBasicTerminal."""
+    """Program management commands for the terminal."""
 
     # ── AUTO ───────────────────────────────────────────────────────────
 
@@ -463,10 +472,10 @@ class ProgramMgmtMixin(LanguageHost):
             self.io.writeln("  No arrays")
             return
         for name, data in sorted(self.arrays.items()):
-            if isinstance(data, list):
-                self.io.writeln(f"  {name}({len(data)}) = {data[:5]}{'...' if len(data) > 5 else ''}")
-            elif isinstance(data, dict):
-                self.io.writeln(f"  {name}({len(data)} dims)")
+            size = str(len(data))
+            if isinstance(data, BasicArray) and data.sizes is not None and data.lows is not None:
+                size = ', '.join(f"{low} TO {low + n - 1}" for low, n in zip(data.lows, data.sizes))
+            self.io.writeln(f"  {name}({size}) = {data[:5]}{'...' if len(data) > 5 else ''}")
 
     # ── Program slots (BANK) ──────────────────────────────────────────
 
@@ -627,16 +636,11 @@ class ProgramMgmtMixin(LanguageHost):
         if not os.path.isfile(path):
             self.io.writeln(f"?FILE NOT FOUND: {path}")
             return
-        saved_vars = dict(self.variables)
-        saved_arrays = {k: list(v) if isinstance(v, list) else v
-                        for k, v in self.arrays.items()}
-        self.program.clear()
-        with open(path, 'r', encoding='utf-8-sig') as f:
-            lines = [l.rstrip('\n\r') for l in f.readlines()]
-        self._load_lines_with_defs(
-            lines, lambda line: self.process(line, track_undo=False))
-        self.variables.update(saved_vars)
-        self.arrays.update(saved_arrays)
+        try:
+            self._replace_program(path, keep=True)
+        except (OSError, ValueError) as e:
+            self.io.writeln(f"?CHAIN ERROR: {e}")
+            return
         self.io.writeln(f"CHAINED {path}")
         if self.program:
             self.cmd_run()
@@ -720,19 +724,24 @@ class ProgramMgmtMixin(LanguageHost):
             self.io.writeln(f"  {name} = {val}")
 
     def cmd_clear(self, rest: str) -> None:
-        """CLEAR var | ARRAYS — remove a variable or array, or every array."""
+        """CLEAR [var | ARRAYS] — remove every variable and array, or one, or
+        every array."""
         name = rest.strip()
-        if not name:
-            self.io.writeln("?USAGE: CLEAR <var> or CLEAR ARRAYS")
-            return
-        if name.upper() == 'ARRAYS':
+        variables, arrays = self._inputs                 # what the next RUN would start from
+        if not name or name.upper() == 'ARRAYS':
+            if not name:
+                self.variables.clear()
+                variables.clear()
             self.arrays.clear()
-            self.io.writeln("ARRAYS CLEARED")
-        elif name in self.variables:
-            del self.variables[name]
+            arrays.clear()
+            self.io.writeln("ARRAYS CLEARED" if name else "CLEARED")
+        elif name in self.variables or name in variables:
+            for table in (self.variables, variables):
+                table.pop(name, None)
             self.io.writeln(f"CLEARED {name}")
-        elif name in self.arrays:
-            del self.arrays[name]
+        elif name in self.arrays or name in arrays:
+            for table in (self.arrays, arrays):
+                table.pop(name, None)
             self.io.writeln(f"CLEARED array {name}")
         else:
             self.io.writeln(f"?{name} NOT FOUND")
@@ -762,21 +771,66 @@ def _literal(val: Any) -> str:
     return str(val)
 
 
+def source_lines(data: bytes) -> list[str]:
+    """The lines of a BASIC source file (.bas): UTF-8, or code page 437 as DOS
+    wrote it, up to a Ctrl-Z."""
+    if data[:1] in (b'\xfc', b'\xfe', b'\xff'):          # a program saved in binary form, or UTF-16
+        raise ValueError("the file is not plain text; save the program as text (UTF-8) to load it")
+    try:
+        text = data.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        text = text_of(data)
+    return text.split('\x1a')[0].replace('\r\n', '\n').replace('\r', '\n').split('\n')
+
+
+_RE_STRINGS = re.compile(r'"[^"]*"?')
+_RE_COMMENT = re.compile(r"'|(?:^\s*\d*|:|\bTHEN\b|\bELSE\b)\s*REM\b", re.IGNORECASE)
+
+
+def _join_continued(source: list[str]) -> list[str]:
+    """The lines, joined where one ends in a space and an underscore that no
+    string or comment holds."""
+    lines: list[str] = []
+    joined = False
+    for line in source:
+        if joined:
+            lines[-1] = lines[-1][:-1].rstrip() + ' ' + line.strip()
+        else:
+            lines.append(line.rstrip())
+        code = _RE_STRINGS.sub('""', lines[-1])
+        joined = code.endswith((' _', '\t_')) and not _RE_COMMENT.search(code)
+    return lines
+
+
 def number_source(lines: list[str]) -> list[tuple[int, str]]:
-    """(line number, text) for QBASIC source lines. Blank lines are skipped;
-    a line that starts with a number keeps it, and runs of unnumbered lines
-    are numbered in steps of up to 10 that fit before the next numbered line."""
+    """(line number, text) for BASIC source lines. A line that ends in a space
+    and an underscore goes on in the next, and blank lines are skipped; a line
+    that starts with a number keeps it, and runs of unnumbered lines are
+    numbered in steps of up to 10 that fit before the next numbered line. A
+    number may also be only a label: a source whose numbers leave no room for
+    the other lines, or are out of order, is numbered afresh, with the
+    references to its numbers following."""
     entries: list[tuple[int | None, str]] = []
-    for raw in lines:
-        text = raw.rstrip()
-        if not text.strip():
+    for raw in _join_continued(lines):
+        text = raw.strip()
+        if not text:
             continue
-        m = re.match(r'\s*(\d+)(?:\s+(.*))?$', text)
-        if m:
-            if m.group(2):
-                entries.append((int(m.group(1)), m.group(2).strip()))
-            continue
-        entries.append((None, text.strip()))
+        m = re.match(r'(\d+)\s*:?\s*(.*)$', text)
+        entries.append((int(m.group(1)), m.group(2) or "'") if m else (None, text))
+    numbered = [num for num, _ in entries if num is not None]
+    if len(set(numbered)) < len(numbered):
+        twice = next(num for num in numbered if numbered.count(num) > 1)
+        raise ValueError(f"line {twice} appears twice")
+    kept = _around_numbers(entries)
+    if kept is not None:
+        return kept
+    line_map = {num: 10 * (k + 1) for k, (num, _) in enumerate(entries) if num is not None}
+    return [(10 * (k + 1), renumber_refs(text, line_map)) for k, (_, text) in enumerate(entries)]
+
+
+def _around_numbers(entries: list[tuple[int | None, str]]) -> list[tuple[int, str]] | None:
+    """The entries numbered around those that have a number, or None when
+    they do not fit in order."""
     out: list[tuple[int, str]] = []
     prev = 0
     i = 0
@@ -784,7 +838,7 @@ def number_source(lines: list[str]) -> list[tuple[int, str]]:
         num, text = entries[i]
         if num is not None:
             if num <= prev:
-                raise ValueError(f"line {num} is out of order (after {prev})")
+                return None
             out.append((num, text))
             prev = num
             i += 1
@@ -793,12 +847,11 @@ def number_source(lines: list[str]) -> list[tuple[int, str]]:
         while j < len(entries) and entries[j][0] is None:
             j += 1
         count = j - i
-        nxt = entries[j][0] if j < len(entries) else None
-        step = 10 if nxt is None else min(10, (nxt - prev) // (count + 1))
+        following = entries[j][0] if j < len(entries) else None
+        step = 10 if following is None else min(10, (following - prev) // (count + 1))
         if step < 1:
-            raise ValueError(f"no room to number {count} line(s) between {prev} and {nxt}")
-        for k in range(count):
-            out.append((prev + (k + 1) * step, entries[i + k][1]))
+            return None
+        out += [(prev + (k + 1) * step, entries[i + k][1]) for k in range(count)]
         prev = out[-1][0]
         i = j
     return out
@@ -868,9 +921,8 @@ class PersistenceMixin(LanguageHost):
                     f.write("END TYPE\n")
                 # Save DEF FN user functions
                 for fname, fdef in self.symbols.fns.items():
-                    short = fname[2:] if fname.upper().startswith('FN') else fname
-                    params = ', '.join(fdef['params'])
-                    f.write(f"DEF FN {short}({params}) = {fdef['body']}\n")
+                    params = f"({', '.join(fdef['params'])})" if fdef['params'] else ''
+                    f.write(f"DEF FN {fname[2:]}{params} = {fdef['body']}\n")
                 # Save custom gates as executable UNITARY commands
                 for name, matrix in self._custom_gates.items():
                     rows = matrix.tolist()
@@ -925,7 +977,7 @@ class PersistenceMixin(LanguageHost):
             elif self._device_spec.split()[0] not in ('all', 'full'):
                 lines.append("COUPLING OFF")
         else:
-            spec = (lm.get('saved_noise') or (None, None))[1] if lm else self.noise.spec
+            spec = lm['saved_noise'].spec if lm else self.noise.spec
             if spec:
                 lines.append(f"NOISE {spec}")
             if edges:
@@ -948,60 +1000,64 @@ class PersistenceMixin(LanguageHost):
                              f"PHYS {lm['p']:g}{mode}")
         return lines
 
-    def _load_bas(self, path: str) -> int:
-        """Load QBASIC source (.bas): every non-blank line is a program line;
-        numbered lines keep their numbers and the rest are numbered to fit
-        around them. Returns the number of lines loaded."""
-        with open(path, 'r', encoding='utf-8-sig') as f:
-            numbered = number_source(f.read().splitlines())
-        self.cmd_new(silent=True)
-        for num, text in numbered:
-            self.process(f"{num} {text}", track_undo=False)
-        return len(numbered)
+    @staticmethod
+    def _program_file(path: str) -> str:
+        """The program file `path` names, .qb or .bas understood when it is
+        missing."""
+        if path.lower().endswith(('.qb', '.bas')):
+            return path
+        return next((p for p in (path, *(path + ext for ext in ('.qb', '.bas', '.BAS'))) if os.path.isfile(p)),
+                    path + '.qb')
+
+    def _replace_program(self, path: str, keep: bool = False) -> None:
+        """Put the program of a file in place of the stored one: BASIC source
+        (.bas) with its unnumbered lines numbered, or the lines of a .qb file,
+        numbered ones and commands. With `keep` (CHAIN) the variables and
+        settings stay; otherwise everything starts anew."""
+        if path.lower().endswith('.bas'):
+            with open(path, 'rb') as f:
+                lines = [f"{num} {text}" for num, text in number_source(source_lines(f.read()))]
+        else:
+            with open(path, encoding='utf-8-sig') as text_file:
+                lines = text_file.read().splitlines()
+        if keep:
+            self.variables.update(self.variables.copy())           # all of them the next RUN's
+            self.arrays.update(self.arrays.copy())
+            self.program.clear()
+            self._parsed.clear()
+        else:
+            self.cmd_new(silent=True)
+        self._load_lines_with_defs(lines, lambda line: self.process(line, track_undo=False))
+
+    def _load_file(self, name: str, say: bool = True) -> bool:
+        """Load a program file by name, reporting the load (say) and what is
+        wrong with it; whether it loaded."""
+        try:
+            given = self._sanitize_path(name)
+            path = self._program_file(given)
+            if not os.path.isfile(path):
+                self.io.writeln(f"?{given} is a directory, not a file" if os.path.isdir(given)
+                                else f"?FILE NOT FOUND: {path}")
+                return False
+            before = self.num_qubits, self.shots
+            self._replace_program(path)
+        except Exception as e:
+            self.io.writeln(f"?LOAD ERROR: {e}")
+            return False
+        if say:
+            self.io.writeln(f"LOADED {path} ({len(self.program)} lines)")
+            for word, old, new in zip(('QUBITS', 'SHOTS'), before, (self.num_qubits, self.shots)):
+                if new != old:
+                    self.io.writeln(f"  ({word} changed: {old} -> {new})")
+        return True
 
     def cmd_load(self, rest: str) -> None:
-        """LOAD <filename> — clear state and load a .qb program file (or QBASIC
+        """LOAD <filename> — clear state and load a .qb program file (or BASIC
         source, .bas, whose unnumbered lines are numbered)."""
         if not rest:
             self.io.writeln("?USAGE: LOAD <filename>")
             return
-        try:
-            path = self._sanitize_path(rest)
-        except ValueError as e:
-            self.io.writeln(f"?LOAD ERROR: {e}")
-            return
-        if os.path.isdir(path):
-            self.io.writeln(f"?{path} is a directory, not a file")
-            return
-        if not path.endswith('.qb') and not os.path.isfile(path):
-            path += '.qb'
-        if not os.path.isfile(path):
-            self.io.writeln(f"?FILE NOT FOUND: {path}")
-            return
-        if path.lower().endswith('.bas'):
-            try:
-                count = self._load_bas(path)
-            except (ValueError, OSError) as e:
-                self.io.writeln(f"?LOAD ERROR: {e}")
-                return
-            self.io.writeln(f"LOADED {path} ({count} lines)")
-            return
-        try:
-            prev_qubits = self.num_qubits
-            prev_shots = self.shots
-            self.cmd_new(silent=True)
-            with open(path, 'r', encoding='utf-8-sig') as f:
-                for line in f:
-                    line = line.rstrip('\n\r')
-                    if line and not line.startswith('#'):
-                        self.process(line, track_undo=False)
-            self.io.writeln(f"LOADED {path} ({len(self.program)} lines)")
-            if self.num_qubits != prev_qubits:
-                self.io.writeln(f"  (QUBITS changed: {prev_qubits} -> {self.num_qubits})")
-            if self.shots != prev_shots:
-                self.io.writeln(f"  (SHOTS changed: {prev_shots} -> {self.shots})")
-        except Exception as e:
-            self.io.writeln(f"?LOAD ERROR: {e}")
+        self._load_file(rest)
 
     def cmd_include(self, rest: str) -> None:
         """INCLUDE file.qb — merge another program's lines into current.
@@ -1143,13 +1199,11 @@ class PersistenceMixin(LanguageHost):
     def _find_qb_file(self, path: str) -> str:
         """Resolve a sanitized relative .qb path against cwd then the library
         search path. Returns the first existing match, else the cwd candidate."""
-        candidates = [path] + ([path + '.qb'] if not path.endswith('.qb') else [])
         for d in self._qb_search_dirs():
-            for c in candidates:
-                full = c if d == '.' else os.path.join(d, c)
-                if os.path.isfile(full):
-                    return full
-        return candidates[-1]
+            full = self._program_file(path if d == '.' else os.path.join(d, path))
+            if os.path.isfile(full):
+                return full
+        return self._program_file(path)
 
     def _check_agent_path(self, path: str, cmd: str) -> str | None:
         """In agent mode, restrict paths to cwd. Returns resolved path or None on error.

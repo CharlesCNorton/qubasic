@@ -1,6 +1,5 @@
-"""The BASIC language: syntax and semantics, QBASIC compatibility, the
-keyword statements, files, graphics and sound, SAVE and LOAD, program editing
-and the debugger."""
+"""The BASIC language: syntax and semantics, the keyword statements, files,
+graphics and sound, SAVE and LOAD, program editing and the debugger."""
 
 import math
 import os
@@ -30,19 +29,19 @@ from qubasic_core.devices import (
     wav_bytes,
 )
 from qubasic_core.editing import number_source
-from qubasic_core.expression import format_using, number_text, print_text, str_text
+from qubasic_core.expression import Double, format_using, number_text, print_text, str_text
 from qubasic_core.interpreter import _input_fields, _parse_input_number, error_code
 from qubasic_core.parser import CompileError, compile_program, parse_stmt, strip_comment
-from qubasic_core.terminal import QBasicTerminal
+from qubasic_core.terminal import QubasicTerminal
 
 # ---------------------------------------------------------------------------
-# QBASIC language fidelity: formatting, types, arrays, procedures, labels, I/O.
+# The language: formatting, types, arrays, procedures, labels, I/O.
 # ---------------------------------------------------------------------------
 
 
 def run(source, answers=(), nq=1, seed=None):
-    """Run QBASIC source lines (numbered 10, 20, ... when unnumbered)."""
-    t = QBasicTerminal()
+    """Run BASIC source lines (numbered 10, 20, ... when unnumbered)."""
+    t = QubasicTerminal()
     t.num_qubits = nq
     t.shots = 16
     t._seed = seed
@@ -58,8 +57,12 @@ class TestNumberFormatting(unittest.TestCase):
 
     def test_print_and_str(self):
         cases = [(0.5, '.5'), (-0.25, '-.25'), (1 / 3, '.3333333'), (12345678.0, '1.234568E+07'),
-                 (1e-5, '1E-05'), (1e20, '1E+20'), (3.0, '3'), (7, '7'), (0.0001, '.0001'),
-                 (1234567.0, '1234567'), (2.5e-05, '2.5E-05')]
+                 (1e-5, '.00001'), (1e20, '1E+20'), (3.0, '3'), (7, '7'), (0.0001, '.0001'),
+                 (1234567.0, '1234567'), (2.5e-05, '.000025'), (1.1e-6, '.0000011'), (1.1e-7, '1.1E-07'),
+                 (0.01234567, '.01234567'), (1 / 30, '.03333333'), (-1e-8, '-1E-08'), (0.0, '0'),
+                 (-1 / 3000, '-.0003333333'), (0.0001234567, '.0001234567'), (1.234567e-5, '1.234567E-05'),
+                 (1e39, '1E+39'), (Double(1.1e-14), '.000000000000011'), (Double(1.1e-15), '1.1D-15'),
+                 (Double(1 / 3), '.3333333333333333'), (Double(1e20), '1D+20')]
         for value, want in cases:
             with self.subTest(value=value):
                 self.assertEqual(number_text(value), want)
@@ -104,14 +107,14 @@ class TestNumberFormatting(unittest.TestCase):
 class TestConversions(unittest.TestCase):
 
     def test_round_half_even(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         self.assertEqual([t._safe_eval(e) for e in
                           ('CINT(2.5)', 'CINT(3.5)', 'CINT(-2.5)', 'CLNG(1.5)',
                            '5.5 \\ 1', '2.5 MOD 2', '7 AND 3.5', '5 EQV 3', '5 IMP 3')],
                          [2, 4, -2, 2, 6, 0, 4, -7, -5])
 
     def test_cint_overflow(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         with self.assertRaises(ValueError):
             t._safe_eval('CINT(40000)')
         self.assertEqual(t._safe_eval('CLNG(40000)'), 40000)
@@ -154,9 +157,9 @@ class TestArrays(unittest.TestCase):
     def test_redim_preserve_and_erase(self):
         t, _, _ = run('DIM a(3)\na(1) = 9\nREDIM PRESERVE a(1 TO 5)\nv = a(1)\nERASE a\n'
                       'DIM b(2), c(2)\nERASE b, c')
-        self.assertEqual(t.variables['v'], 0.0)
-        for name in ('a', 'b', 'c'):
-            self.assertNotIn(name, t.arrays)
+        self.assertEqual(t.variables['v'], 9.0)              # element 1 stays element 1
+        self.assertEqual({name: list(t.arrays[name]) for name in 'abc'},
+                         {'a': [0.0] * 5, 'b': [0.0] * 3, 'c': [0.0] * 3})
 
     def test_swap_elements_and_gate(self):
         t, out, _ = run('DIM a(3)\na(1) = 1: a(2) = 2\nSWAP a(1), a(2)\nPRINT a(1); a(2)')
@@ -182,7 +185,7 @@ class TestConstAndDeclarations(unittest.TestCase):
         self.assertEqual(out, '\aq 1 \n')
 
     def test_classical_program_has_no_run_summary(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         io = ScriptIO()
         t.io = io
         t.process('10 PRINT "only this"', track_undo=False)
@@ -261,6 +264,12 @@ class TestProcedures(unittest.TestCase):
         _, out, _ = run('ON ERROR GOTO 90\nCALL Two(1)\nEND\n90 PRINT ERR\nSUB Two(a, b)\nEND SUB')
         self.assertEqual(out.split(), ['37'])
 
+    def test_a_function_goes_by_its_name_without_the_suffix(self):
+        _, out, _ = run('PRINT Half(7); Rev("ab"); Rev$("cd")\nFUNCTION Half% (n)\nHalf = n / 2\nEND FUNCTION\n'
+                        'FUNCTION Rev$ (s$)\nFOR i = LEN(s$) TO 1 STEP -1\nr$ = r$ + MID$(s$, i, 1)\nNEXT\nRev = r$\n'
+                        'END FUNCTION')
+        self.assertEqual(out, ' 4 badc\n')
+
 
 class TestInputOutput(unittest.TestCase):
 
@@ -308,7 +317,7 @@ class TestInputOutput(unittest.TestCase):
 class TestFunctions(unittest.TestCase):
 
     def test_string_functions(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         got = [t._safe_eval(e) for e in (
             'UCASE$("ab")', 'LCASE$("CD")', 'LTRIM$("  x ")', 'RTRIM$(" y  ")', 'SPACE$(2)',
             'STRING$(3, "*")', 'STRING$(2, 65)', 'OCT$(8)', 'HEX$(255)', 'INSTR(3, "abcabc", "b")',
@@ -318,16 +327,32 @@ class TestFunctions(unittest.TestCase):
                                12.0, 255.0, 15.0, -150.0, ' .5', 'ell'])
 
     def test_rnd_randomize_and_seed(self):
-        _, out, _ = run('RANDOMIZE 7\na = RND\nRANDOMIZE 7\nb = RND\nPRINT a = b; RND(0) = b')
+        _, out, _ = run('a = RND\nPRINT RND(0) = a; RND = a; a >= 0 AND a < 1')
+        self.assertEqual(out.split(), ['-1', '0', '-1'])
+        _, out, _ = run('RANDOMIZE 7\na = RND\nb = RND(-1)\nRANDOMIZE 7\nPRINT a = RND; b = RND(-1)')
         self.assertEqual(out.split(), ['-1', '-1'])
-        t1 = QBasicTerminal()
+        t = term(1, seed=None)
+        lines = ['10 PRINT RND', 'RUN', 'RUN', 'SEED 5', 'RUN', 'RUN', 'SEED 6', 'RUN', 'SEED OFF', 'RUN', 'RUN']
+        a, b, c, d, e, f, g = [x for x in feed(t, *lines).split() if x.startswith('.') or 'E-' in x]
+        self.assertEqual(c, d)                               # runs repeat while SEED is set
+        self.assertEqual(len({a, b, c, e, f, g}), 6)         # and otherwise draw new numbers
+
+    def test_a_run_that_starts_over_keeps_its_random_numbers(self):
+        # The number is on the screen before the bit read in line 50 makes the run go shot by shot.
+        r = api.run('10 n = INT(RND * 1000000)\n20 PRINT n\n30 INPUT g\n40 MEAS 0 -> m\n50 PRINT n + 0 * m\n60 MEASURE',
+                    inputs=['1'], shots=1)
+        first, *_, last = [w for w in r['output'].split('RAN ')[0].split() if w.isdigit()]
+        self.assertEqual(first, last)
+
+    def test_seed_reaches_the_prompt(self):
+        t1 = QubasicTerminal()
         t1.cmd_seed('5')
-        t2 = QBasicTerminal()
+        t2 = QubasicTerminal()
         t2.cmd_seed('5')
         self.assertEqual(t1._safe_eval('RND'), t2._safe_eval('RND'))
 
     def test_clock_functions(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         self.assertTrue(0 <= t._safe_eval('TIMER') < 86401)
         self.assertRegex(t._safe_eval('DATE$'), r'^\d\d-\d\d-\d{4}$')
         self.assertRegex(t._safe_eval('TIME$'), r'^\d\d:\d\d:\d\d$')
@@ -347,18 +372,21 @@ class TestBasSource(unittest.TestCase):
         self.assertEqual(number_source(['PRINT 1', '', '100 PRINT 2', 'GOTO 100', 'x = 1']),
                          [(10, 'PRINT 1'), (100, 'PRINT 2'), (110, 'GOTO 100'), (120, 'x = 1')])
         self.assertEqual(number_source(['a', 'b', '5 c']), [(1, 'a'), (2, 'b'), (5, 'c')])
-        with self.assertRaises(ValueError):
-            number_source(['a'] * 11 + ['11 z'])
-        with self.assertRaises(ValueError):
-            number_source(['20 a', '10 b'])
+        # Numbers with no room between them, or out of order, are labels: the
+        # lines are numbered afresh, their references with them.
+        self.assertEqual(number_source(['GOTO 2', 'a', '2 z']), [(10, 'GOTO 30'), (20, 'a'), (30, 'z')])
+        self.assertEqual(number_source(['20 a', '10 GOSUB 20: ON ERROR GOTO 0']),
+                         [(10, 'a'), (20, 'GOSUB 10: ON ERROR GOTO 0')])
+        with self.assertRaisesRegex(ValueError, 'line 10 appears twice'):
+            number_source(['10 a', '10 b'])
 
     def test_classic_example_runs_unchanged(self):
         here = os.path.dirname(os.path.abspath(__file__))
         path = os.path.relpath(os.path.join(here, '..', 'examples', 'classic.bas'))
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         io = ScriptIO()
         t.io = io
-        t._load_bas(path)
+        t._replace_program(path)
         t.cmd_run()
         self.assertEqual(io.text, 'Sorted: 3  4  5  7  9  15  26  31 \n'
                                   'Primes: 3  5  7  31 \nMean: 12.50\nmedium\n')
@@ -366,13 +394,13 @@ class TestBasSource(unittest.TestCase):
     def test_save_and_load_bas(self):
         with tempfile.TemporaryDirectory(dir='.') as d:
             rel = os.path.relpath(os.path.join(d, 'p.bas'))
-            t = QBasicTerminal()
+            t = QubasicTerminal()
             t.io = ScriptIO()
             t.process('10 PRINT "x"', track_undo=False)
             t.process('20 GOTO 40', track_undo=False)
             t.process('40 END', track_undo=False)
             t.cmd_save(rel)
-            t2 = QBasicTerminal()
+            t2 = QubasicTerminal()
             t2.io = ScriptIO()
             t2.cmd_load(rel)
             self.assertEqual(t2.program, {10: 'PRINT "x"', 20: 'GOTO 40', 40: 'END'})
@@ -448,7 +476,7 @@ END SUB''')
         self.assertEqual(out, '[abcd][z  ][   ]\n')
 
     def test_repl_type_and_record(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.io = ScriptIO()
         for line in ('TYPE Pt', '  x AS INTEGER', '  tag AS STRING * 2', 'END TYPE'):
             t.process(line, track_undo=False)
@@ -459,6 +487,14 @@ END SUB''')
 
 
 class TestProcedureParameters(unittest.TestCase):
+
+    def test_an_array_of_the_main_program_is_not_used_unshared(self):
+        for use in ('PRINT a(1)', 'a(1) = 2', 'Other a()'):
+            with self.subTest(use=use):
+                _, errors = run_basic(f'DIM a(3)\nWork\nSUB Work\n{use}\nEND SUB\nSUB Other (b())\nPRINT b(1)\nEND SUB')
+                self.assertIn("a() is the main program's array: SHARED a() uses it here", errors[0])
+        out, errors = run_basic('DIM a(3)\nWork\nSUB Work\nb(1) = 2: PRINT b(1); b(2)\nEND SUB')      # its own
+        self.assertEqual((out, errors), (' 2  0 \n', []))
 
     def test_typed_and_array_parameters(self):
         t, out, _ = run('''
@@ -504,7 +540,7 @@ END FUNCTION''')
 class TestEditingAndChecks(unittest.TestCase):
 
     def test_renum_rewrites_every_reference(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.io = ScriptIO()
         t.program = {5: 'GOSUB 30', 7: 'IF x THEN 30 ELSE 40', 9: 'ON k GOTO 30, 40',
                      11: 'RESTORE 40', 13: 'PRINT "GOTO 30"', 15: "REM GOTO 30",
@@ -528,7 +564,7 @@ class TestEditingAndChecks(unittest.TestCase):
         self.assertEqual(out.split(), ['5'])
 
     def test_prompt_let_is_typed(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.io = ScriptIO()
         t.dispatch('n% = 2.5')
         t.dispatch('LET big& = 1E12')
@@ -541,7 +577,7 @@ class TestEditingAndChecks(unittest.TestCase):
     def test_save_round_trips_session_state(self):
         with tempfile.TemporaryDirectory(dir='.') as d:
             rel = os.path.relpath(os.path.join(d, 's.qb'))
-            t = QBasicTerminal()
+            t = QubasicTerminal()
             t.io = ScriptIO()
             t.num_qubits = 3
             t.cmd_precision('SINGLE')
@@ -554,7 +590,7 @@ class TestEditingAndChecks(unittest.TestCase):
             t.dispatch('p.x = 4')
             t.dispatch('msg$ = "say " + CHR$(34) + "hi" + CHR$(34)')
             t.cmd_save(rel)
-            t2 = QBasicTerminal()
+            t2 = QubasicTerminal()
             t2.io = ScriptIO()
             t2.cmd_load(rel)
             self.assertEqual(t2.sim_precision, 'single')
@@ -567,11 +603,11 @@ class TestEditingAndChecks(unittest.TestCase):
     def test_save_round_trips_device(self):
         with tempfile.TemporaryDirectory(dir='.') as d:
             rel = os.path.relpath(os.path.join(d, 'd.qb'))
-            t = QBasicTerminal()
+            t = QubasicTerminal()
             t.io = ScriptIO()
             t.cmd_device('ring 4 80 60')
             t.cmd_save(rel)
-            t2 = QBasicTerminal()
+            t2 = QubasicTerminal()
             t2.io = ScriptIO()
             t2.cmd_load(rel)
             self.assertEqual(t2._device_spec, 'ring 4 80 60')
@@ -585,7 +621,7 @@ class TestEditingAndChecks(unittest.TestCase):
 
 
 def run_lines(lines, nq=1, shots=64, seed=11, answers=(), setup=None):
-    t = QBasicTerminal()
+    t = QubasicTerminal()
     t.num_qubits = nq
     t.shots = shots
     t._seed = seed
@@ -665,6 +701,22 @@ class TestLoops(unittest.TestCase):
         self.assertEqual(t.variables['r'], 4)
 
 
+class TestForReachesItsLimit(unittest.TestCase):
+
+    def test_fractional_steps(self):
+        for loop, count, last in (('x = 0 TO 1 STEP .1', 11, 1), ('x = 0 TO .3 STEP .1', 4, .3), ('x# = 0 TO .3 STEP .1', 4, .3),
+                                  ('x = -1 TO 0 STEP .1', 11, 0), ('x = 1 TO 0 STEP -.1', 11, 0), ('x = 0 TO 1 STEP .3', 4, .9),
+                                  ('x = 0 TO 100 STEP .001', 100001, 100), ('x = 0 TO 2 * PI STEP PI / 7', 15, 2 * math.pi),
+                                  ('x = 1 TO 2.6', 2, 2), ('x% = 1 TO 2.6', 2, 2), ('x = 1 TO 0', 0, 0), ('x = 5 TO 5', 1, 5)):
+            with self.subTest(loop=loop):
+                t = QubasicTerminal()
+                t.io = ScriptIO()
+                t._max_iterations = 10 ** 6
+                feed(t, f'10 FOR {loop}: n = n + 1: z = {loop.split()[0]}: NEXT', 'RUN')
+                self.assertEqual(t.variables.get('n', 0), count)
+                self.assertAlmostEqual(t.variables.get('z', 0), last, places=12)
+
+
 class TestExpressions(unittest.TestCase):
 
     def test_single_equals_compares_in_if(self):
@@ -680,14 +732,14 @@ class TestExpressions(unittest.TestCase):
         self.assertEqual((t.variables['count'], t.variables['s$']), (1, 'x'))
 
     def test_prompt_and_quantum_operands_stay_strict(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         with self.assertRaises(ValueError):
             t._safe_eval('never_set')
         _, io = run_lines(['10 H q'])
         self.assertIn('CANNOT RESOLVE QUBIT', io.text)
 
     def test_basic_operators_and_functions(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         values = [t._safe_eval(e) for e in
                   ('10 MOD 3', '-7 MOD 3', '2 ^ 10', '5 XOR 3', 'SGN(-4)', 'SQR(16)',
                    'CINT(2.5)', 'ATN(1) * 4')]
@@ -787,7 +839,7 @@ class TestLiveExecution(unittest.TestCase):
         self.assertIn('method=live', io.text)
 
     def test_step_collapses_on_meas(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.num_qubits = 2
         t.io = ScriptIO()
         t._step_auto, t._step_delay = True, 0
@@ -820,7 +872,7 @@ class TestRunPaths(unittest.TestCase):
         self.assertIn('0.900', io.text)
 
     def test_locc_prints_once(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.io = ScriptIO()
         t.shots = 30
         t.cmd_locc('JOINT 1 1')
@@ -835,7 +887,7 @@ class TestWebRepl(unittest.TestCase):
 
     def test_run_line_captures_output_and_input_does_not_block(self):
         from qubasic_core.cli import BufferIO, run_line
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.num_qubits = 1
         out = run_line(t, '10 INPUT "x", x', BufferIO())
         out = run_line(t, '20 PRINT x + 1', BufferIO())
@@ -844,7 +896,7 @@ class TestWebRepl(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# QBASIC source details: trailing comments, CONST over built-in names, LEN
+# Source details: trailing comments, CONST over built-in names, LEN
 # of typed variables and records, and the cursor column behind POS, TAB and
 # the print zones.
 # ---------------------------------------------------------------------------
@@ -902,9 +954,13 @@ class TestConstOverBuiltins(unittest.TestCase):
         out, errors = run_basic('CONST TRUE = -1, FALSE = NOT TRUE\nCONST PI = 3.14\nPRINT TRUE; FALSE; PI')
         self.assertEqual((out.split(), errors), (['-1', '0', '3.14'], []))
 
-    def test_assigning_still_fails(self):
-        _, errors = run_basic('PI = 3')
-        self.assertTrue(errors and 'RESERVED' in errors[0])
+    def test_a_program_may_use_the_name_for_a_variable(self):
+        out, errors = run_basic('PRINT pi\nPI = 3\nPRINT PI; pi')
+        self.assertEqual((out.split(), errors), (['0', '3', '3'], []))      # its own from the first line on
+        out, errors = run_basic('FOR e = 1 TO 2: PRINT e;: NEXT\nPRINT PI')
+        self.assertEqual((out.split(), errors), (['1', '2', '3.141593'], []))
+
+    def test_assigning_a_const_fails(self):
         _, errors = run_basic('CONST PI = 3.14\nPI = 4')
         self.assertTrue(errors and 'DUPLICATE DEFINITION' in errors[0])
 
@@ -945,6 +1001,14 @@ PRINT POS(0)
         self.assertEqual(lines[1].index('x'), 9)
         self.assertEqual(lines[2].index('z'), 14)
         self.assertEqual(lines[4], ' 1 ')
+
+    def test_control_characters(self):
+        out, errors = run_basic('PRINT "abc"; CHR$(13); "x"; POS(0)\nPRINT "ab"; CHR$(9); "c"; POS(0)\n'
+                                'PRINT "abcd";\nPRINT CHR$(9); "e"\nPRINT "p" + CHR$(13) + CHR$(10) + "q"')
+        self.assertEqual((out, errors), ('abc\nx 2 \nab      c 10 \nabcd    e\np\nq\n', []))
+        t = term(1)
+        with mock.patch.object(type(t), '_on_terminal', staticmethod(lambda: True)):
+            self.assertIn('\u263a\u2665\u2588', feed(t, '10 PRINT CHR$(1); CHR$(3); CHR$(219)', 'RUN'))
 
     def test_input_returns_to_column_one(self):
         r = api.run('PRINT "a";\nINPUT "n"; n\nPRINT POS(0)', basic=True, inputs=['5'])
@@ -1109,7 +1173,7 @@ class TestSavesInLiveRuns(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# QBASIC I/O beyond PRINT: RANDOM and BINARY files, FIELD/LSET/RSET, the
+# I/O beyond PRINT: RANDOM and BINARY files, FIELD/LSET/RSET, the
 # MKx$/CVx conversions, expression file numbers, the file system statements,
 # PLAY/SOUND/BEEP, TIMER events, COMMON and the device-event statements.
 # ---------------------------------------------------------------------------
@@ -1195,7 +1259,7 @@ CLOSE #3
             self.assertEqual(fh.read(2), b'\x01\x02')
 
     def test_conversion_functions(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         for expr, want in (('CVI(MKI$(-2))', -2), ('CVL(MKL$(100000))', 100000),
                            ('CVS(MKS$(0.5))', 0.5), ('CVD(MKD$(1/8))', 0.125),
                            ('LEN(MKD$(1))', 8)):
@@ -1350,7 +1414,7 @@ class TestEvents(unittest.TestCase):
 
     def test_timer_on_off_stop(self):
         from unittest.mock import patch
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.events.timer_target, t.events.timer_interval, t.events.timer_last = 100, 1.0, 0.0
         t._gosub_stack = []
         lines = [100, 110]
@@ -1386,14 +1450,14 @@ Tick: RETURN
 
 
 # ---------------------------------------------------------------------------
-# File statements: path rules, both OPEN syntaxes, the QBASIC error codes
-# ON ERROR sees, sequential and binary reads, record files through FIELD and
-# typed variables, position functions, LPRINT and the file-system statements.
+# File statements: path rules, both OPEN syntaxes, the error codes ON ERROR
+# sees, sequential and binary reads, record files through FIELD and typed
+# variables, position functions, LPRINT and the file-system statements.
 # ---------------------------------------------------------------------------
 
 
 def err_of(statements):
-    """The ERR code QBASIC reports for the failing statement(s)."""
+    """The ERR code of the failing statement(s)."""
     out, errors = run_basic('ON ERROR GOTO Trap\n' + statements + '\nEND\nTrap:\nPRINT "ERR"; ERR\nEND')
     assert not errors, errors
     return int(out.split('ERR')[-1].split()[0])
@@ -1441,7 +1505,7 @@ class TestPathsAndOpen(InTempDir):
         self.assertIn('SYNTAX ERROR: OPEN', errors[0])
 
     def test_prompt_open_and_close(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.io = CaptureIO()
         t.agent_mode = True
         for line in ('OPEN "p.txt" FOR OUTPUT AS #4', 'CLOSE #4', 'OPEN "p.txt" FOR OUTPUT AS #5',
@@ -1468,6 +1532,41 @@ class TestReading(InTempDir):
         self.assertEqual(lines[3].split(), ['3', '2'])
         self.assertEqual(lines[4].split(), ['-1'])
         self.assertEqual(err_of('OPEN "data.txt" FOR INPUT AS #1: x$ = INPUT$(99, #1)'), 62)
+
+    def test_how_text_files_are_encoded(self):
+        end = os.linesep.encode()
+        out, errors = run_basic('OPEN "new.txt" FOR OUTPUT AS #1: PRINT #1, CHR$(219); CHR$(130); "|\u03c8\u27e9": CLOSE\n'
+                                'OPEN "new.txt" FOR INPUT AS #1: LINE INPUT #1, a$: PRINT ASC(a$); LEN(a$)')
+        self.assertEqual((out.split(), errors), (['219', '5'], []))
+        self.assertEqual(open('new.txt', 'rb').read(), '\u2588\u00e9|\u03c8\u27e9'.encode() + end)
+        # The mark some editors put first is passed over, and INPUT$ counts characters.
+        with open('new.txt', 'wb') as f:
+            f.write(b'\xef\xbb\xbf' + 'caf\u00e9, \u00bd\n'.encode())
+        out, errors = run_basic('OPEN "new.txt" FOR APPEND AS #1: PRINT #1, CHR$(130): CLOSE\n'
+                                'OPEN "new.txt" FOR INPUT AS #1: INPUT #1, a$, b$: PRINT a$; b$; INPUT$(1, #1)\n'
+                                'SEEK #1, 1: PRINT LEN(INPUT$(LOF(1), #1)) < LOF(1); EOF(1)')
+        self.assertEqual((out, errors), ('caf\u00e9\u00bd\u00e9\n-1 -1 \n', []))
+        # An older file that is not UTF-8 is read, and added to, a byte a character.
+        with open('old.txt', 'wb') as f:
+            f.write(b'caf\x82\n')
+        out, errors = run_basic('OPEN "old.txt" FOR APPEND AS #1: PRINT #1, CHR$(219): CLOSE\n'
+                                'OPEN "old.txt" FOR INPUT AS #1: LINE INPUT #1, a$: PRINT a$')
+        self.assertEqual((out, errors), ('caf\u00e9\n', []))
+        self.assertEqual(open('old.txt', 'rb').read(), b'caf\x82\n\xdb' + end)
+        # ENCODING binary holds any byte.
+        out, errors = run_basic('OPEN "b" FOR OUTPUT AS #1 ENCODING binary: FOR i = 0 TO 255: PRINT #1, CHR$(i); : NEXT: CLOSE\n'
+                                'OPEN "b" FOR BINARY AS #1: c$ = " "\n'
+                                'FOR i = 0 TO 255: GET #1, , c$: n = n + (ASC(c$) = i): NEXT\nPRINT LOF(1); n')
+        self.assertEqual((out.split(), errors), (['256', '-256'], []))
+        _, errors = run_basic('OPEN "x.txt" FOR OUTPUT AS #1 ENCODING nonsense')
+        self.assertIn('unknown encoding', errors[0])
+
+    def test_items_longer_than_one_read(self):
+        with open('long.txt', 'w', newline='') as f:
+            f.write('"' + 'x' * 5000 + '", 7\r' + 'y' * 3000 + '\r\n' + ' ' * 2000 + '8')
+        out, errors = run_basic('OPEN "long.txt" FOR INPUT AS #1\nINPUT #1, a$, n\nLINE INPUT #1, b$\nINPUT #1, m\n'
+                                'PRINT LEN(a$); n; LEN(b$); m; EOF(1)')
+        self.assertEqual((out.split(), errors), (['5000', '7', '3000', '8', '-1'], []))
 
     def test_binary_files(self):
         out, errors = run_basic('OPEN "b.bin" FOR BINARY AS #1\nn% = 513: d# = 2.5: s$ = "hey"\n'
@@ -1504,7 +1603,7 @@ class TestReading(InTempDir):
 class TestPrintersAndFileSystem(InTempDir):
 
     def test_lprint(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.io = CaptureIO()
         t.process('10 LPRINT "to the printer"')
         t.process('20 LPRINT 6 * 7')
@@ -1529,14 +1628,14 @@ class TestPrintersAndFileSystem(InTempDir):
         self.assertIn('NAME old AS new', errors[0])
         _, errors = run_basic('MKDIR')
         self.assertIn('SYNTAX ERROR: MKDIR path', errors[0])
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.io = CaptureIO()
         t.process('FILES "*.none"')
         self.assertIn('?FILE NOT FOUND', t.io.text)
 
 
 # ---------------------------------------------------------------------------
-# QBASIC graphics: SCREEN modes, the drawing statements, POINT and PMAP,
+# Graphics: SCREEN modes, the drawing statements, POINT and PMAP,
 # DRAW, VIEW and WINDOW, GET and PUT, rendering and PNG output.
 # ---------------------------------------------------------------------------
 
@@ -1713,15 +1812,14 @@ PRINT PMAP(0, 0); PMAP(0, 1); POINT(0, 0)
     def test_get_put_through_arrays(self):
         t, _, _ = run('''
 SCREEN 13
-DIM spr(100)
+DIM spr%(100)
 LINE (0, 0)-(7, 7), 6, BF
-GET (0, 0)-(7, 7), spr
-PUT (100, 100), spr, PSET
-PRINT spr(0); spr(1)
+GET (0, 0)-(7, 7), spr%
+PUT (100, 100), spr%, PSET
 ''')
         c = t.graphics.canvas
         self.assertEqual(c.point(104, 104), 6)
-        self.assertEqual(t.arrays['spr'][:2], [8.0, 8.0])
+        self.assertEqual(t.arrays['spr%'][:3], [64, 8, 0x0606])   # the bits of a row, the rows, two pixels
 
     def test_view_window_palette_pcopy_and_cls(self):
         t, _, _ = run('''
@@ -1748,7 +1846,7 @@ PSET (0, 0), 3
         self.assertIn('closed', out)
 
     def test_line_input_and_keyboard_get_still_work(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         io = ScriptIO()
         io.read_line = lambda prompt: 'hello, world'
         t.io = io
@@ -1759,7 +1857,7 @@ PSET (0, 0), 3
         self.assertEqual(t.variables['k$'], 'h')
 
     def test_screen_display_and_show_commands(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.io = ScriptIO()
         t.dispatch('SCREEN 13')
         t.dispatch('LINE (0, 0)-(319, 199), 14')
@@ -1777,7 +1875,7 @@ PSET (0, 0), 3
         self.assertIsNone(t.graphics.canvas)
 
     def test_savepng_screen(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.io = ScriptIO()
         t.dispatch('SCREEN 12')
         t.dispatch('CIRCLE (320, 240), 100, 12')
@@ -1793,7 +1891,7 @@ PSET (0, 0), 3
 
 class TestGraphicsText(unittest.TestCase):
     """PRINT, LOCATE, COLOR, CLS and INPUT on a graphics screen draw text in
-    QBASIC's character cells."""
+    character cells."""
 
     @staticmethod
     def cell(canvas, col, row):
@@ -2002,9 +2100,9 @@ class TestEventsAndAudio(unittest.TestCase):
 
 
 class TestPCCompatibility(InTempDir):
-    """The PC underneath QBASIC programs: video memory through DEF SEG, the VGA
-    palette and retrace ports, the text screen, BSAVE and BLOAD, and the
-    statements and functions that go with them."""
+    """PC memory and ports: video memory through DEF SEG, the VGA palette and
+    retrace ports, the text screen, BSAVE and BLOAD, and the statements and
+    functions that go with them."""
 
     def test_screen13_pixels_through_def_seg(self):
         t, out, _ = run('SCREEN 13\nDEF SEG = &HA000\nPOKE 320 * 100 + 200, 14\nPRINT PEEK(320 * 100 + 200)\n'
@@ -2053,7 +2151,7 @@ class TestPCCompatibility(InTempDir):
     def test_clear_reset_lock_and_fileattr(self):
         t, out, _ = run('x = 3\nDIM a(2)\nCLEAR\nPRINT x')
         self.assertEqual(out.split(), ['0'])
-        self.assertNotIn('a', t.arrays)
+        self.assertEqual(list(t.arrays['a']), [0.0] * 3)
         _, out, _ = run('OPEN "f.txt" FOR OUTPUT AS #1\nOPEN "g.dat" FOR RANDOM AS #2 LEN = 4\n'
                         'PRINT FILEATTR(1, 1); FILEATTR(2, 1)\nLOCK #2\nUNLOCK #2\nRESET\n'
                         'ON ERROR GOTO 90\nLOCK #1\nEND\n90 PRINT ERR')
@@ -2095,7 +2193,7 @@ class TestPCCompatibility(InTempDir):
 
 
 # ---------------------------------------------------------------------------
-# SAVE and LOAD round trips of a whole session, QBASIC source files,
+# SAVE and LOAD round trips of a whole session, .bas source files,
 # INCLUDE, IMPORT, DIR, the library search path and agent-mode path checks.
 # ---------------------------------------------------------------------------
 
@@ -2157,13 +2255,36 @@ class TestSaveLoad(InTempDir):
         self.assertIn('LOADED src.bas (3 lines)', out)
         self.assertEqual(sorted(t2.program), [10, 100, 110])
         with open('bad.bas', 'w') as f:
-            f.write('20 PRINT 1\n10 PRINT 2\n')
-        self.assertIn('out of order', feed(t2, 'LOAD bad.bas'))
+            f.write('20 PRINT 1\n20 PRINT 2\n')
+        self.assertIn('?LOAD ERROR: line 20 appears twice', feed(t2, 'LOAD bad.bas'))
+        self.assertEqual(sorted(t2.program), [10, 100, 110])       # the program it had stays
 
     def test_number_source(self):
         self.assertEqual(number_source(['a', 'b', '25 c', 'd']), [(8, 'a'), (16, 'b'), (25, 'c'), (35, 'd')])
-        with self.assertRaises(ValueError):
-            number_source(['1 a', 'b', 'c', '2 d'])
+        self.assertEqual(number_source(['1 a', 'b', 'c', '2 d']), [(10, 'a'), (20, 'b'), (30, 'c'), (40, 'd')])
+        # A space and an underscore at its end continue a line, outside strings and comments.
+        self.assertEqual(number_source(['a + _', '  b, _  ', ' 3', 'c _']), [(10, 'a + b, 3'), (20, 'c _')])
+        self.assertEqual(number_source(['PRINT "it\'s" + _', '"b"']), [(10, 'PRINT "it\'s" + "b"')])
+        for line in ("' note _", 'REM note _', "a ' note _", 'a: rem note _', 'IF a THEN REM _', 'PRINT "open _', 'a_'):
+            with self.subTest(line=line):
+                self.assertEqual(number_source([line, 'b']), [(10, line), (20, 'b')])
+                self.assertEqual(number_source(['5 ' + line, 'b']), [(5, line), (15, 'b')])
+
+    def test_what_a_source_file_may_hold(self):
+        for data, printed in ((b'PRINT 1 + _\r\n  2\r\n', ' 3 \n'), (b'PRINT "caf\x82"\r\n\x1arest', 'caf\u00e9\n'),
+                              ('PRINT "caf\u00e9"\rPRINT 2'.encode(), 'caf\u00e9\n 2 \n'),
+                              (b'\xef\xbb\xbfPRINT 1\n', ' 1 \n')):
+            with self.subTest(data=data):
+                with open('source.bas', 'wb') as f:
+                    f.write(data)
+                self.assertEqual(feed(term(1), 'RUN "source.bas"'), printed)
+        out, errors = run_basic('PRINT 1 + _\n  2')
+        self.assertEqual((out, errors), (' 3 \n', []))
+        for data in (b'\xfc\x00\x01', b'\xff\x8a\x12', 'PRINT 1'.encode('utf-16')):
+            with self.subTest(data=data):
+                with open('source.bas', 'wb') as f:
+                    f.write(data)
+                self.assertIn('?LOAD ERROR: the file is not plain text', feed(term(1), 'LOAD "source.bas"'))
 
     def test_errors(self):
         t = term(seed=None, agent=True)
@@ -2300,7 +2421,7 @@ class TestEditing(unittest.TestCase):
         for text in ('a(2) = 7', "s$ = 'q'", 'n% = 3', '?USAGE: LET', '?OVERFLOW'):
             self.assertIn(text, out)
         out = feed(t, 'VARS', 'CLEAR s$', 'CLEAR a', 'CLEAR nope', 'CLEAR', 'CLEAR ARRAYS')
-        for text in ("s$ = q", 'CLEARED s$', '?nope NOT FOUND', '?USAGE: CLEAR', 'ARRAYS CLEARED'):
+        for text in ("s$ = q", 'CLEARED s$', '?nope NOT FOUND', 'CLEARED\n', 'ARRAYS CLEARED'):
             self.assertIn(text, out)
         self.assertIn('NO VARIABLES SET', feed(term(1), 'VARS'))
         self.assertIn('NO REGISTERS DEFINED', feed(term(1), 'REGS'))
@@ -2326,6 +2447,105 @@ class TestEditing(unittest.TestCase):
                 self.assertIn('FLIP', t.subroutines)
             finally:
                 os.chdir(cwd)
+
+
+class TestRunStartsAnew(InTempDir):
+    """A RUN starts from what the prompt set, whatever an earlier run left."""
+
+    def outputs(self, *lines, nq=1):
+        return feed(term(nq, seed=1), *lines).split()
+
+    def test_variables_a_program_makes_do_not_outlive_its_run(self):
+        self.assertEqual(self.outputs('10 x = x + 1: PRINT x', 'RUN', 'RUN'), ['1', '1'])
+        self.assertEqual(self.outputs('10 a(1) = a(1) + 1: r$ = r$ + "z": PRINT a(1); r$', 'RUN', 'RUN'),
+                         ['1', 'z', '1', 'z'])
+        t = term(1)
+        feed(t, '10 x = 7', 'RUN')
+        self.assertEqual(t.variables['x'], 7)                # there to read until the next RUN
+
+    def test_what_the_prompt_set_is_there_as_it_was_set(self):
+        out = self.outputs('LET x = 5', 'DIM a(3)', 'a(1) = 7', '10 x = x + 1: a(1) = a(1) + 1', '20 PRINT x; a(1)',
+                           'RUN', 'RUN', 'LET x = 6', 'a(1) = 1', 'RUN')
+        self.assertEqual([w for w in out if w.isdigit()], ['6', '8', '6', '8', '7', '2'])
+        # Typing the value the run left makes it the prompt's.
+        out = self.outputs('10 x = x + 1: PRINT x', 'RUN', 'LET x = 1', 'RUN')
+        self.assertEqual([w for w in out if w.isdigit()], ['1', '2'])
+        out = self.outputs('LET x = 5', '10 PRINT x: CLEAR', 'RUN', 'RUN', 'CLEAR x', 'RUN')
+        self.assertEqual([w for w in out if w.isdigit()], ['5', '5', '0'])
+        t = term(1)
+        t.variables['x'] = 3                                 # set through the table, as a host program does
+        self.assertEqual(feed(t, '10 x = x * 2: PRINT x', 'RUN', 'RUN').split(), ['6', '6'])
+
+    def test_commands_that_run_the_program_many_times(self):
+        # The angle is built up in a variable of the program's own.
+        t = term(1, seed=1)
+        t.shots = 400
+        feed(t, '10 t = t + theta', '20 IF t > 100 THEN PRINT "far"', '30 RY t, 0', '40 SAVE_EXPECT Z 0 -> z',
+             '50 MEASURE', 'LET theta = 0.1', 'MINIMIZE theta -> z ITERS 60')
+        self.assertAlmostEqual(math.cos(t.variables['theta']), -1, places=2)
+        t = term(1, seed=1)
+        out = feed(t, '10 t = t + theta', '20 IF t > 100 THEN PRINT "far"', '30 RY t, 0', '40 MEASURE',
+                   'SWEEP theta 0 3.14159265 3')
+        self.assertIn('|1⟩', [line for line in out.splitlines() if 'theta=  3.1416' in line][0])
+
+    def test_cont_replays_from_the_same_start(self):
+        out = self.outputs('10 x = x + 1', '20 STOP', '30 PRINT x', 'RUN', 'CONT')
+        self.assertEqual(out[-1], '1')
+        out = self.outputs('10 x = x + 5', '20 x = x + 1', '25 STOP', '30 PRINT x', 'RUN 20', 'CONT')
+        self.assertEqual(out[-1], '1')
+
+
+class TestRunLoadAndChain(InTempDir):
+
+    def write(self, **files):
+        for name, text in files.items():
+            with open(name.replace('_', '.'), 'w', encoding='utf-8') as f:
+                f.write(text)
+
+    def test_run_from_a_line_or_a_label(self):
+        lines = ('10 PRINT 1', '20 PRINT 2', '30 here: PRINT 3')
+        for command, want in (('RUN', ' 1 \n 2 \n 3 \n'), ('RUN 20', ' 2 \n 3 \n'), ('RUN here', ' 3 \n'),
+                              ('RUN 25', '?LINE 25 NOT FOUND\n'), ('RUN gone', '?FILE NOT FOUND: gone.qb\n')):
+            with self.subTest(command=command):
+                self.assertEqual(feed(term(1), *lines, command), want)
+        t = term(1, seed=1)
+        feed(t, '10 X 0', '20 MEASURE', '30 END', '40 PRINT 4', 'RUN', 'RUN 40')
+        self.assertIsNone(t.last_counts)                     # no MEASURE from line 40 on
+
+    def test_names_in_quotes_and_without_an_extension(self):
+        self.write(one_bas='PRINT "one"\n', two_qb='10 PRINT "two"\n')
+        for command, want in (('RUN "one.bas"', 'one\n'), ('RUN one', 'one\n'), ('RUN "two"', 'two\n'),
+                              ('CHAIN "one"', 'CHAINED one.bas\none\n')):
+            with self.subTest(command=command):
+                self.assertEqual(feed(term(1), command), want)
+        self.assertIn('LOADED one.bas (1 lines)', feed(term(1), 'LOAD "one"'))
+        t = term(1)
+        feed(t, '10 PRINT 5', 'SAVE "kept"')
+        self.assertTrue(os.path.isfile('kept.qb'))
+        self.assertIn('10  PRINT 5', feed(term(1), 'LOAD "kept.qb"', 'LIST'))
+
+    def test_a_program_goes_on_as_another(self):
+        self.write(menu_bas='PRINT "menu"; n\nn = n + 1\nIF n < 3 THEN CHAIN "menu"\nRUN "last.qb"\n',
+                   last_qb='10 PRINT "last"; n\n')
+        self.assertEqual(feed(term(1), 'RUN "menu"'), 'menu 0 \nmenu 1 \nmenu 2 \nlast 0 \n')
+        # The first program's circuit runs before the second starts.
+        self.write(next_bas='PRINT "next"\n')
+        t = term(1, seed=1)
+        out = feed(t, '10 X 0', '20 MEASURE', '30 CHAIN "next"', 'RUN')
+        self.assertLess(out.index('|1⟩   1024  100.0%'), out.index('next'))
+
+    def test_trace_inside_a_program(self):
+        self.assertEqual(feed(term(1), '10 TRON', '20 PRINT 1', '30 TROFF', '40 PRINT 2', 'RUN'), '[20]  1 \n[30]  2 \n')
+
+    def test_operands_a_command_does_not_take(self):
+        out = feed(term(1), 'HIST x')
+        self.assertEqual(out, '?USAGE: HIST\n')
+        self.assertEqual(feed(term(1), 'CLS 2'), '')         # the statement takes a number
+
+    def test_statements_written_wrongly(self):
+        for source in ('ON ERROR RESUME NEXT', 'IOCTL #1, "x"'):
+            with self.subTest(source=source):
+                self.assertIn(f'SYNTAX ERROR: {source}', api.run(source, basic=True)['errors'][0])
 
 
 class TestDebugger(unittest.TestCase):

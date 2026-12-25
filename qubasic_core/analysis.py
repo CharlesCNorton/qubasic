@@ -25,10 +25,10 @@ from qubasic_core.parser import GATE_ALIASES, GATE_TABLE, parse_stmt
 # ---------------------------------------------------------------------------
 
 class AnalysisMixin(PresentationHost):
-    """Analysis and introspection commands for QBasicTerminal."""
+    """Analysis and introspection commands for the terminal."""
 
     def _resolve_analysis_target(self, rest: str) -> tuple[np.ndarray | None, int, str]:
-        """Return (sv, n_qubits, remaining_rest) for a state-analysis command.
+        """Return (state, n_qubits, remaining_rest) for a state-analysis command.
 
         In LOCC SPLIT mode a leading register letter selects that register
         (e.g. ``EXPECT A Z 0``); otherwise the active statevector is used.
@@ -39,7 +39,7 @@ class AnalysisMixin(PresentationHost):
             if cand in self.locc.names:
                 sv, n = self._active_sv_for_reg(cand)
                 return sv, n, ' '.join(parts[1:])
-        return self._active_sv, self._active_nqubits, rest
+        return self._active_state, self._active_nqubits, rest
 
     def cmd_expect(self, rest: str) -> None:
         """EXPECT [reg] pauli [qubits] — expectation value of a Pauli string such as ZZ 0 1 (reg: a LOCC SPLIT register)."""
@@ -66,6 +66,10 @@ class AnalysisMixin(PresentationHost):
             if q < 0 or q >= n:
                 self.io.writeln(f"?EXPECT: qubit {q} out of range (0-{n - 1})")
                 return
+        from qubasic_core import simtools as st
+        if st.is_mixed(sv):
+            self.io.writeln(f"  <{pauli_str}> on qubits {qubits} = {st.pauli_value(sv, pauli_str, qubits):.6f}")
+            return
         # Diagonal (Z/I-only) observables: a chunked parity sum, no copies.
         if set(pauli_str) <= {'Z', 'I'}:
             from qubasic_core.simtools import z_expectation
@@ -99,11 +103,17 @@ class AnalysisMixin(PresentationHost):
         else:
             partition_a = [0]
         try:
-            from qubasic_core.simtools import entanglement_entropy
+            from qubasic_core import simtools as st
             for q in partition_a:
                 if q < 0 or q >= n:
                     raise ValueError(f"qubit {q} out of range (0-{n - 1})")
-            ent = entanglement_entropy(sv, partition_a, n)
+            if st.is_mixed(sv):
+                ent = st.entropy_bits(np.linalg.eigvalsh(st.subsystem_rdm(sv, partition_a, n)))
+                self.io.writeln(f"  Entropy S(A) = {ent:.6f} bits, of {st.entropy_bits(np.linalg.eigvalsh(sv)):.6f} "
+                                "in the whole mixed state")
+                self.io.writeln(f"  Partition A: qubits {partition_a}")
+                return
+            ent = st.entanglement_entropy(sv, partition_a, n)
             self.io.writeln(f"  Entanglement entropy S(A) = {ent:.6f} bits")
             self.io.writeln(f"  Partition A: qubits {partition_a}")
             self.io.writeln(f"  Partition B: qubits {[q for q in range(n) if q not in partition_a]}")
@@ -116,13 +126,9 @@ class AnalysisMixin(PresentationHost):
 
     def cmd_density(self, rest: str = '') -> None:
         """DENSITY [reg] — the density matrix of the current state (a summary for large registers)."""
-        # A mixed state set via SET_DENSITY has no statevector; solve its
-        # density matrix on demand (cached) from the captured circuit.
-        dm = getattr(self, '_last_density', None)
-        if dm is None and getattr(self, '_last_density_qc', None) is not None:
-            dm = self._density_from_qc(self._last_density_qc)
-            self._last_density = dm
-        if dm is not None and not rest.strip():
+        from qubasic_core.simtools import is_mixed
+        dm = self._active_state
+        if dm is not None and is_mixed(dm) and not rest.strip():
             rho = np.ascontiguousarray(dm)
             dim = rho.shape[0]
             self.io.writeln(f"\n  Density matrix ({dim}x{dim}):\n")
@@ -212,19 +218,24 @@ class AnalysisMixin(PresentationHost):
         """CONSISTENCY — cross-check the state, its reduced qubit states, two
         independent <Z> computations, and the histogram against the state's
         distribution. Memory stays at the state plus one scratch block."""
-        sv = self._active_sv
+        sv = self._active_state
         if sv is None:
             self._no_state()
             return
         from qubasic_core import simtools as st
         n = self._active_nqubits
-        sv = np.asarray(sv).reshape(-1)
+        mixed = st.is_mixed(sv)
         checks: list = []
 
         # 1. Normalization (a pure state's purity is ||psi||^4, so this also
         #    covers Tr(rho^2) = 1 without building rho).
-        norm = st.norm2(sv)
-        checks.append(('SV norm == 1', abs(norm - 1.0) < 1e-6, f"{norm:.8f}"))
+        if mixed:
+            norm = float(np.real(np.trace(sv)))
+            checks.append(('Tr(rho) == 1', abs(norm - 1.0) < 1e-6, f"{norm:.8f}"))
+        else:
+            sv = np.asarray(sv).reshape(-1)
+            norm = st.norm2(sv)
+            checks.append(('SV norm == 1', abs(norm - 1.0) < 1e-6, f"{norm:.8f}"))
 
         # 2. Every reduced qubit state is a valid density matrix (Bloch |r| <= 1,
         #    purity in [1/2, 1]); all qubits for up to 2^30 work, else the first 8.
@@ -241,21 +252,25 @@ class AnalysisMixin(PresentationHost):
         # 3. <Z_0> two ways: the Bloch z of qubit 0, and the parity sum.
         try:
             ez_rdm = st.bloch(sv, 0, n)[2]
-            ez_sum = st.z_expectation(sv, [0])
+            ez_sum = st.pauli_value(sv, 'Z', [0]) if mixed else st.z_expectation(sv, [0])
             checks.append(('<Z> consistent', abs(ez_rdm - ez_sum) < 1e-6,
                            f"reduced-state={ez_rdm:.6f} parity-sum={ez_sum:.6f}"))
         except Exception as _e:
             checks.append(('<Z> consistent', None, f"skip: {_e}"))
 
         # 4. Histogram vs the state's distribution (chi-square), when the counts
-        #    cover the whole register of a noiseless run.
+        #    cover the whole register and no readout error stands between them.
         counts = self.last_counts
-        noisy = self.noise.model is not None or bool(self.noise.per_qubit)
+        model = self.noise.model
+        misread = model is not None and bool(getattr(model, '_default_readout_error', None)
+                                             or getattr(model, '_local_readout_errors', None))
         if counts and not self.locc_mode:
             nbits = len(next(iter(counts)))
-            if noisy:
+            if self._noisy_gates() and not mixed:
                 checks.append(('Histogram ~ state', None,
-                               "skip: the state is one noisy trajectory, the histogram averages"))
+                               "skip: the state is one shot's, the histogram averages"))
+            elif misread:
+                checks.append(('Histogram ~ state', None, "skip: the readout error is not in the state"))
             elif nbits != n:
                 checks.append(('Histogram ~ state', None, "skip: partial MEASURE subset"))
             else:
@@ -283,7 +298,9 @@ class AnalysisMixin(PresentationHost):
         total = sum(counts.values())
         keys = list(counts)
         obs = np.array([counts[k] for k in keys], dtype=float)
-        probs = np.array([abs(complex(sv[int(k, 2)])) ** 2 for k in keys])
+        from qubasic_core.simtools import populations
+        every = populations(sv)
+        probs = np.array([every[int(k, 2)] for k in keys])
         observed_mass = float(probs.sum())
         if any(p < 1e-12 for p in probs):
             return False, "an outcome the state forbids was measured"
@@ -312,12 +329,12 @@ class AnalysisMixin(PresentationHost):
         return p > 1e-4, f"chi2={chi2:.1f} dof={dof} p={p:.3g}"
 
     def cmd_fidelity(self, rest: str) -> None:
-        """FIDELITY <target> — state fidelity |<target|psi>|^2 of the current state.
+        """FIDELITY <target> — state fidelity |<target|psi>|^2 of the current state (<target|rho|target> of a mixed one).
 
         <target> is a named state (|0>, |1>, |+>, |->, |BELL>, |GHZ>, |GHZ3>,
         |GHZ4>, |W>, |W3>) or an explicit amplitude list like [0.707, 0, 0, 0.707].
         """
-        sv = self._active_sv
+        sv = self._active_state
         if sv is None:
             self._no_state()
             return
@@ -340,12 +357,17 @@ class AnalysisMixin(PresentationHost):
             tnorm = np.linalg.norm(tvec)
             if tnorm > 1e-12:
                 tvec = tvec / tnorm
-            psi = np.ascontiguousarray(sv).ravel()
-            pnorm = np.linalg.norm(psi)
-            if pnorm > 1e-12:
-                psi = psi / pnorm
-            fid = float(np.abs(np.vdot(tvec, psi)) ** 2)
-            self.io.writeln(f"  Fidelity F = |<target|psi>|^2 = {fid:.6f}")
+            from qubasic_core.simtools import is_mixed
+            if is_mixed(sv):
+                fid = float(np.real(np.vdot(tvec, sv @ tvec)))
+                self.io.writeln(f"  Fidelity F = <target|rho|target> = {fid:.6f}")
+            else:
+                psi = np.ascontiguousarray(sv).ravel()
+                pnorm = np.linalg.norm(psi)
+                if pnorm > 1e-12:
+                    psi = psi / pnorm
+                fid = float(np.abs(np.vdot(tvec, psi)) ** 2)
+                self.io.writeln(f"  Fidelity F = |<target|psi>|^2 = {fid:.6f}")
             if fid > 0.999:
                 self.io.writeln("  -> states match")
             elif fid < 0.001:
@@ -360,7 +382,7 @@ class AnalysisMixin(PresentationHost):
         argument the expectations are exact; with a shot count each <P> is estimated
         from that many simulated measurements (statistical tomography). Limited to
         <= 3 qubits (3^n Pauli settings)."""
-        sv = self._active_sv
+        sv = self._active_state
         if sv is None:
             self._no_state()
             return
@@ -370,8 +392,13 @@ class AnalysisMixin(PresentationHost):
             return
         import itertools
         shots = int(rest.strip()) if rest.strip() else 0
-        psi: np.ndarray = np.ascontiguousarray(sv).ravel()
-        psi = psi / (np.linalg.norm(psi) or 1.0)
+        from qubasic_core.simtools import is_mixed
+        mixed = is_mixed(sv)
+        true: np.ndarray = np.asarray(sv)
+        if not mixed:
+            psi: np.ndarray = np.ascontiguousarray(sv).ravel()
+            psi = psi / (np.linalg.norm(psi) or 1.0)
+            true = np.outer(psi, psi.conj())
         paulis = {
             'I': np.eye(2, dtype=complex),
             'X': np.array([[0, 1], [1, 0]], dtype=complex),
@@ -385,7 +412,7 @@ class AnalysisMixin(PresentationHost):
             op = np.array([[1]], dtype=complex)
             for p in combo:
                 op = np.kron(op, paulis[p])
-            exp = float(np.real(np.vdot(psi, op @ psi)))
+            exp = float(np.real(np.sum(true.T * op)))
             if shots and any(p != 'I' for p in combo):
                 # Simulate finite-shot estimation: outcome +-1 with p=(1+exp)/2.
                 p_plus = min(1.0, max(0.0, (1 + exp) / 2))
@@ -402,16 +429,21 @@ class AnalysisMixin(PresentationHost):
                 for j in range(dim))
             self.io.writeln(f"    {row}")
         purity = float(np.real(np.trace(rho @ rho)))
-        fid = float(np.real(np.vdot(psi, rho @ psi)))
         self.io.writeln(f"  Purity Tr(rho^2) = {purity:.6f}")
-        self.io.writeln(f"  Fidelity to the simulated pure state = {fid:.6f}")
+        if mixed:
+            gap = float(np.sum(np.abs(np.linalg.eigvalsh(rho - true)))) / 2
+            self.io.writeln(f"  Trace distance to the simulated mixed state = {gap:.6f}")
+        else:
+            fid = float(np.real(np.sum(true.T * rho)))
+            self.io.writeln(f"  Fidelity to the simulated pure state = {fid:.6f}")
 
     def cmd_ptomography(self, rest: str = '') -> None:
         """PTOMOGRAPHY — reconstruct the circuit's process as a Pauli Transfer Matrix.
 
         Builds the channel of the current program (the unitary, or the full
-        noisy channel when a noise model is active) and reports its PTM, where
-        R[i,j] = (1/d) Tr(P_i E(P_j)) over Pauli operators. Trace-preserving and
+        channel that RUN applies when noise, a defect, a channel or RESET acts)
+        and reports its PTM, where R[i,j] = (1/d) Tr(P_i E(P_j)) over Pauli
+        operators. Trace-preserving and
         unital flags and the average gate fidelity to the identity are shown.
         Limited to <= 2 qubits (the process matrix is 4^n x 4^n)."""
         if not self.program:
@@ -423,21 +455,14 @@ class AnalysisMixin(PresentationHost):
             return
         import itertools
         try:
-            qc, _ = self.build_circuit()
-            from qiskit.quantum_info import PTM, Operator, SuperOp
-            if self.noise.model is not None:
-                from qiskit import transpile
-                from qiskit_aer import AerSimulator
-                qc2 = qc.copy()
-                qc2.save_superop()
-                b = AerSimulator(method='superop', noise_model=self.noise.model)
-                res = b.run(transpile(qc2, b, optimization_level=self._transpile_opt_level)).result()
-                ptm = PTM(SuperOp(np.asarray(res.data()['superop'])))
-                src = 'noisy channel'
-            else:
-                ptm = PTM(Operator(qc))
+            qc, _ = self._program_circuit()
+            from qiskit.quantum_info import PTM, Operator
+            if self._ensemble(qc, self.sim_precision) is None:
+                R = np.real(np.asarray(PTM(Operator(qc)).data))
                 src = 'unitary'
-            R = np.real(np.asarray(ptm.data))
+            else:
+                R = self._transfer_matrix(qc)
+                src = 'channel'
             labels = [''.join(p) for p in itertools.product('IXYZ', repeat=n)]
             self.io.writeln(f"\n  Pauli Transfer Matrix ({len(R)}x{len(R)}, {src}):")
             self.io.writeln('         ' + ''.join(f'{lb:>7}' for lb in labels))
@@ -454,6 +479,43 @@ class AnalysisMixin(PresentationHost):
             self.io.writeln(f"?PTOMOGRAPHY ERROR: {e}")
 
 
+    def _transfer_matrix(self, qc: QuantumCircuit) -> np.ndarray:
+        """The Pauli transfer matrix of a circuit as a run applies it: the
+        compiled circuit acts on every product of |0>, |1>, |+> and |+i>,
+        which the simulator prepares exactly, and the density matrices it
+        leaves combine into what it does to each Pauli operator."""
+        import itertools
+
+        from qiskit.circuit.library import UnitaryGate
+        n = qc.num_qubits
+        method, shots = self._ensemble(qc, self.sim_precision) or ('density_matrix', 1)
+        backend = self._make_backend(method, include_noise=True)
+        kept = qc.copy()
+        kept.save_density_matrix(list(range(n)), label='rho')
+        run = self._compile(kept, backend, route=True)
+        layout = run.layout
+        wires = layout.initial_index_layout(filter_ancillas=True) if layout is not None else range(n)
+        h = np.array([[1, 1], [1, -1]]) / np.sqrt(2)
+        prepare = [np.eye(2), np.array([[0, 1], [1, 0]]), h, np.diag([1, 1j]) @ h]
+        probes = []
+        for kinds in itertools.product(range(4), repeat=n):          # kinds[0] is qubit n-1's
+            probe = run.copy_empty_like()
+            for q in range(n):
+                probe.append(UnitaryGate(prepare[kinds[n - 1 - q]]), [probe.qubits[wires[q]]])
+            probes.append(probe.compose(run, probe.qubits, probe.clbits))
+        kw = {} if self._seed is None else {'seed_simulator': self._seed}
+        result = backend.run(probes, shots=shots, **kw).result()
+        out = np.array([np.asarray(result.data(k)['rho']) for k in range(len(probes))])
+        # I, X, Y and Z as combinations of the four states prepared.
+        one = np.array([[1, 1, 0, 0], [-1, -1, 2, 0], [-1, -1, 0, 2], [1, -1, 0, 0]])
+        pauli = np.array([np.eye(2), [[0, 1], [1, 0]], [[0, -1j], [1j, 0]], [[1, 0], [0, -1]]])
+        combine, paulis = one, pauli
+        for _ in range(n - 1):
+            combine = np.kron(combine, one)
+            paulis = np.array([np.kron(a, b) for a in paulis for b in pauli])
+        images = np.tensordot(combine, out, axes=1)
+        return np.real(np.einsum('iab,jba->ij', paulis, images)) / 2 ** n
+
     def cmd_rb(self, rest: str = '') -> None:
         """RB [max_length] [samples] — single-qubit randomized benchmarking.
 
@@ -465,14 +527,6 @@ class AnalysisMixin(PresentationHost):
         parts = rest.split()
         max_len = int(parts[0]) if len(parts) > 0 else 16
         samples = int(parts[1]) if len(parts) > 1 else 10
-        cliffords = self._single_qubit_cliffords()
-        gate_method = {'H': 'h', 'S': 's'}
-        from qiskit import QuantumCircuit, transpile
-        from qiskit_aer import AerSimulator
-        backend = AerSimulator(noise_model=self.noise.model) if self.noise.model else AerSimulator()
-        shots = max(200, self.shots)
-        if self._seed is not None:
-            np.random.seed(self._seed)
         lengths = []
         m = 1
         while m <= max_len:
@@ -480,35 +534,9 @@ class AnalysisMixin(PresentationHost):
             m *= 2
         self.io.writeln(f"\n  Randomized benchmarking (1 qubit, {samples} sequences/length):")
         self.io.writeln(f"  {'length':>8}  {'survival':>9}")
-        survival = []
-        for m in lengths:
-            ps = []
-            for _ in range(samples):
-                qc = QuantumCircuit(1, 1)
-                net = np.eye(2, dtype=complex)
-                for idx in np.random.randint(len(cliffords), size=m):
-                    word, mat = cliffords[idx]
-                    for g in word:
-                        getattr(qc, gate_method[g])(0)
-                    net = mat @ net
-                inv = net.conj().T
-                ridx = max(range(len(cliffords)),
-                           key=lambda i: abs(np.trace(cliffords[i][1].conj().T @ inv)))
-                for g in cliffords[ridx][0]:
-                    getattr(qc, gate_method[g])(0)
-                qc.measure(0, 0)
-                kw = {'shots': shots}
-                if self._seed is not None:
-                    kw['seed_simulator'] = self._seed
-                # optimization_level=0: the sequence composes to ~identity, so any
-                # gate cancellation would strip the gates (and their noise) and
-                # flatten the decay. RB needs every gate physically executed.
-                counts = backend.run(
-                    transpile(qc, backend, optimization_level=0), **kw).result().get_counts()
-                ps.append(counts.get('0', 0) / sum(counts.values()))
-            mean = float(np.mean(ps))
-            survival.append(mean)
-            self.io.writeln(f"  {m:>8}  {mean:>9.4f}")
+        survival = self._rb_survival(lengths, samples, None, np.random.default_rng(self._seed))
+        for m, p in zip(lengths, survival):
+            self.io.writeln(f"  {m:>8}  {p:>9.4f}")
 
         if max(survival) - min(survival) < 0.02:
             # Flat survival: no measurable decay, so f is underdetermined. The
@@ -760,12 +788,14 @@ class ExportMixin(PresentationHost):
                 from qiskit.visualization import plot_histogram
                 fig = plot_histogram(self.last_counts)
             elif what == 'bloch':
-                sv = self._active_sv
+                sv = self._active_state
                 if sv is None:
                     self._no_state()
                     return
                 from qiskit.visualization import plot_bloch_multivector
-                fig = plot_bloch_multivector(np.ascontiguousarray(sv).ravel())
+
+                from qubasic_core.simtools import is_mixed
+                fig = plot_bloch_multivector(np.asarray(sv) if is_mixed(sv) else np.ascontiguousarray(sv).ravel())
             elif what == 'circuit':
                 if self.last_circuit is None:
                     self.io.writeln("?NO CIRCUIT — RUN first")

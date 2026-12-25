@@ -73,7 +73,7 @@ ignore_missing_imports = true
 warn_unused_configs = true
 warn_redundant_casts = true
 warn_unused_ignores = true
-# Every function is annotated and every body is checked. QBasicTerminal's
+# Every function is annotated and every body is checked. The terminal's
 # mixins share attributes and methods through HostState (qubasic_core/host.py),
 # which declares each with its type or signature.
 disallow_untyped_defs = true

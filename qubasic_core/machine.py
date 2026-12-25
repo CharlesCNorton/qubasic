@@ -19,7 +19,8 @@ import numpy as np
 from qiskit import QuantumCircuit, transpile
 from qiskit_aer import AerSimulator
 
-from qubasic_core.engine import MAX_QUBITS, RAM_BUDGET_FRACTION, QBasicRangeError
+from qubasic_core.engine import MAX_QUBITS, RAM_BUDGET_FRACTION, QubasicRangeError
+from qubasic_core.expression import round_half_even
 from qubasic_core.host import SimulationHost
 from qubasic_core.parser import RE_POKE
 
@@ -28,7 +29,7 @@ from qubasic_core.parser import RE_POKE
 # ---------------------------------------------------------------------------
 
 class ConfigMixin(SimulationHost):
-    """Session configuration commands for QBasicTerminal."""
+    """Session configuration commands for the terminal."""
 
     def cmd_qubits(self, rest: str) -> None:
         """QUBITS [n] — set or show the qubit count; the ceiling is per METHOD (statevector 32, stabilizer 4096, MPS and automatic 1024)."""
@@ -39,10 +40,10 @@ class ConfigMixin(SimulationHost):
         from qubasic_core.engine import METHOD_MAX_QUBITS
         cap = METHOD_MAX_QUBITS.get(self.sim_method, MAX_QUBITS)
         if n < 1 or n > cap:
-            from qubasic_core.engine import QBasicRangeError
+            from qubasic_core.engine import QubasicRangeError
             hint = ("" if n <= MAX_QUBITS or self.sim_method != 'statevector'
                     else " (METHOD stabilizer reaches 4096, MPS/automatic 1024)")
-            raise QBasicRangeError(f"RANGE: 1-{cap} for METHOD {self.sim_method}{hint}")
+            raise QubasicRangeError(f"RANGE: 1-{cap} for METHOD {self.sim_method}{hint}")
 
         if n != self.num_qubits:
             self._invalidate_run_state()
@@ -165,7 +166,7 @@ class ConfigMixin(SimulationHost):
                 import difflib
                 close = difflib.get_close_matches(name, list(METHOD_MAX_QUBITS), n=1)
                 hint = f" (did you mean {close[0]}?)" if close else ""
-                raise QBasicRangeError(
+                raise QubasicRangeError(
                     f"UNKNOWN METHOD '{rest.strip()}'{hint}; one of "
                     f"{', '.join(METHOD_MAX_QUBITS)}, or CPU/GPU")
             self.sim_method = name
@@ -187,7 +188,7 @@ class ConfigMixin(SimulationHost):
             self.io.writeln(f"PRECISION = {self.sim_precision.upper()}")
             return
         if arg not in ('SINGLE', 'DOUBLE'):
-            raise QBasicRangeError("PRECISION takes SINGLE or DOUBLE")
+            raise QubasicRangeError("PRECISION takes SINGLE or DOUBLE")
         new = arg.lower()
         if new != self.sim_precision:
             self.sim_precision = new
@@ -394,7 +395,7 @@ class ConfigMixin(SimulationHost):
         s = int(rest.strip())
         self._seed = s
         np.random.seed(s)
-        self._rng.seed(s)
+        self._restart_rnd()
         self.io.writeln(f"SEED = {s}")
 
     def cmd_version(self, rest: str = '') -> None:
@@ -558,25 +559,22 @@ class MemoryMixin(SimulationHost):
         """$D013 (total probability) and $D014 (entanglement entropy of qubit
         0 against the rest, in bits, the partition ENTROPY 0 reports), read
         from the current state on demand."""
-        sv = self._active_sv
-        if sv is None:
+        state = self._active_state
+        if state is None:
             return 1.0 if addr == 0xD013 else 0.0
-        flat = np.asarray(sv).reshape(-1)
+        from qubasic_core.simtools import entropy_bits, populations, qubit_rdm
         if addr == 0xD013:
-            return float(np.vdot(flat, flat).real)
-        n = int(flat.size).bit_length() - 1
-        if n < 2:
+            return float(populations(state).sum())
+        if len(state) < 4:
             return 0.0
-        from qubasic_core.simtools import entropy_bits, qubit_rdm
-        lam = np.linalg.eigvalsh(qubit_rdm(flat, 0, n))
-        return entropy_bits(lam)
+        return entropy_bits(np.linalg.eigvalsh(qubit_rdm(state, 0)))
 
     # ── PEEK ───────────────────────────────────────────────────────────
 
     def _peek(self, addr: float) -> float:
+        a = round_half_even(addr)
         if self._def_seg is not None:
-            return float(self._segment_read(int(addr)))
-        a = int(addr)
+            return float(self._segment_read(a))
         if 0x0000 <= a <= 0x003F:
             return self.machine.zero_page[a]
         if 0x0100 <= a <= 0x01FF:
@@ -599,14 +597,11 @@ class MemoryMixin(SimulationHost):
         qubit, field = off // QUBIT_BLOCK, off % QUBIT_BLOCK
         if qubit >= self.num_qubits:
             return 0.0
-        sv = self.last_sv
-        if sv is None:
-            return 0.0
-        sv_flat = np.asarray(sv).reshape(-1)
-        if sv_flat.size != 2 ** self.num_qubits:
-            return 0.0  # stale statevector from a different qubit count
+        state = self.last_sv if self._last_density_qc is None else self._active_state
+        if state is None or len(state) != 2 ** self.num_qubits:
+            return 0.0  # no state, or one from a different qubit count
         from qubasic_core.simtools import qubit_rdm
-        r = qubit_rdm(sv_flat, qubit, self.num_qubits)
+        r = qubit_rdm(state, qubit, self.num_qubits)
         rho_00 = float(r[0, 0].real)
         rho_11 = float(r[1, 1].real)
         # Bloch X = 2 Re(rho_10) and Bloch Y = +2 Im(rho_10).
@@ -654,10 +649,10 @@ class MemoryMixin(SimulationHost):
     # ── POKE ───────────────────────────────────────────────────────────
 
     def _poke(self, addr: float, value: float) -> None:
+        a, v = round_half_even(addr), float(value)
         if self._def_seg is not None:
-            self._segment_write(int(addr), int(value))
+            self._segment_write(a, round_half_even(value))
             return
-        a, v = int(addr), float(value)
         if 0x0000 <= a <= 0x003F:
             if not isinstance(value, (int, float)):
                 self.io.writeln(f"?TYPE: zero page expects numeric value, got {type(value).__name__}")
@@ -735,7 +730,7 @@ class MemoryMixin(SimulationHost):
                       (0xD100, 0xD1FF), (0xE000, 0xFFFF))
 
     def _is_mapped(self, addr: float) -> bool:
-        a = int(addr)
+        a = round_half_even(addr)
         return any(lo <= a <= hi for lo, hi in self._MAPPED_RANGES)
 
     def cmd_peek(self, rest: str) -> None:
@@ -743,11 +738,11 @@ class MemoryMixin(SimulationHost):
         if not rest.strip():
             self.io.writeln("?USAGE: PEEK <addr>")
             return
-        addr = self._eval_int(rest.strip())
+        addr = round_half_even(self._eval_int(rest.strip()))
         val = self._peek(addr)
-        self.io.writeln(f"  ${int(addr):04X} = {val}")
+        self.io.writeln(f"  ${addr:04X} = {val}")
         if not self._is_mapped(addr):
-            self.io.writeln(f"  (note: ${int(addr):04X} is unmapped — reads as 0)")
+            self.io.writeln(f"  (note: ${addr:04X} is unmapped — reads as 0)")
 
     def cmd_poke(self, rest: str) -> None:
         """POKE addr, value — write to memory-mapped address."""
@@ -756,10 +751,10 @@ class MemoryMixin(SimulationHost):
         if not m:
             self.io.writeln("?USAGE: POKE <addr>, <value>")
             return
-        addr = self._eval_int(m.group(1))
+        addr = round_half_even(self._eval_int(m.group(1)))
         val = self.eval_expr(m.group(2))
         if not self._is_mapped(addr):
-            self.io.writeln(f"  (note: ${int(addr):04X} is unmapped — write ignored)")
+            self.io.writeln(f"  (note: ${addr:04X} is unmapped — write ignored)")
             return
         self._poke(addr, val)
 
@@ -805,7 +800,7 @@ class MemoryMixin(SimulationHost):
             if len(parts) != 2:
                 self.io.writeln("?USAGE: SYS INSTALL <addr>, <subroutine_name>")
                 return
-            addr = int(self.eval_expr(parts[0].strip()))
+            addr = round_half_even(self.eval_expr(parts[0].strip()))
             name = parts[1].strip()
             if not (0xF000 <= addr <= 0xFFFF):
                 self.io.writeln(f"?USER SYS RANGE: $F000-$FFFF (got ${addr:04X})")
@@ -813,7 +808,7 @@ class MemoryMixin(SimulationHost):
             self.machine.user_sys[addr] = name
             self.io.writeln(f"INSTALLED {name} AT ${addr:04X}")
             return
-        addr = self._eval_int(rest)
+        addr = round_half_even(self._eval_int(rest))
         if addr in SYS_ROUTINES:
             if SYS_ROUTINES[addr] == 'STRESS':
                 self.io.writeln("  (note: STRESS runs a 20-qubit circuit; this can take a while)")
@@ -836,7 +831,7 @@ class MemoryMixin(SimulationHost):
 
     def _usr_fn(self, addr: float) -> float:
         """USR(addr) — execute routine, return last measurement result."""
-        a = int(addr)
+        a = round_half_even(addr)
         if a in SYS_ROUTINES:
             self.cmd_demo(SYS_ROUTINES[a])
         elif a in self.machine.user_sys:
@@ -862,7 +857,7 @@ class MemoryMixin(SimulationHost):
         if len(parts) < 2:
             self.io.writeln("?USAGE: WAIT <addr>, <mask>[, <value>[, <timeout>]]")
             return
-        addr = int(self.eval_expr(parts[0]))
+        addr = round_half_even(self.eval_expr(parts[0]))
         mask = int(self.eval_expr(parts[1]))
         target = int(self.eval_expr(parts[2])) if len(parts) > 2 else mask
         timeout = float(self.eval_expr(parts[3])) if len(parts) > 3 else 30.0
@@ -902,8 +897,8 @@ class MemoryMixin(SimulationHost):
     def cmd_dump(self, rest: str = '') -> None:
         """DUMP [start] [end] — hex dump of memory map."""
         parts = rest.split()
-        start = int(self.eval_expr(parts[0])) if parts else 0x0000
-        end = int(self.eval_expr(parts[1])) if len(parts) > 1 else start + 0x3F
+        start = round_half_even(self.eval_expr(parts[0])) if parts else 0x0000
+        end = round_half_even(self.eval_expr(parts[1])) if len(parts) > 1 else start + 0x3F
         self.io.writeln('')
         for row_start in range(start, end + 1, 16):
             vals = [self._peek(row_start + i) for i in range(16) if row_start + i <= end]
@@ -952,7 +947,7 @@ class MemoryMixin(SimulationHost):
             if '=' in line:
                 parts = line.split('=', 1)
                 try:
-                    addr = int(self.eval_expr(parts[0].strip()))
+                    addr = round_half_even(self.eval_expr(parts[0].strip()))
                     val = self.eval_expr(parts[1].strip())
                     self._poke(addr, val)
                     self.io.writeln(f"  ${addr:04X} <- {val}")
@@ -960,7 +955,7 @@ class MemoryMixin(SimulationHost):
                     self.io.writeln(f"?{e}")
             else:
                 try:
-                    addr = int(self.eval_expr(line))
+                    addr = round_half_even(self.eval_expr(line))
                     val = self._peek(addr)
                     self.io.writeln(f"  ${addr:04X} = {val}")
                 except Exception as e:
@@ -969,13 +964,13 @@ class MemoryMixin(SimulationHost):
 
     def _try_exec_wait(self, stmt: str, run_vars: MutableMapping[str, Any]) -> bool:
         """WAIT in a program: on an I/O port (the VGA ports &H3C0-&H3DF, the
-        keyboard &H60) QBASIC's WAIT port, mask[, xor]; on an address of the
+        keyboard &H60) WAIT port, mask[, xor]; on an address of the
         memory map the WAIT command."""
         m = re.match(r'WAIT\s+(.+)$', stmt.strip(), re.IGNORECASE)
         if not m:
             return False
         parts = self._split_arg_list(m.group(1))
-        port = int(self._eval_with_vars(parts[0], run_vars))
+        port = round_half_even(self._eval_with_vars(parts[0], run_vars))
         if 0x3C0 <= port <= 0x3DF or port in (0x60, 0x61):
             mask = int(self._eval_with_vars(parts[1], run_vars)) if len(parts) > 1 else 0xFF
             xor = int(self._eval_with_vars(parts[2], run_vars)) if len(parts) > 2 else 0
@@ -1009,7 +1004,7 @@ MAX_STATS_RUNS = 10000
 
 
 class ProfilerMixin(SimulationHost):
-    """Profiling and statistics for QBasicTerminal."""
+    """Profiling and statistics for the terminal."""
 
     # ── Profile mode ───────────────────────────────────────────────────
 

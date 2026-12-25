@@ -12,7 +12,7 @@ os.environ.setdefault('QUBASIC_MEMORY_LIMIT', '2GB')
 
 from qubasic_core import api  # noqa: E402
 from qubasic_core.api import CaptureIO  # noqa: E402
-from qubasic_core.terminal import QBasicTerminal  # noqa: E402
+from qubasic_core.terminal import QubasicTerminal  # noqa: E402
 
 
 class ScriptIO:
@@ -46,7 +46,7 @@ class ScriptIO:
 
 def term(qubits=2, seed=5, inputs=(), shots=None, agent=False):
     """A terminal writing to a CaptureIO, which echoes INPUT answers from `inputs`."""
-    t = QBasicTerminal()
+    t = QubasicTerminal()
     t.io = CaptureIO(inputs)
     t.num_qubits = qubits
     t._seed = seed
@@ -65,7 +65,7 @@ def feed(t, *lines):
 
 
 def run_basic(source, **settings):
-    """Run QBASIC source through the Python API; return (output, error lines)."""
+    """Run BASIC source through the Python API; return (output, error lines)."""
     r = api.run(source, basic=True, **settings)
     return r['output'], r['errors']
 

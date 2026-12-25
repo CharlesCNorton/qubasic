@@ -56,13 +56,14 @@ GATE_ALIASES = {
 RE_LINE_NUM = re.compile(r'^(\d+)\s*(.*)')
 RE_DEF_SINGLE = re.compile(r'(\w+)(?:\(([^)]*)\))?\s*=\s*(.*)')
 RE_DEF_BEGIN = re.compile(r'DEF\s+BEGIN\s+(\w+)(?:\(([^)]*)\))?', re.IGNORECASE)
-RE_REG_INDEX = re.compile(r'(\w+)\[(\d+)\]')
 RE_AT_REG = re.compile(r'@([A-Z])\s+', re.IGNORECASE)
 RE_AT_REG_LINE = re.compile(r'@([A-Z])\s+(.*)', re.IGNORECASE)
-RE_SEND = re.compile(r'SEND\s+([A-Z])\s+(\S+)\s*->\s*(\w+)', re.IGNORECASE)
-RE_SHARE = re.compile(r'SHARE\s+([A-Z])\s+(\d+)\s*,?\s*([A-Z])\s+(\d+)', re.IGNORECASE)
-RE_MEAS = re.compile(r'MEAS\s+(\S+)\s*->\s*(\w+)', re.IGNORECASE)
-RE_RESET = re.compile(r'RESET\s+(\S+)', re.IGNORECASE)
+# Where a measured bit goes: a variable, or an element of an array.
+_BIT_TARGET = r'([A-Za-z_]\w*[$%!#&]?(?:\s*\(.+\))?)\s*$'
+RE_SEND = re.compile(r'SEND\s+([A-Z])\s+(.+?)\s*->\s*' + _BIT_TARGET, re.IGNORECASE)
+RE_SHARE = re.compile(r'SHARE\s+([A-Z])\s+(.+?)(?:\s*,\s*|\s+)([A-Z])\s+(.+?)\s*$', re.IGNORECASE)
+RE_MEAS = re.compile(r'MEAS\s+(.+?)\s*->\s*' + _BIT_TARGET, re.IGNORECASE)
+RE_RESET = re.compile(r'RESET\s+(.+?)\s*$', re.IGNORECASE)
 RE_UNITARY = re.compile(r'UNITARY\s+(\w+)\s*=\s*(\[.+\])', re.IGNORECASE)
 RE_DIM = re.compile(r'DIM\s+(\w+\$?)\((\d+)\)', re.IGNORECASE)
 RE_REDIM = re.compile(r'REDIM\s+(PRESERVE\s+)?(\w+)\((\d+)\)', re.IGNORECASE)
@@ -71,25 +72,20 @@ RE_GET = re.compile(r'GET\s+(\w+\$?)', re.IGNORECASE)
 RE_INPUT = re.compile(r'INPUT\s+(?:"([^"]*)"\s*,\s*)?(\w+)', re.IGNORECASE)
 RE_CTRL = re.compile(r'CTRL\s+(\w+)\s+(.*)', re.IGNORECASE)
 RE_INV = re.compile(r'INV\s+(\w+)\s+(.*)', re.IGNORECASE)
-RE_LET_ARRAY = re.compile(r'LET\s+(\w+[$%!#&]?)\s*\((.+?)\)\s*=\s*(.*)', re.IGNORECASE)
+RE_LET_ARRAY = re.compile(r'LET\s+([\w.]+[$%!#&]?)\s*\((.+?)\)\s*=\s*(.*)', re.IGNORECASE)
 RE_LET_VAR = re.compile(r'LET\s+([A-Za-z_][\w.]*[%!#&]?)\s*=\s*(.*)', re.IGNORECASE)
 # LET a(i).field = expr — a field of a record array element (field path: .x or .pos.x)
 RE_LET_FIELD = re.compile(
-    r'LET\s+(\w+[$%!#&]?)\s*\((.+)\)\s*((?:\.\s*[A-Za-z_]\w*[$%!#&]?\s*)+)=\s*(.*)', re.IGNORECASE)
+    r'LET\s+([\w.]+[$%!#&]?)\s*\((.+)\)\s*((?:\.\s*[A-Za-z_]\w*[$%!#&]?\s*)+)=\s*(.*)', re.IGNORECASE)
 RE_PRINT = re.compile(r'PRINT\s+(.*)', re.IGNORECASE)
-RE_GOTO = re.compile(r'GOTO\s+(\w+)\s*$', re.IGNORECASE)
-RE_GOSUB = re.compile(r'GOSUB\s+(\w+)\s*$', re.IGNORECASE)
+RE_GOTO = re.compile(r'GOTO\s+([\w.]+)\s*$', re.IGNORECASE)
+RE_GOSUB = re.compile(r'GOSUB\s+([\w.]+)\s*$', re.IGNORECASE)
 RE_FOR = re.compile(
-    r'FOR\s+(\w+[%!#&]?)\s*=\s*(.+?)\s+TO\s+(.+?)(?:\s+STEP\s+(.+))?\s*$', re.IGNORECASE)
-RE_NEXT = re.compile(r'NEXT(?:\s+(\w+[%!#&]?(?:\s*,\s*\w+[%!#&]?)*))?\s*$', re.IGNORECASE)
+    r'FOR\s+([\w.]+[%!#&]?)\s*=\s*(.+?)\s+TO\s+(.+?)(?:\s+STEP\s+(.+))?\s*$', re.IGNORECASE)
+RE_NEXT = re.compile(r'NEXT(?:\s+([\w.]+[%!#&]?(?:\s*,\s*[\w.]+[%!#&]?)*))?\s*$', re.IGNORECASE)
 RE_WHILE = re.compile(r'WHILE\s+(.+)$', re.IGNORECASE)
-RE_IF_THEN = re.compile(
-    r'IF\s+(.+?)\s+THEN(?:\s+(.*?))?(?:\s+ELSE\s+(.*))?$', re.IGNORECASE)
-RE_ELSEIF = re.compile(
-    r'IF\s+(.+?)\s+THEN\s+(.*?)\s+(?:ELSEIF|ELSE\s+IF)\s+(.+)$', re.IGNORECASE)
-RE_GOTO_GOSUB_TARGET = re.compile(r'(GOTO|GOSUB)\s+(\d+)', re.IGNORECASE)
 RE_MEASURE_BASIS = re.compile(
-    r'MEASURE_(X|Y|Z)\s+(\S+)', re.IGNORECASE)
+    r'MEASURE_(X|Y|Z)\s+(.+?)\s*$', re.IGNORECASE)
 RE_SYNDROME = re.compile(
     r'SYNDROME\s+(.*)', re.IGNORECASE)
 
@@ -97,27 +93,27 @@ RE_SYNDROME = re.compile(
 
 RE_DATA = re.compile(r'DATA\s+(.*)', re.IGNORECASE)
 RE_READ = re.compile(r'READ\s+(.*)', re.IGNORECASE)
-RE_ON_GOTO = re.compile(r'ON\s+(.+?)\s+GOTO\s+(\w+(?:\s*,\s*\w+)*)\s*$', re.IGNORECASE)
-RE_ON_GOSUB = re.compile(r'ON\s+(.+?)\s+GOSUB\s+(\w+(?:\s*,\s*\w+)*)\s*$', re.IGNORECASE)
+RE_ON_GOTO = re.compile(r'ON\s+(.+?)\s+GOTO\s+([\w.]+(?:\s*,\s*[\w.]+)*)\s*$', re.IGNORECASE)
+RE_ON_GOSUB = re.compile(r'ON\s+(.+?)\s+GOSUB\s+([\w.]+(?:\s*,\s*[\w.]+)*)\s*$', re.IGNORECASE)
 RE_SELECT_CASE = re.compile(r'SELECT\s+CASE\s+(.*)', re.IGNORECASE)
 RE_CASE = re.compile(r'CASE\s+(.*)', re.IGNORECASE)
 RE_DO = re.compile(r'DO(?:\s+(WHILE|UNTIL)\s+(.+))?\s*$', re.IGNORECASE)
 RE_LOOP_STMT = re.compile(r'LOOP(?:\s+(WHILE|UNTIL)\s+(.+))?\s*$', re.IGNORECASE)
-RE_EXIT = re.compile(r'EXIT\s+(FOR|WHILE|DO|SUB|FUNCTION)\s*$', re.IGNORECASE)
+RE_EXIT = re.compile(r'EXIT\s+(FOR|WHILE|DO|SUB|FUNCTION|DEF)\s*$', re.IGNORECASE)
 # A parameter list may hold array parameters, a() or a() AS INTEGER.
 _PARAMS = r'(?:\(((?:[^()]|\(\s*\))*)\))?'
-RE_SUB = re.compile(r'SUB\s+(\w+[$%!#&]?)\s*' + _PARAMS + r'\s*(STATIC)?\s*$', re.IGNORECASE)
+RE_SUB = re.compile(r'SUB\s+([\w.]+[$%!#&]?)\s*' + _PARAMS + r'\s*(STATIC)?\s*$', re.IGNORECASE)
 RE_END_SUB = re.compile(r'END\s+SUB\s*$', re.IGNORECASE)
-RE_FUNCTION = re.compile(r'FUNCTION\s+(\w+[$%!#&]?)\s*' + _PARAMS + r'\s*(STATIC)?\s*$',
+RE_FUNCTION = re.compile(r'FUNCTION\s+([\w.]+[$%!#&]?)\s*' + _PARAMS + r'\s*(STATIC)?\s*$',
                          re.IGNORECASE)
 RE_END_FUNCTION = re.compile(r'END\s+FUNCTION\s*$', re.IGNORECASE)
-RE_CALL = re.compile(r'CALL\s+(\w+[$%!#&]?)\s*(?:\((.*)\))?\s*$', re.IGNORECASE)
+RE_CALL = re.compile(r'CALL\s+([\w.]+[$%!#&]?)\s*(?:\((.*)\))?\s*$', re.IGNORECASE)
 RE_LOCAL = re.compile(r'LOCAL\s+(.*)', re.IGNORECASE)
 RE_STATIC_DECL = re.compile(r'STATIC\s+(.*)', re.IGNORECASE)
 RE_SHARED = re.compile(r'SHARED\s+(.*)', re.IGNORECASE)
-RE_ON_ERROR = re.compile(r'ON\s+ERROR\s+GOTO\s+(\w+)\s*$', re.IGNORECASE)
+RE_ON_ERROR = re.compile(r'ON\s+ERROR\s+GOTO\s+([\w.]+)\s*$', re.IGNORECASE)
 RE_RESUME = re.compile(r'RESUME(?:\s+(.+))?\s*$', re.IGNORECASE)
-RE_ERROR_STMT = re.compile(r'ERROR\s+(\d+)', re.IGNORECASE)
+RE_ERROR_STMT = re.compile(r'ERROR\s+(.+)$', re.IGNORECASE)
 RE_ASSERT = re.compile(r'ASSERT\s+(.*)', re.IGNORECASE)
 RE_SWAP = re.compile(r'SWAP\s+(.+)$', re.IGNORECASE)
 RE_POKE = re.compile(r'POKE\s+(.+?)\s*,\s*(.+)', re.IGNORECASE)
@@ -134,32 +130,32 @@ RE_LINE_INPUT = re.compile(
 RE_OPTION_BASE = re.compile(r'OPTION\s+BASE\s+([01])', re.IGNORECASE)
 RE_OPTION_ENDIAN = re.compile(r'OPTION\s+ENDIAN\s+(BIG|LITTLE)', re.IGNORECASE)
 RE_IMPORT = re.compile(r'IMPORT\s+"?([^"]+)"?', re.IGNORECASE)
-RE_SAVE_EXPECT = re.compile(r'SAVE_EXPECT\s+(\w+)((?:[\s,]+\d+)*)\s*->\s*(\w+)', re.IGNORECASE)
-RE_SAVE_PROBS = re.compile(r'SAVE_PROBS\s+([\d\s,]+)\s*->\s*(\w+)', re.IGNORECASE)
-RE_SAVE_AMPS = re.compile(r'SAVE_AMPS\s+([\d\s,]+)\s*->\s*(\w+)', re.IGNORECASE)
+RE_SAVE_EXPECT = re.compile(r'SAVE_EXPECT\s+(\w+)\b[\s,]*(.*?)\s*->\s*(\w+[%!#&]?)\s*$', re.IGNORECASE)
+RE_SAVE_PROBS = re.compile(r'SAVE_PROBS\s+(.*?)\s*->\s*(\w+[%!#&]?)\s*$', re.IGNORECASE)
+RE_SAVE_AMPS = re.compile(r'SAVE_AMPS\s+(.+?)\s*->\s*(\w+[%!#&]?)\s*$', re.IGNORECASE)
 RE_SET_STATE = re.compile(r'SET_STATE\s+(.*)', re.IGNORECASE)
 RE_TYPE_BEGIN = re.compile(r'TYPE\s+(\w+)', re.IGNORECASE)
 RE_TYPE_FIELD = re.compile(r'([A-Za-z_]\w*)\s+AS\s+([A-Za-z_]\w*)(?:\s*\*\s*(\d+))?\s*$',
                            re.IGNORECASE)
 RE_END_TYPE = re.compile(r'END\s+TYPE', re.IGNORECASE)
-RE_DIM_TYPE = re.compile(r'DIM\s+(\w+)\s+AS\s+(\w+)', re.IGNORECASE)
 RE_CHAIN = re.compile(r'CHAIN\s+"?([^"]+)"?', re.IGNORECASE)
 RE_MERGE = re.compile(r'MERGE\s+"?([^"]+)"?', re.IGNORECASE)
 RE_DEF_FN = re.compile(
-    r'DEF\s+FN\s*(\w+)\s*\(([^)]*)\)\s*=\s*(.*)', re.IGNORECASE)
+    r'DEF\s+FN\s*([A-Za-z_]\w*[$%!#&]?)\s*(?:\(([^)]*)\))?\s*=\s*(.*)', re.IGNORECASE)
+RE_DEF_FN_BLOCK = re.compile(r'DEF\s+FN\s*([A-Za-z_]\w*[$%!#&]?)\s*(?:\(([^)]*)\))?\s*$', re.IGNORECASE)
 RE_PRINT_USING = re.compile(r'PRINT\s+USING\s+(.+)$', re.IGNORECASE)
 RE_COLOR = re.compile(r'COLOR\s+(\w+)(?:\s*,\s*(\w+))?', re.IGNORECASE)
 RE_LOCATE = re.compile(r'LOCATE\s+(\d+)\s*,\s*(\d+)', re.IGNORECASE)
 RE_SCREEN = re.compile(r'SCREEN\s+(\d+)', re.IGNORECASE)
 RE_LPRINT = re.compile(r'LPRINT\s+(.*)', re.IGNORECASE)
-RE_ON_MEASURE = re.compile(r'ON\s+MEASURE\s+GOSUB\s+(\d+)', re.IGNORECASE)
-RE_ON_TIMER = re.compile(r'ON\s+TIMER\s*\((.+?)\)\s+GOSUB\s+(\w+)\s*$', re.IGNORECASE)
+RE_ON_MEASURE = re.compile(r'ON\s+MEASURE\s+GOSUB\s+([\w.]+)\s*$', re.IGNORECASE)
+RE_ON_TIMER = re.compile(r'ON\s+TIMER\s*\((.+?)\)\s+GOSUB\s+([\w.]+)\s*$', re.IGNORECASE)
 RE_DIM_MULTI = re.compile(r'DIM\s+(\w+\$?)\((\d+(?:\s*,\s*\d+)*)\)', re.IGNORECASE)
 RE_LET_STR = re.compile(r'LET\s+(\w+\$)\s*=\s*(.*)', re.IGNORECASE)
 # MID$(var$, start[, length]) = expr — the statement form of MID$.
 RE_MID_ASSIGN = re.compile(r'MID\$\s*\((.+)\)\s*=\s*(.+)$', re.IGNORECASE)
-RE_RETURN_TO = re.compile(r'RETURN\s+(\w+)\s*$', re.IGNORECASE)
-RE_RESTORE_TO = re.compile(r'RESTORE\s+(\w+)\s*$', re.IGNORECASE)
+RE_RETURN_TO = re.compile(r'RETURN\s+([\w.]+)\s*$', re.IGNORECASE)
+RE_RESTORE_TO = re.compile(r'RESTORE\s+([\w.]+)\s*$', re.IGNORECASE)
 # Implicit LET: an assignment written without the LET keyword (x = 5, s$ = "hi",
 # a(1) = 5, p.x = 3). Anchored lvalue followed by a single '=' that is not part
 # of '==' / '<=' / '>=' / '!=' / '<>'. Routed through the LET handlers.
@@ -236,7 +232,7 @@ class StopStmt(Stmt):
 @dataclass(frozen=True, slots=True)
 class RunStmt(Stmt):
     target: int | str | None = None    # RUN <line|label> starts there
-    file: str | None = None            # RUN "file" (not inside a program)
+    file: str | None = None            # RUN file$: the expression naming another program
 
 
 # ── Control flow ───────────────────────────────────────────────────────
@@ -282,7 +278,7 @@ class LoopStmt(Stmt):
 
 @dataclass(frozen=True, slots=True)
 class ExitStmt(Stmt):
-    target: str   # FOR, WHILE, DO, SUB, FUNCTION
+    target: str   # FOR, WHILE, DO, SUB, FUNCTION, DEF
 
 @dataclass(frozen=True, slots=True)
 class OnGotoStmt(Stmt):
@@ -329,7 +325,7 @@ class ResumeStmt(Stmt):
 
 @dataclass(frozen=True, slots=True)
 class ErrorStmt(Stmt):
-    code: int
+    code: str
 
 @dataclass(frozen=True, slots=True)
 class AssertStmt(Stmt):
@@ -347,6 +343,16 @@ class DefFnStmt(Stmt):
     body: str
 
 @dataclass(frozen=True, slots=True)
+class DefFnBlockStmt(Stmt):
+    """DEF FNname[(params)] ... END DEF."""
+    name: str                  # with its FN, upper case
+    params: str
+
+@dataclass(frozen=True, slots=True)
+class EndDefStmt(Stmt):
+    pass
+
+@dataclass(frozen=True, slots=True)
 class OptionBaseStmt(Stmt):
     base: int
 
@@ -356,7 +362,7 @@ class OptionEndianStmt(Stmt):
 
 @dataclass(frozen=True, slots=True)
 class OnMeasureStmt(Stmt):
-    target: int
+    target: int | str     # a line number, or a label until compiled
 
 @dataclass(frozen=True, slots=True)
 class OnTimerStmt(Stmt):
@@ -510,7 +516,7 @@ class ImportStmt(Stmt):
 
 @dataclass(frozen=True, slots=True)
 class ChainStmt(Stmt):
-    path: str
+    path: str                          # the expression naming the other program
 
 @dataclass(frozen=True, slots=True)
 class MergeStmt(Stmt):
@@ -549,9 +555,9 @@ class SendStmt(Stmt):
 @dataclass(frozen=True, slots=True)
 class ShareStmt(Stmt):
     reg1: str
-    q1: int
+    q1: str
     reg2: str
-    q2: int
+    q2: str
 
 @dataclass(frozen=True, slots=True)
 class AtRegStmt(Stmt):
@@ -650,6 +656,59 @@ def _top_split(text: str, seps: str = ',') -> list[str]:
     return parts
 
 
+_RE_IF_WORD = re.compile(r'"[^"]*"?|[A-Za-z_][\w.]*[$%!#&]?', re.DOTALL)
+
+
+def split_if(text: str) -> tuple[str, str | None, str | None] | None:
+    """The condition, THEN clause and ELSE clause of an IF statement, or None
+    when it has no THEN (or GOTO, which stands for THEN GOTO). The THEN clause
+    is '' for a block IF and the ELSE clause None when there is none. An ELSE
+    belongs to the nearest IF before it that has none, and words inside strings
+    do not count."""
+    words = [(m.group().upper(), m.start(), m.end()) for m in _RE_IF_WORD.finditer(text)]
+    if not words or words[0][0] != 'IF':
+        return None
+    then = next((k for k, (word, _, _) in enumerate(words) if word in ('THEN', 'GOTO')), None)
+    if then is None:
+        return None
+    word, start, end = words[then]
+    condition = text[words[0][2]:start].strip()
+    clause = end if word == 'THEN' else start
+    if not condition:
+        return None
+    nested = 0
+    for k in range(then + 1, len(words)):
+        word, start, end = words[k]
+        if word == 'IF' and words[k - 1][0] != 'END':
+            nested += 1
+        elif word in ('ELSE', 'ELSEIF'):
+            if nested == 0:
+                rest = text[end:].strip()
+                return condition, text[clause:start].strip(' \t:'), f'IF {rest}' if word == 'ELSEIF' else rest
+            nested -= word == 'ELSE'
+    return condition, text[clause:].strip(), None
+
+
+def split_operands(text: str, count: int = 0) -> tuple[str, ...]:
+    """The operands of a statement: separated by commas, or by spaces when
+    there is no comma (outside brackets, so RX ATAN2(1, 2), q has two). With
+    `count` 1 an expression is one operand however it is spaced: H i + 1."""
+    parts = [p.strip() for p in _top_split(text) if p.strip()]
+    if len(parts) != 1 or count == 1 and is_expression(parts[0]):
+        return tuple(parts)
+    return tuple(p for p in _top_split(parts[0], ' \t') if p)
+
+
+def is_expression(text: str) -> bool:
+    """Whether the text is one whole expression."""
+    from qubasic_core.expression import parse
+    try:
+        parse(text)
+    except ValueError:
+        return False
+    return True
+
+
 def _handle_goto(text: str, raw: str) -> Stmt | None:
     m = RE_GOTO.match(text)
     if m:
@@ -683,18 +742,11 @@ def _handle_while(text: str, raw: str) -> Stmt | None:
     return None
 
 def _handle_if(text: str, raw: str) -> Stmt | None:
-    # Check for ELSEIF first — rewrite as nested IF in the ELSE clause
-    m = RE_ELSEIF.match(text)
-    if m:
-        return IfThenStmt(raw=raw, condition=m.group(1).strip(),
-                          then_clause=m.group(2).strip(),
-                          else_clause='IF ' + m.group(3).strip())
-    m = RE_IF_THEN.match(text)
-    if m:
-        return IfThenStmt(raw=raw, condition=m.group(1).strip(),
-                          then_clause=m.group(2).strip() if m.group(2) else '',
-                          else_clause=m.group(3).strip() if m.group(3) else None)
-    return None
+    parts = split_if(text)
+    if parts is None:
+        return None
+    condition, then_clause, else_clause = parts
+    return IfThenStmt(raw=raw, condition=condition, then_clause=then_clause or '', else_clause=else_clause)
 
 def _handle_do(text: str, raw: str) -> Stmt | None:
     m = RE_DO.match(text)
@@ -720,7 +772,7 @@ _RE_ON_DEVICE = re.compile(r'ON\s+(KEY|PLAY|COM|PEN|STRIG)\b', re.IGNORECASE)
 def _handle_on(text: str, raw: str) -> Stmt | None:
     m = RE_ON_MEASURE.match(text)
     if m:
-        return OnMeasureStmt(raw=raw, target=int(m.group(1)))
+        return OnMeasureStmt(raw=raw, target=_target(m.group(1)))
     m = RE_ON_TIMER.match(text)
     if m:
         return OnTimerStmt(raw=raw, interval=m.group(1), target=_target(m.group(2)))
@@ -799,7 +851,7 @@ def _handle_resume(text: str, raw: str) -> Stmt | None:
 def _handle_error(text: str, raw: str) -> Stmt | None:
     m = RE_ERROR_STMT.match(text)
     if m:
-        return ErrorStmt(raw=raw, code=int(m.group(1)))
+        return ErrorStmt(raw=raw, code=m.group(1).strip())
     return None
 
 def _handle_assert(text: str, raw: str) -> Stmt | None:
@@ -808,7 +860,7 @@ def _handle_assert(text: str, raw: str) -> Stmt | None:
         return AssertStmt(raw=raw, condition=m.group(1).strip())
     return None
 
-_RE_SWAP_OPERAND = re.compile(r'[A-Za-z_]\w*[$%!#&]?(?:\s*\(.*\))?$')
+_RE_SWAP_OPERAND = re.compile(r'[A-Za-z_][\w.]*[$%!#&]?(?:\s*\(.*\)(?:\s*\.\s*[A-Za-z_][\w.]*[$%!#&]?)?)?$')
 
 
 def _handle_swap(text: str, raw: str) -> Stmt | None:
@@ -825,7 +877,10 @@ def _handle_def(text: str, raw: str) -> Stmt | None:
     m = RE_DEF_FN.match(text)
     if m:
         return DefFnStmt(raw=raw, name=m.group(1),
-                         params=m.group(2), body=m.group(3))
+                         params=m.group(2) or '', body=m.group(3))
+    m = RE_DEF_FN_BLOCK.match(text)
+    if m:
+        return DefFnBlockStmt(raw=raw, name='FN' + m.group(1).upper(), params=m.group(2) or '')
     return None
 
 def _handle_option(text: str, raw: str) -> Stmt | None:
@@ -967,7 +1022,7 @@ def _handle_import(text: str, raw: str) -> Stmt | None:
     return None
 
 def _handle_chain(text: str, raw: str) -> Stmt | None:
-    m = RE_CHAIN.match(text)
+    m = re.match(r'CHAIN\s+(.+)$', text, re.IGNORECASE)
     if m:
         return ChainStmt(raw=raw, path=m.group(1).strip())
     return None
@@ -1031,8 +1086,8 @@ def _handle_send(text: str, raw: str) -> Stmt | None:
 def _handle_share(text: str, raw: str) -> Stmt | None:
     m = RE_SHARE.match(text)
     if m:
-        return ShareStmt(raw=raw, reg1=m.group(1).upper(), q1=int(m.group(2)),
-                         reg2=m.group(3).upper(), q2=int(m.group(4)))
+        return ShareStmt(raw=raw, reg1=m.group(1).upper(), q1=m.group(2),
+                         reg2=m.group(3).upper(), q2=m.group(4))
     return None
 
 
@@ -1100,9 +1155,38 @@ _KEYWORD_PARSERS: dict[str, Callable[[str, str], Stmt | None]] = {
 
 # A statement starting with one of these owns the rest of its line: an IF's
 # clauses run to the end of the line, a comment or DEF body keeps its colons.
-_LINE_OWNERS = re.compile(r"\s*(IF|ELSEIF|REM|DEF)\b|\s*'", re.IGNORECASE)
+_LINE_OWNERS = re.compile(r"\s*(IF|ELSEIF|REM|DEF(?!\s+(?:FN|SEG)))\b|\s*'", re.IGNORECASE)
 _RE_DATA_START = re.compile(r'\s*DATA\b', re.IGNORECASE)
 _RE_REM_START = re.compile(r'\s*REM\b', re.IGNORECASE)
+
+
+# The BASIC statements. No SUB may take one of these names, and one written
+# against a string, a parenthesis or a number (PRINT"x", IF(a)) is read apart.
+BASIC_STATEMENTS = frozenset("""
+    BEEP BLOAD BSAVE CALL CASE CHAIN CHDIR CIRCLE CLEAR CLOSE CLS COLOR COM COMMON CONST DATA DECLARE DEF
+    DEFDBL DEFINT DEFLNG DEFSNG DEFSTR DIM DO DRAW ELSE ELSEIF END ENVIRON ERASE ERROR EXIT FIELD FILES FOR
+    FUNCTION GET GOSUB GOTO IF INPUT IOCTL KEY KILL LET LINE LOCATE LOCK LOOP LPRINT LSET MKDIR NAME NEXT ON
+    OPEN OPTION OUT PAINT PALETTE PCOPY PEN PLAY POKE PRESET PRINT PSET PUT RANDOMIZE READ REDIM REM RESET
+    RESTORE RESUME RETURN RMDIR RSET RUN SCREEN SEEK SELECT SHARED SHELL SLEEP SOUND STATIC STOP STRIG SUB
+    SWAP SYSTEM TIMER TROFF TRON TYPE UNLOCK VIEW WAIT WEND WHILE WIDTH WINDOW WRITE
+""".split())
+_RE_TIGHT = re.compile(r'([A-Za-z]+)(?=["(&#+-]|\.\d+\b)')
+_RE_GO = re.compile(r'\bGO\s+(TO|SUB)\b', re.IGNORECASE)
+
+
+def spaced(text: str) -> str:
+    """A statement written out in full: a space after a statement word typed
+    against its operand, GO TO as GOTO and GO SUB as GOSUB. (An
+    array of a statement's name, as in data(1) = 5, stays an array.)"""
+    m = _RE_TIGHT.match(text)
+    if m and m.group(1).upper() in BASIC_STATEMENTS and (
+            m.group(1).upper() in ('IF', 'ELSEIF', 'WHILE', 'PRINT') or not RE_IMPLICIT_ASSIGN.match(text)):
+        text = f'{m.group(1)} {text[m.end():]}'
+    if _RE_GO.search(text) and not (_RE_DATA_START.match(text) or _RE_REM_START.match(text) or text[:1] == "'"):
+        pieces = text.split('"')
+        pieces[::2] = [_RE_GO.sub(lambda m: 'GO' + m.group(1), piece) for piece in pieces[::2]]
+        text = '"'.join(pieces)
+    return text
 
 
 def strip_comment(text: str) -> str:
@@ -1179,7 +1263,7 @@ def parse_stmt(raw: str) -> Stmt:
     Memoized: Stmt objects are frozen, so identical text (e.g. an ELSEIF chain's
     nested clause re-evaluated each loop iteration) is parsed only once.
     """
-    text = raw.strip()
+    text = spaced(raw.strip())
     if not text:
         return RawStmt(raw=raw)
     if "'" in text:
@@ -1189,7 +1273,7 @@ def parse_stmt(raw: str) -> Stmt:
 
     upper = text.upper()
 
-    # ? is PRINT, as the QBASIC editor reads it.
+    # ? is PRINT.
     if text.startswith('?'):
         if not text[1:].strip():
             return PrintStmt(raw=raw, expr='')
@@ -1200,15 +1284,16 @@ def parse_stmt(raw: str) -> Stmt:
         return RemStmt(raw=raw)
     if upper == 'MEASURE':
         return MeasureStmt(raw=raw)
-    # MEASURE <qubit list> — partial measurement of a subset (digits/commas only,
-    # so MEASURE_X and similar are not captured here).
-    m_sub = re.match(r'MEASURE\s+([\d,\s]+)$', text, re.IGNORECASE)
+    # MEASURE <qubits> — partial measurement of a subset (measure = 3 assigns).
+    m_sub = re.match(r'MEASURE\s+([^=\s:][^=:]*)$', text, re.IGNORECASE)
     if m_sub:
         return MeasureStmt(raw=raw, qubits=m_sub.group(1).strip())
     if upper in ('END', 'SYSTEM'):
         return EndStmt(raw=raw)
-    if upper in ('END IF', 'ENDIF'):
+    if re.fullmatch(r'END\s*IF', upper):
         return EndIfStmt(raw=raw)
+    if re.fullmatch(r'END\s+DEF', upper):
+        return EndDefStmt(raw=raw)
     if upper == 'ELSE':
         return ElseStmt(raw=raw)
     if upper == 'RETURN':
@@ -1225,15 +1310,15 @@ def parse_stmt(raw: str) -> Stmt:
     m_res = RE_RESTORE_TO.match(text)
     if m_res:
         return RestoreStmt(raw=raw, target=_target(m_res.group(1)))
-    if upper == 'END SELECT':
+    if re.fullmatch(r'END\s+SELECT', upper):
         return EndSelectStmt(raw=raw)
     if upper == 'STOP':
         return StopStmt(raw=raw)
     m_run = re.match(r'RUN(?:\s+(.+))?$', text, re.IGNORECASE)
     if m_run:
         arg = (m_run.group(1) or '').strip()
-        if arg.startswith('"'):
-            return RunStmt(raw=raw, file=arg.strip('"'))
+        if re.search(r'["$]', arg):
+            return RunStmt(raw=raw, file=arg)
         return RunStmt(raw=raw, target=_target(arg) if arg else None)
     if upper == 'PRINT':
         return PrintStmt(raw=raw, expr='')       # a blank line
@@ -1307,11 +1392,7 @@ def parse_stmt(raw: str) -> Stmt:
     canonical = GATE_ALIASES.get(first_word, first_word)
     if canonical in GATE_TABLE:
         rest_args = text.split(None, 1)[1].strip() if ' ' in text.strip() else ''
-        if ',' in rest_args:
-            args = tuple(a.strip() for a in rest_args.split(',') if a.strip())
-        else:
-            args = tuple(a.strip() for a in rest_args.split() if a.strip())
-        return GateStmt(raw=raw, name=canonical, args=args)
+        return GateStmt(raw=raw, name=canonical, args=split_operands(rest_args, sum(GATE_TABLE[canonical])))
 
     # ── Fallback (subroutine calls, truly unrecognized) ─────────────
     return RawStmt(raw=raw)
@@ -1332,23 +1413,28 @@ def parse_stmt(raw: str) -> Stmt:
 # A line may start with a label (`Start:`), and every jump that takes a line
 # number also takes a label: GOTO, GOSUB, ON ... GOTO/GOSUB, ON ERROR GOTO,
 # RESUME, RETURN and RESTORE. A statement that starts with the name of a SUB
-# calls it, as `CALL name(args)` does. A TYPE ... END TYPE block declares a
-# record type (`prog.types`); its lines do not execute.
+# calls it, as `CALL name(args)` does, whatever else the name means here, so a
+# program may have a SUB called H. A TYPE ... END TYPE block declares a record
+# type (`prog.types`); its lines do not execute.
 # ---------------------------------------------------------------------------
 
-_RE_BLOCK_ELSEIF = re.compile(r'ELSE\s*IF\s+(.+?)\s+THEN\s*$', re.IGNORECASE)
+_RE_BLOCK_ELSE = re.compile(r'ELSE(?:\s*(?=IF\b)|\s+)(.+)$', re.IGNORECASE | re.DOTALL)
 _RE_TYPE_HEAD = re.compile(r'TYPE\s+([A-Za-z_]\w*)\s*$', re.IGNORECASE)
 _RE_TYPE_FIELD = re.compile(r'([A-Za-z_]\w*)\s+AS\s+([A-Za-z_]\w*)(?:\s*\*\s*(\d+))?\s*$',
                             re.IGNORECASE)
 _RE_END_TYPE = re.compile(r'END\s+TYPE\s*$', re.IGNORECASE)
-_RE_IF_GOTO = re.compile(r'IF\s+(.+?)\s+GOTO\s+(\w+)\s*$', re.IGNORECASE)
-_RE_LABEL = re.compile(r'([A-Za-z_]\w*)\s*:(?![=:])\s*(.*)$', re.DOTALL)
-_RE_CALL_WORD = re.compile(r'([A-Za-z_]\w*[$%!#&]?)\s*(.*)$', re.DOTALL)
+_RE_IDENTIFIER = re.compile(r'"[^"]*"?|[A-Za-z_][\w.]*[$%!#&]?')
+# Statements whose operands are variables they assign or declare.
+_RE_ASSIGNS = re.compile(r'(READ|INPUT|LINE\s+INPUT|GET|SWAP|DIM|REDIM|STATIC|SHARED|LOCAL|COMMON|SUB|FUNCTION)\b',
+                         re.IGNORECASE)
+_RE_LABEL = re.compile(r'([A-Za-z_][\w.]*)\s*:(?![=:])\s*(.*)$', re.DOTALL)
+_RE_CALL_WORD = re.compile(r'([A-Za-z_][\w.]*[$%!#&]?)\s*(.*)$', re.DOTALL)
 # Statements that may stand alone before a colon, so `WORD:` is not a label.
 _NOT_LABELS = frozenset({
     'END', 'RETURN', 'ELSE', 'WEND', 'LOOP', 'NEXT', 'STOP', 'CLS', 'BEEP',
     'SYSTEM', 'RESTORE', 'BARRIER', 'MEASURE', 'PRINT', 'DO', 'RANDOMIZE',
     'ENDIF', 'REM', 'TRON', 'TROFF', 'SLEEP', 'RESUME', 'WRITE', 'CONT',
+    'CLEAR', 'CLOSE', 'FILES', 'LPRINT', 'PALETTE', 'RESET', 'RUN', 'VIEW', 'WINDOW',
 })
 
 
@@ -1374,6 +1460,8 @@ class CompiledProgram(Sequence[int]):
         self.subs: dict[str, tuple[int, int, list[str]]] = {}    # name -> (body, END ip, params)
         self.funcs: dict[str, tuple[int, int, list[str]]] = {}
         self.static_routines: set[str] = set()   # SUB/FUNCTION ... STATIC
+        self.def_fns: set[str] = set()           # functions of DEF FN ... END DEF
+        self.constant_variables: frozenset[str] = frozenset()   # PI, E, ... used as variables
         self.labels: dict[str, int] = {}         # LABEL (upper case) -> line number
         self.types: dict[str, list[tuple[str, str]]] = {}   # TYPE -> [(field, type)]
 
@@ -1403,7 +1491,7 @@ def compile_program(program: dict[int, str]) -> CompiledProgram:
     open_type: tuple[str, int, list[tuple[str, str]]] | None = None
     for line in sorted(program):
         prog.line_ip[line] = len(prog.lines)
-        text = strip_comment(program[line].strip())
+        text = spaced(strip_comment(program[line].strip()))
         if open_type is not None or _RE_TYPE_HEAD.match(text):
             open_type = _type_line(prog, line, text, open_type)
             continue
@@ -1414,12 +1502,13 @@ def compile_program(program: dict[int, str]) -> CompiledProgram:
                 raise CompileError(f"LINE {line}: DUPLICATE LABEL {m.group(1)} "
                                    f"(also line {prog.labels[label]})")
             prog.labels[label] = line
-            text = m.group(2).strip()
+            text = spaced(m.group(2).strip())
             if not text:
                 prog.append(line, '', RemStmt(raw=program[line].strip()), True)
                 continue
         parsed = parse_stmt(text)
-        parts = list(parsed.parts) if isinstance(parsed, CompoundStmt) else [text]
+        parts = (list(parsed.parts) if isinstance(parsed, CompoundStmt)
+                 else [text.rstrip(': ')] if text.endswith(':') else [text])
         for k, part in enumerate(parts):
             _emit(prog, line, part, k == 0)
         if not parts:
@@ -1429,7 +1518,25 @@ def compile_program(program: dict[int, str]) -> CompiledProgram:
     _resolve_labels(prog)
     _match_blocks(prog)
     _bind_sub_calls(prog)
+    prog.constant_variables = _constant_variables(prog)
     return prog
+
+
+def _constant_variables(prog: CompiledProgram) -> frozenset[str]:
+    """The built-in constants (PI, E, TRUE, ...) whose names the program
+    assigns or declares as variables of its own."""
+    from qubasic_core.expression import BUILTIN_CONSTANTS
+    used: set[str] = set()
+    for st, text in zip(prog.stmts, prog.texts):
+        if isinstance(st, (LetStmt, LetStrStmt, LetArrayStmt)):
+            used.add(st.name.upper())
+        elif isinstance(st, ForStmt):
+            used.add(st.var.upper())
+        elif _RE_ASSIGNS.match(text):
+            used.update(name.upper() for name in _RE_IDENTIFIER.findall(text))
+        elif '->' in text:
+            used.add(text.rsplit('->', 1)[1].strip().upper())
+    return frozenset(used & BUILTIN_CONSTANTS)
 
 
 def _type_line(prog: CompiledProgram, line: int, text: str,
@@ -1471,7 +1578,8 @@ def _resolve_labels(prog: CompiledProgram) -> None:
         return line
 
     for ip, st in enumerate(prog.stmts):
-        if isinstance(st, (GotoStmt, GosubStmt, OnErrorStmt, OnTimerStmt, RunStmt)) and isinstance(st.target, str):
+        if (isinstance(st, (GotoStmt, GosubStmt, OnErrorStmt, OnTimerStmt, OnMeasureStmt, RunStmt))
+                and isinstance(st.target, str)):
             prog.patch(ip, target=line_of(ip, st.target))
         elif isinstance(st, (ReturnStmt, RestoreStmt)) and isinstance(st.target, str):
             prog.patch(ip, target=line_of(ip, st.target))
@@ -1482,20 +1590,34 @@ def _resolve_labels(prog: CompiledProgram) -> None:
             prog.patch(ip, arg=str(line_of(ip, st.arg.strip())))
 
 
+_RE_DECLARE_SUB = re.compile(r'DECLARE\s+SUB\s+([A-Za-z_][\w.]*)', re.IGNORECASE)
+_RE_ARRAY_ARGUMENT = re.compile(r'\s*[A-Za-z_][\w.]*[$%!#&]?\s*\(\s*\)\s*$')
+
+
 def _bind_sub_calls(prog: CompiledProgram) -> None:
-    """A statement starting with a SUB's name calls it (QBASIC needs no CALL)."""
-    if not prog.subs:
+    """A statement starting with a SUB's name calls it (CALL may be left out).
+    One argument in parentheses, Name (x), is an expression, so x is passed by
+    value; Name (a, b) is taken as CALL Name(a, b)."""
+    declared = {m.group(1).upper() for m in map(_RE_DECLARE_SUB.match, prog.texts) if m}
+    if not prog.subs and not declared:
         return
     for ip, st in enumerate(prog.stmts):
-        if not isinstance(st, RawStmt):
+        if isinstance(st, (LetStmt, LetStrStmt, LetArrayStmt, MidAssignStmt, RemStmt)):
             continue
         m = _RE_CALL_WORD.match(prog.texts[ip])
-        if not m or m.group(1).upper() not in prog.subs:
+        name = m.group(1).upper() if m else ''
+        if name in BASIC_STATEMENTS:
             continue
-        args = m.group(2).strip()
+        if name not in prog.subs:
+            if name in declared:
+                raise CompileError(f"LINE {prog.lines[ip]}: SUBPROGRAM NOT DEFINED: {m.group(1)}")  # type: ignore[union-attr]
+            continue
+        args = m.group(2).strip()  # type: ignore[union-attr]
         if args.startswith('(') and args.endswith(')') and _balanced(args[1:-1]):
-            args = args[1:-1]
-        prog.stmts[ip] = CallStmt(raw=prog.texts[ip], name=m.group(1).upper(), args=args)
+            inner = args[1:-1]
+            if not inner.strip() or len(_top_split(inner)) > 1 or _RE_ARRAY_ARGUMENT.match(inner):
+                args = inner
+        prog.stmts[ip] = CallStmt(raw=prog.texts[ip], name=name, args=args)
 
 
 def _balanced(text: str) -> bool:
@@ -1511,23 +1633,24 @@ def _balanced(text: str) -> bool:
 
 
 def _emit(prog: CompiledProgram, line: int, text: str, first: bool) -> None:
-    text = text.strip()
+    text = spaced(text.strip())
     parsed = parse_stmt(text)
     if isinstance(parsed, IfThenStmt) and (parsed.then_clause or parsed.else_clause is not None):
         _emit_single_if(prog, line, text, parsed, first)
         return
-    m = _RE_IF_GOTO.match(text)
-    if m and not isinstance(parsed, IfThenStmt):
-        _emit_single_if(prog, line, text, IfThenStmt(raw=text, condition=m.group(1),
-                                                     then_clause=f"GOTO {m.group(2)}",
-                                                     else_clause=None), first)
-        return
-    m = _RE_BLOCK_ELSEIF.match(text)
-    if m and not isinstance(parsed, IfThenStmt):
-        # Reached by falling out of the previous branch: leave the IF; reached
-        # by that branch's false condition: test this one.
-        prog.append(line, text, JumpStmt(raw=text, target=-1), first)
-        prog.append(line, text, IfJumpStmt(raw=text, condition=m.group(1), on_false=-1), False)
+    m = _RE_BLOCK_ELSE.match(text)
+    if m and isinstance(parsed, RawStmt):
+        branch = split_if(m.group(1))
+        if branch is not None and not (branch[1] and re.match(r'ELSE\s+IF\b', text, re.IGNORECASE)):
+            # A block ELSEIF. Reached by falling out of the previous branch: leave
+            # the IF; reached by that branch's false condition: test this one.
+            condition, then_clause, _ = branch
+            prog.append(line, text, JumpStmt(raw=text, target=-1), first)
+            prog.append(line, text, IfJumpStmt(raw=text, condition=condition, on_false=-1), False)
+            _emit_clause(prog, line, then_clause or '')
+        else:
+            prog.append(line, 'ELSE', ElseStmt(raw='ELSE'), first)
+            _emit_clause(prog, line, m.group(1))
         return
     if isinstance(parsed, NextStmt) and ',' in parsed.var:
         for k, var in enumerate(v.strip() for v in parsed.var.split(',')):
@@ -1540,7 +1663,8 @@ def _emit_clause(prog: CompiledProgram, line: int, clause: str) -> None:
     clause = clause.strip()
     if not clause:
         return
-    if clause.isdigit():                      # IF cond THEN 100
+    m = re.match(r'(\d+)\s*(?=:|$)', clause)      # IF cond THEN 100
+    if m:
         clause = f"GOTO {clause}"
     for part in _split_colon_stmts(clause):
         _emit(prog, line, part, False)
@@ -1598,7 +1722,7 @@ def _match_blocks(prog: CompiledProgram) -> None:
             # (a LOOP outside DO may name a SUB; it runs as a call)
         elif isinstance(st, ExitStmt):
             kind = st.target.upper()
-            if kind in ('SUB', 'FUNCTION'):
+            if kind in ('SUB', 'FUNCTION', 'DEF'):
                 owner = next((o for k, o in reversed(routines) if k == kind), None)
             else:
                 owner = next((o for k, o, _ in reversed(loops) if k == kind), None)
@@ -1652,10 +1776,12 @@ def _match_blocks(prog: CompiledProgram) -> None:
             prog.selects[opener] = (tuple(cases), ip)
             for case_ip, _ in cases:
                 prog.skip[case_ip] = ip + 1
-        elif isinstance(st, (SubStmt, FunctionStmt)):
-            routines.append(('SUB' if isinstance(st, SubStmt) else 'FUNCTION', ip))
-        elif isinstance(st, (EndSubStmt, EndFunctionStmt)):
-            kind = 'SUB' if isinstance(st, EndSubStmt) else 'FUNCTION'
+        elif isinstance(st, (SubStmt, FunctionStmt, DefFnBlockStmt)):
+            routines.append(('SUB' if isinstance(st, SubStmt) else
+                             'FUNCTION' if isinstance(st, FunctionStmt) else 'DEF', ip))
+        elif isinstance(st, (EndSubStmt, EndFunctionStmt, EndDefStmt)):
+            kind = ('SUB' if isinstance(st, EndSubStmt) else
+                    'FUNCTION' if isinstance(st, EndFunctionStmt) else 'DEF')
             if routines and routines[-1][0] == kind:
                 _, opener = routines.pop()
                 head = prog.stmts[opener]
@@ -1664,6 +1790,15 @@ def _match_blocks(prog: CompiledProgram) -> None:
                 table[head.name.upper()] = (opener + 1, ip, params)  # type: ignore[attr-defined]
                 if getattr(head, 'static', False):
                     prog.static_routines.add(head.name.upper())  # type: ignore[attr-defined]
+                if kind == 'DEF':
+                    prog.def_fns.add(head.name.upper())  # type: ignore[attr-defined]
+                if kind == 'FUNCTION' and head.name[-1] in '$%!#&':  # type: ignore[attr-defined]
+                    # No variable may share a FUNCTION's name, so name = x sets name$'s value.
+                    bare = head.name[:-1].upper()  # type: ignore[attr-defined]
+                    for k in range(opener + 1, ip):
+                        inner = prog.stmts[k]
+                        if isinstance(inner, LetStmt) and inner.name.upper() == bare:
+                            prog.patch(k, name=head.name)  # type: ignore[attr-defined]
                 prog.skip[opener] = ip + 1
                 for e in pending_exits.pop(opener, []):
                     prog.exits[e] = ip
@@ -1676,9 +1811,11 @@ def _match_blocks(prog: CompiledProgram) -> None:
             for t in st.targets:
                 if t not in prog.line_ip:
                     raise fail(ip, f"{word} {t} — target line not found")
-        elif isinstance(st, OnErrorStmt):
+        elif isinstance(st, (OnErrorStmt, OnTimerStmt, OnMeasureStmt)):
             if st.target != 0 and st.target not in prog.line_ip:
-                raise fail(ip, f"ON ERROR GOTO {st.target} — target line not found")
+                what = {OnErrorStmt: 'ON ERROR GOTO', OnTimerStmt: 'ON TIMER GOSUB',
+                        OnMeasureStmt: 'ON MEASURE GOSUB'}[type(st)]
+                raise fail(ip, f"{what} {st.target} — target line not found")
         elif isinstance(st, (ReturnStmt, RestoreStmt)):
             if st.target is not None and st.target not in prog.line_ip:
                 word = 'RETURN' if isinstance(st, ReturnStmt) else 'RESTORE'
@@ -1696,6 +1833,9 @@ def _match_blocks(prog: CompiledProgram) -> None:
         raise fail(ifs[-1]['branch'], "IF block has no matching END IF")
     if selects:
         raise fail(selects[-1][0], "SELECT CASE without END SELECT")
+    if routines:
+        kind, opener = routines[-1]
+        raise fail(opener, f"{prog.texts[opener]} without END {kind}")
 
 
 def _close_loop(prog: CompiledProgram, opener: int, closer: int,
@@ -1769,31 +1909,31 @@ STATEMENTS: tuple[tuple[str, str, str, str], ...] = (
     ('Program flow', 'FOR', 'FOR v = a TO b [STEP s] ... NEXT [v]', 'counted loop; zero-trip when the step cannot reach b'),
     ('Program flow', 'WHILE', 'WHILE cond ... WEND', 'pre-test loop'),
     ('Program flow', 'DO', 'DO [WHILE | UNTIL cond] ... LOOP [WHILE | UNTIL cond]', 'loop with the test at either end, or none'),
-    ('Program flow', 'EXIT', 'EXIT FOR | WHILE | DO | SUB | FUNCTION', 'leave the innermost loop or procedure of that kind'),
+    ('Program flow', 'EXIT', 'EXIT FOR | WHILE | DO | SUB | FUNCTION | DEF', 'leave the innermost loop or procedure of that kind'),
     ('Program flow', 'SELECT', 'SELECT CASE expr / CASE v, a TO b, IS > v / CASE ELSE / END SELECT', 'multi-way branch on values, ranges and comparisons'),
     ('Program flow', 'END', 'END', 'end the program'),
     ('Program flow', 'STOP', 'STOP', 'break into the debugger; CONT resumes'),
     ('Program flow', 'SYSTEM', 'SYSTEM', 'end the program'),
-    ('Program flow', 'SLEEP', 'SLEEP [seconds]', 'pause'),
+    ('Program flow', 'SLEEP', 'SLEEP [seconds]', 'pause for that long or until a key is pressed (alone, until a key)'),
     ('Program flow', 'REM', "REM text | ' text", 'comment'),
     ('Program flow', 'label', 'name:', 'a line label, the target of GOTO, GOSUB, RESTORE, RESUME and ON ERROR'),
     # ── Procedures ───────────────────────────────────────────────────────
     ('Procedures', 'SUB', 'SUB name [(params)] [STATIC] ... END SUB', 'procedure with its own variables; params by reference'),
     ('Procedures', 'FUNCTION', 'FUNCTION name [(params)] [STATIC] ... END FUNCTION', 'function returning the value assigned to its name'),
     ('Procedures', 'CALL', 'CALL name [(args)] | name args', 'call a SUB'),
-    ('Procedures', 'DECLARE', 'DECLARE SUB | FUNCTION name (params)', 'accepted for QBASIC compatibility'),
+    ('Procedures', 'DECLARE', 'DECLARE SUB | FUNCTION name (params)', 'accepted; procedures need no declaration'),
     ('Procedures', 'LOCAL', 'LOCAL v, ...', 'zero names inside a procedure (QUBASIC extension)'),
     ('Procedures', 'STATIC', 'STATIC v, ...', 'keep a procedure variable between calls'),
     ('Procedures', 'SHARED', 'SHARED v, ...', "use one of the module's variables inside a procedure"),
-    ('Procedures', 'DEF FN', 'DEF FNname[(params)] = expr', 'single-expression function'),
+    ('Procedures', 'DEF FN', 'DEF FNname[(params)] = expr | DEF FNname[(params)] ... END DEF', 'function of one expression, or a block that assigns to its name'),
     ('Procedures', 'DEF', 'DEF NAME[(params)] = gates', 'gate macro (also DEF BEGIN NAME(params) ... DEF END)'),
     ('Procedures', 'APPLY_CIRCUIT', 'APPLY_CIRCUIT name [@offset]', 'apply a CIRCUIT_DEF macro, shifted by offset qubits'),
     # ── Variables and data ───────────────────────────────────────────────
     ('Variables and data', 'LET', '[LET] var = expr', 'assignment; var may be an element a(i) or a field r.x'),
     ('Variables and data', 'CONST', 'CONST name = expr [, ...]', 'named constant'),
     ('Variables and data', 'DIM', 'DIM [SHARED] a([lo TO] hi, ...) [AS type] | DIM v AS type', 'declare arrays and typed variables'),
-    ('Variables and data', 'REDIM', 'REDIM [PRESERVE] a([lo TO] hi, ...)', 'resize an array; PRESERVE keeps its contents'),
-    ('Variables and data', 'ERASE', 'ERASE a [, ...]', 'delete arrays'),
+    ('Variables and data', 'REDIM', 'REDIM [SHARED] [PRESERVE] a([lo TO] hi, ...)', 'resize an array; PRESERVE keeps each element under its subscripts'),
+    ('Variables and data', 'ERASE', 'ERASE a [, ...]', 'set every element of an array back to 0 or ""'),
     ('Variables and data', 'SWAP', 'SWAP a, b', 'exchange two variables, elements or fields'),
     ('Variables and data', 'DEFINT', 'DEFINT | DEFLNG | DEFSNG | DEFDBL | DEFSTR A-Z', 'default type of names by first letter'),
     ('Variables and data', 'TYPE', 'TYPE Name / field AS type / END TYPE', 'record type: INTEGER, LONG, SINGLE, DOUBLE, STRING, STRING * n or a record'),
@@ -1801,7 +1941,7 @@ STATEMENTS: tuple[tuple[str, str, str, str], ...] = (
     ('Variables and data', 'DATA', 'DATA v1, v2, ...', 'values for READ (numbers, strings, |state> names)'),
     ('Variables and data', 'READ', 'READ var, ...', 'take the next DATA values'),
     ('Variables and data', 'RESTORE', 'RESTORE [line | label]', 'rewind READ to the first (or a given) DATA'),
-    ('Variables and data', 'RANDOMIZE', 'RANDOMIZE [seed | TIMER]', 'reseed RND'),
+    ('Variables and data', 'RANDOMIZE', 'RANDOMIZE [seed | TIMER]', 'seed RND: the same seed gives the same numbers, and the clock seeds it when no number does'),
     ('Variables and data', 'MID$', 'MID$(s$, start [, length]) = text$', 'overwrite part of a string'),
     ('Variables and data', 'COMMON', 'COMMON [SHARED] var, ...', 'variables kept across CHAIN (SHARED also opens them to procedures)'),
     # ── Input and output ─────────────────────────────────────────────────
@@ -1812,14 +1952,14 @@ STATEMENTS: tuple[tuple[str, str, str, str], ...] = (
     ('Input and output', 'LINE INPUT', 'LINE INPUT ["prompt";] s$', 'read a whole line'),
     ('Input and output', 'WRITE', 'WRITE items', 'print comma-separated values, strings quoted'),
     ('Input and output', 'GET', 'GET k$', 'read one key'),
-    ('Input and output', 'LPRINT', 'LPRINT items', 'print to the log (stderr)'),
+    ('Input and output', 'LPRINT', 'LPRINT items', "print to the printer's file, or to the screen when it has none"),
     ('Input and output', 'CLS', 'CLS', 'clear the screen (and the graphics page)'),
     ('Input and output', 'COLOR', 'COLOR [fg] [, bg]', 'text colours, or the drawing colour on a graphics SCREEN'),
     ('Input and output', 'LOCATE', 'LOCATE row, col', 'move the text cursor'),
-    ('Input and output', 'WIDTH', 'WIDTH columns', 'accepted for QBASIC compatibility'),
+    ('Input and output', 'WIDTH', 'WIDTH [columns] [, rows]', 'text screen size: 40 or 80 columns, 25, 30, 43, 50 or 60 rows (WIDTH #n and WIDTH LPRINT are accepted)'),
     ('Input and output', 'BEEP', 'BEEP', 'bell, and an 800 Hz tone in the sound track'),
     # ── Files ────────────────────────────────────────────────────────────
-    ('Files', 'OPEN', 'OPEN f$ FOR INPUT | OUTPUT | APPEND | RANDOM | BINARY [ACCESS a] [LOCK l] AS #n [LEN = r]', 'open a file (also OPEN mode$, #n, f$ [, r])'),
+    ('Files', 'OPEN', 'OPEN f$ FOR INPUT | OUTPUT | APPEND | RANDOM | BINARY [ACCESS a] [LOCK l] AS #n [LEN = r] [ENCODING e]', 'open a file (also OPEN mode$, #n, f$ [, r]), or a device: SCRN:, CONS:, KYBD:, LPT1: or NUL; text is UTF-8 unless ENCODING names another encoding, or binary for a byte a character'),
     ('Files', 'CLOSE', 'CLOSE [#n, ...]', 'close files (all when none named)'),
     ('Files', 'PRINT #', 'PRINT #n, items | PRINT #n, USING fmt$; items', 'print to a file'),
     ('Files', 'WRITE #', 'WRITE #n, items', 'write comma-separated values'),
@@ -1827,8 +1967,8 @@ STATEMENTS: tuple[tuple[str, str, str, str], ...] = (
     ('Files', 'LINE INPUT #', 'LINE INPUT #n, s$', 'read a line from a file'),
     ('Files', 'FIELD', 'FIELD #n, width AS s$, ...', 'lay string variables over a RANDOM record'),
     ('Files', 'LSET', 'LSET s$ = text$ | RSET s$ = text$', 'fill a FIELD variable, left or right justified'),
-    ('Files', 'GET #', 'GET #n [, record] [, var]', 'read a RANDOM record or BINARY bytes'),
-    ('Files', 'PUT #', 'PUT #n [, record] [, var]', 'write a RANDOM record or BINARY bytes'),
+    ('Files', 'GET #', 'GET [#]n [, record] [, var]', 'read a RANDOM record or BINARY bytes'),
+    ('Files', 'PUT #', 'PUT [#]n [, record] [, var]', 'write a RANDOM record or BINARY bytes'),
     ('Files', 'SEEK', 'SEEK #n, position', 'move to a record (RANDOM) or byte (BINARY)'),
     ('Files', 'KILL', 'KILL f$ | NAME old$ AS new$', 'delete or rename a file'),
     ('Files', 'MKDIR', 'MKDIR d$ | RMDIR d$ | CHDIR d$', 'make, remove or enter a directory'),
@@ -1841,13 +1981,13 @@ STATEMENTS: tuple[tuple[str, str, str, str], ...] = (
     ('Graphics', 'PSET', 'PSET [STEP] (x, y) [, colour] | PRESET ...', 'plot a point (PRESET in the background colour)'),
     ('Graphics', 'LINE', 'LINE [[STEP] (x1, y1)] - [STEP] (x2, y2) [, [colour] [, B | BF] [, style]]', 'line, box or filled box'),
     ('Graphics', 'CIRCLE', 'CIRCLE [STEP] (x, y), r [, [colour] [, [start] [, [end] [, aspect]]]]', 'circle, ellipse, arc or sector'),
-    ('Graphics', 'PAINT', 'PAINT [STEP] (x, y) [, [colour] [, border]]', 'flood fill up to a border colour'),
+    ('Graphics', 'PAINT', 'PAINT [STEP] (x, y) [, [colour | pattern$] [, border]]', 'flood fill up to a border colour, with a colour or a pattern'),
     ('Graphics', 'DRAW', 'DRAW commands$', 'turtle drawing: U D L R E F G H M B N A TA C S P'),
     ('Graphics', 'VIEW', 'VIEW [[SCREEN] (x1, y1) - (x2, y2) [, [fill] [, border]]]', 'viewport'),
     ('Graphics', 'WINDOW', 'WINDOW [[SCREEN] (x1, y1) - (x2, y2)]', 'logical coordinates over the viewport'),
     ('Graphics', 'PALETTE', 'PALETTE [attribute, colour] | PALETTE USING a(start)', 'remap colour attributes'),
-    ('Graphics', 'GET', 'GET [STEP] (x1, y1) - [STEP] (x2, y2), a', 'copy a block of the screen into an array'),
-    ('Graphics', 'PUT', 'PUT [STEP] (x, y), a [, PSET | PRESET | AND | OR | XOR]', 'draw a block saved by GET'),
+    ('Graphics', 'GET', 'GET [STEP] (x1, y1) - [STEP] (x2, y2), a[(i)]', 'copy a block of the screen into an array'),
+    ('Graphics', 'PUT', 'PUT [STEP] (x, y), a[(i)] [, PSET | PRESET | AND | OR | XOR]', 'draw a block an array holds'),
     ('Graphics', 'PCOPY', 'PCOPY source, destination', 'copy a video page'),
     # ── Sound ────────────────────────────────────────────────────────────
     ('Sound', 'PLAY', 'PLAY commands$', 'music macro language: notes, O, L, T, P, N, MN/ML/MS and MF/MB (foreground or background music)'),
@@ -1855,37 +1995,39 @@ STATEMENTS: tuple[tuple[str, str, str, str], ...] = (
     # ── Events ───────────────────────────────────────────────────────────
     ('Events', 'ON TIMER', 'ON TIMER(seconds) GOSUB line | label', 'call a handler every interval while TIMER ON is in force'),
     ('Events', 'TIMER', 'TIMER ON | OFF | STOP', 'enable, disable or hold timer events'),
-    ('Program', 'RUN', 'RUN [line | label]', 'start the program again with its variables, arrays, files and traps cleared'),
-    ('Program', 'CLEAR', 'CLEAR [, , stack]', 'clear every variable and array, close the files and empty the GOSUB stack'),
+    ('Program', 'RUN', 'RUN [line | label | file$]', 'start the program again, or another one, with the variables, arrays, files and traps cleared'),
+    ('Program', 'CHAIN', 'CHAIN file$', "end here and run another program with this one's variables and open files"),
+    ('Program', 'CLEAR', 'CLEAR [, , stack]', 'set every variable and array back to 0 or "", close the files and empty the GOSUB stack'),
+    ('Program', 'TRON', 'TRON | TROFF', 'start or stop printing the number of each line as it runs'),
     ('Program', 'SHELL', 'SHELL command$', 'run a command in the system shell and print its output (off in agent mode)'),
     ('Program', 'ENVIRON', 'ENVIRON "NAME=value"', 'set an environment variable (off in agent mode)'),
     ('Memory', 'DEF SEG', 'DEF SEG [= segment]', 'the segment PEEK, POKE, BSAVE and BLOAD address (&HA000 SCREEN 13 pixels, &HB800 the text screen, 0 the BIOS clock)'),
     ('Memory', 'OUT', 'OUT port, value', 'the VGA palette ports: &H3C8 picks an entry, three &H3C9 writes set its red, green, blue (0-63)'),
     ('Memory', 'WAIT', 'WAIT port, mask [, xor]', 'hold until (INP(port) XOR xor) AND mask is not 0; &H3DA bit 8 is the vertical retrace, 70 times a second'),
     ('Screen', 'VIEW PRINT', 'VIEW PRINT [top TO bottom]', 'the text rows that scroll'),
-    ('Events', 'ON MEASURE', 'ON MEASURE GOSUB line', "call a handler when the run's first MEASURE executes"),
+    ('Events', 'ON MEASURE', 'ON MEASURE GOSUB line | label', "call a handler when the run's first MEASURE executes"),
     ('Events', 'ON KEY', 'ON KEY(n) GOSUB line | label', 'call a handler when key n is pressed under KEY(n) ON: F1-F10 (1-10), the arrows (11-14), F11 and F12 (30, 31), or a key KEY 15-25 defines'),
     ('Events', 'ON PLAY', 'ON PLAY(n) GOSUB line | label', 'call a handler when the background music queue drops below n notes, under PLAY ON'),
     ('Events', 'PLAY ON', 'PLAY ON | OFF | STOP', 'arm, disarm or hold the ON PLAY trap'),
     ('Events', 'ON COM', 'ON COM(n) | PEN | STRIG(n) | UEVENT GOSUB target', 'accepted; those devices raise no events here'),
     ('Events', 'UEVENT', 'UEVENT ON | OFF | STOP', 'accepted; no user event source is attached'),
     ('Events', 'KEY', 'KEY(n) ON | OFF | STOP | KEY n, keys$ | KEY ON | OFF | LIST', 'arm, disarm or hold key trap n (0 for all); define key 15-25 from CHR$(shift flags) + CHR$(scan code); KEY ON, OFF and LIST are accepted'),
-    ('Events', 'PEN', 'PEN | STRIG(n) | COM(n) ON | OFF | STOP', 'accepted for QBASIC compatibility'),
+    ('Events', 'PEN', 'PEN | STRIG(n) | COM(n) ON | OFF | STOP', 'accepted; those devices raise no events here'),
     # ── Errors ───────────────────────────────────────────────────────────
     ('Errors', 'ON ERROR', 'ON ERROR GOTO line | label | 0', 'trap runtime errors (0 turns trapping off)'),
     ('Errors', 'RESUME', 'RESUME [0 | NEXT | line | label]', 'leave an error handler: retry, skip, or jump'),
-    ('Errors', 'ERROR', 'ERROR n', 'raise error n (ERR and ERL report it)'),
+    ('Errors', 'ERROR', 'ERROR n', 'raise error n, 1 to 255 (ERR and ERL report it)'),
     ('Errors', 'ASSERT', 'ASSERT cond', 'stop with an error when cond is false'),
     # ── Quantum circuit ──────────────────────────────────────────────────
     ('Quantum circuit', 'gate', 'H q | RX theta, q | CX c, t | ...', 'a gate from the gate table (HELP <gate>)'),
-    ('Quantum circuit', 'CTRL', 'CTRL gate [params,] controls..., target', 'controlled version of any gate'),
+    ('Quantum circuit', 'CTRL', 'CTRL gate [params,] control, target...', 'controlled version of any gate'),
     ('Quantum circuit', 'INV', 'INV gate args', 'inverse of a gate'),
     ('Quantum circuit', 'UNITARY', 'UNITARY NAME = [[...], ...]', 'define a gate from a unitary matrix'),
     ('Quantum circuit', 'BARRIER', 'BARRIER', 'optimization barrier'),
-    ('Quantum circuit', 'RESET', 'RESET q', 'reset a qubit to |0>'),
-    ('Quantum circuit', 'MEASURE', 'MEASURE [q, ...]', 'measure every qubit (or a subset) into the histogram'),
-    ('Quantum circuit', 'MEAS', 'MEAS q -> bit', 'mid-circuit measurement; IF bit THEN gates feeds forward, any other read runs the program live'),
-    ('Quantum circuit', 'MEASURE_X', 'MEASURE_X | MEASURE_Y | MEASURE_Z q', 'measure in a Pauli basis (result in mx_q, my_q, mz_q)'),
+    ('Quantum circuit', 'RESET', 'RESET q, ...', 'reset qubits to |0>'),
+    ('Quantum circuit', 'MEASURE', 'MEASURE [q, ... | lo-hi | register]', 'measure every qubit (or a subset) into the histogram'),
+    ('Quantum circuit', 'MEAS', 'MEAS q -> bit | bits(i)', 'mid-circuit measurement; IF bit THEN gates feeds forward, any other read runs the program live'),
+    ('Quantum circuit', 'MEASURE_X', 'MEASURE_X | MEASURE_Y | MEASURE_Z q, ...', 'measure in a Pauli basis (result in mx_q, my_q, mz_q)'),
     ('Quantum circuit', 'SYNDROME', 'SYNDROME paulis q... -> var', 'non-destructive stabilizer measurement through an ancilla'),
     ('Quantum circuit', 'SET_STATE', 'SET_STATE |name> | [amplitudes]', 'inject a state at this point'),
     ('Quantum circuit', 'QFT', 'QFT lo-hi | IQFT lo-hi', 'quantum Fourier transform and its inverse'),
@@ -1899,7 +2041,7 @@ STATEMENTS: tuple[tuple[str, str, str, str], ...] = (
     ('Quantum circuit', 'EVOLVE', 'EVOLVE H, time, steps', 'Trotterized exp(-iHt) of a HAMILTONIAN'),
     ('Quantum circuit', 'APPLYCHANNEL', 'APPLYCHANNEL name q...', 'apply a CHANNEL (Kraus operators)'),
     ('Quantum circuit', 'DELAY', 'DELAY q[, q ...], microseconds', 'leave qubits idle; a device noise model or a QPU run decoheres them'),
-    ('Quantum circuit', 'SAVE_EXPECT', 'SAVE_EXPECT obs q... -> var | SAVE_EXPECT H -> var', 'record an expectation value after RUN'),
+    ('Quantum circuit', 'SAVE_EXPECT', 'SAVE_EXPECT paulis [q...] -> var | SAVE_EXPECT H -> var', 'record an expectation value after RUN (of the first qubits when none is named)'),
     ('Quantum circuit', 'SAVE_PROBS', 'SAVE_PROBS q... -> array', 'record probabilities after RUN'),
     ('Quantum circuit', 'SAVE_AMPS', 'SAVE_AMPS i, j, ... -> array', 'record amplitudes after RUN'),
     # ── LOCC ─────────────────────────────────────────────────────────────
@@ -1919,7 +2061,7 @@ FUNCTIONS: tuple[tuple[str, str, str, str], ...] = (
     ('Math', 'FIX', 'FIX(x)', 'x truncated toward zero'),
     ('Math', 'CINT', 'CINT(x) | CLNG(x)', 'round half to even into INTEGER or LONG range'),
     ('Math', 'CSNG', 'CSNG(x) | CDBL(x)', 'convert to single or double'),
-    ('Math', 'ROUND', 'ROUND(x [, digits])', 'round half to even'),
+    ('Math', 'ROUND', 'ROUND(x [, digits])', 'round half away from zero'),
     ('Math', 'CEIL', 'CEIL(x) | FLOOR(x)', 'round up or down'),
     ('Math', 'SQR', 'SQR(x) | SQRT(x)', 'square root'),
     ('Math', 'EXP', 'EXP(x) | LOG(x)', 'exponential and natural logarithm'),
@@ -1927,14 +2069,14 @@ FUNCTIONS: tuple[tuple[str, str, str, str], ...] = (
     ('Math', 'ATN', 'ATN(x) | ATAN(x) | ASIN(x) | ACOS(x) | ATAN2(y, x)', 'inverse trigonometry'),
     ('Math', 'MIN', 'MIN(a, b, ...) | MAX(a, b, ...)', 'smallest or largest argument'),
     ('Math', 'FLOAT', 'FLOAT(x)', 'x as a floating-point number'),
-    ('Math', 'RND', 'RND [(n)]', 'random number in [0, 1); RND(0) repeats the last'),
+    ('Math', 'RND', 'RND [(n)]', 'random number in [0, 1), new ones each run unless SEED is set; RND(0) repeats the last and a negative n reseeds'),
     ('Strings', 'LEN', 'LEN(s$)', 'length'),
     ('Strings', 'LEFT$', 'LEFT$(s$, n) | RIGHT$(s$, n) | MID$(s$, start [, n])', 'substrings'),
     ('Strings', 'INSTR', 'INSTR([start,] s$, find$)', 'position of find$ in s$, or 0'),
     ('Strings', 'UCASE$', 'UCASE$(s$) | LCASE$(s$)', 'change case'),
     ('Strings', 'LTRIM$', 'LTRIM$(s$) | RTRIM$(s$)', 'strip leading or trailing spaces'),
     ('Strings', 'SPACE$', 'SPACE$(n) | STRING$(n, c)', 'repeated characters'),
-    ('Strings', 'CHR$', 'CHR$(n) | ASC(s$)', 'character from code and back'),
+    ('Strings', 'CHR$', 'CHR$(n) | ASC(s$)', 'character from code and back (0-255 in code page 437)'),
     ('Strings', 'STR$', 'STR$(x) | VAL(s$)', 'number to string and back (VAL reads &H, &O)'),
     ('Strings', 'HEX$', 'HEX$(n) | OCT$(n) | BIN$(n)', 'number in base 16, 8 or 2'),
     ('Strings', 'MKI$', 'MKI$(n) | MKL$(n) | MKS$(x) | MKD$(x)', 'number as its 2, 4, 4 or 8 file bytes'),
@@ -1966,9 +2108,11 @@ FUNCTIONS: tuple[tuple[str, str, str, str], ...] = (
     ('System', 'INP', 'INP(port)', 'the VGA status (&H3DA) and palette data (&H3C9) ports, the keyboard port (&H60); other ports read 0'),
     ('System', 'ERDEV', 'ERDEV | ERDEV$', 'the last device error and its device (none occur)'),
     ('System', 'STICK', 'STICK(n) | STRIG(n) | PEN(n) | IOCTL$(n)', '0 or "": no joystick, light pen or device channel is attached'),
-    ('System', 'VARPTR', 'VARPTR(v) | VARSEG(v) | SADD(s$) | VARPTR$(v)', 'an error: variables have no memory address'),
-    ('Conversion', 'MKSMBF$', 'MKSMBF$(x) | MKDMBF$(x)', 'a number in Microsoft Binary Format, 4 or 8 characters'),
-    ('Conversion', 'CVSMBF', 'CVSMBF(s$) | CVDMBF(s$)', 'the number a Microsoft Binary Format string holds'),
+    ('System', 'VARSEG', 'VARSEG(a(i)) | VARPTR(a(i))', 'the segment and offset of an array element, for DEF SEG, PEEK, POKE, BSAVE and BLOAD'),
+    ('System', 'VARPTR$', 'VARPTR$(v)', "a variable's place, for X and = in DRAW and PLAY strings"),
+    ('System', 'SADD', 'SADD(s$)', 'an error: a string has no memory address'),
+    ('Conversion', 'MKSMBF$', 'MKSMBF$(x) | MKDMBF$(x)', 'a number in MBF, the floating-point format from before IEEE 754, 4 or 8 characters'),
+    ('Conversion', 'CVSMBF', 'CVSMBF(s$) | CVDMBF(s$)', 'the number an MBF string holds'),
 )
 
 

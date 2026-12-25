@@ -287,9 +287,9 @@ class TestPhaseEstimation(unittest.TestCase):
 
     def test_qpe_statement_form_runs_at_the_prompt(self):
         """QPE at the prompt writes the eigenphase into the counting qubits, the
-        first one listed holding the most significant bit."""
-        for matrix, state in (('[[1, 0], [0, -1]]', '|1001\u27e9'),      # phase 1/2
-                              ('[[1, 0], [0, 1j]]', '|1010\u27e9')):     # phase 1/4
+        first one listed holding the least significant bit."""
+        for matrix, state in (('[[1, 0], [0, -1]]', '|1100\u27e9'),      # phase 1/2 = .100
+                              ('[[1, 0], [0, 1j]]', '|1010\u27e9')):     # phase 1/4 = .010
             t = term(4, seed=7)
             out = feed(t, f'UNITARY PH = {matrix}', 'X 3 : QPE 0-2 3 PH')
             self.assertIn(f'+1.000{state}', out)

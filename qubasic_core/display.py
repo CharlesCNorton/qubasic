@@ -6,17 +6,13 @@ from __future__ import annotations
 
 import math
 import re
-import sys
 import time
 from collections.abc import MutableMapping
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from qiskit import transpile
-from qiskit_aer import AerSimulator
 
 from qubasic_core.engine import (
-    _RICH,
     AMPLITUDE_THRESHOLD,
     HISTOGRAM_BAR_WIDTH,
     MAX_BLOCH_DISPLAY,
@@ -26,7 +22,6 @@ from qubasic_core.engine import (
 from qubasic_core.host import PresentationHost
 
 if TYPE_CHECKING:
-    from rich.console import Console
 
     from qubasic_core.simtools import Tableau
 
@@ -46,10 +41,10 @@ PROGRAMS
   10 H 0              Enter a line (a line number alone deletes it)
   LIST, EDIT n, DELETE a-b, RENUM, UNDO, NEW, FIND, REPLACE
   RUN, STEP           Run the program, or step through it line by line
-  SAVE f, LOAD f      .qb sessions; LOAD and SAVE also take QBASIC .bas source
+  SAVE f, LOAD f      .qb sessions; LOAD and SAVE also take .bas source
   H 0 : CX 0, 1       Typed without a number: runs at once on |0...0>
 
-THE BASIC LANGUAGE (QBASIC's)
+THE BASIC LANGUAGE
   x% = 2: s$ = "hi"   Typed names (% & ! # $), DEFINT A-Z, DIM v AS DOUBLE
   TYPE ... END TYPE   Records: DIM p AS Point, crowd(1 TO 3) AS Point
   DIM a(1 TO 3, 0 TO 1), REDIM PRESERVE, LBOUND, UBOUND
@@ -109,21 +104,15 @@ Type HELP for commands, DEMO LIST for demos.
 # QUBASIC display — histograms, statevector, Bloch sphere rendering.
 # ---------------------------------------------------------------------------
 
-def _get_console() -> Console | None:
-    """Get a Rich console bound to current sys.stdout (test-safe)."""
-    if _RICH:
-        from rich.console import Console
-        return Console(file=sys.stdout, highlight=False)
-    return None
-
-
 class DisplayMixin(PresentationHost):
     """Display and visualization methods for the QUBASIC terminal."""
 
     def _print_probs(self, sv: np.ndarray, n_qubits: int | None = None) -> None:
         """Print the most probable outcomes with a histogram bar each."""
-        from qubasic_core.simtools import top_k
+        from qubasic_core.simtools import is_mixed, populations, top_k
         n = n_qubits if n_qubits is not None else self.num_qubits
+        if is_mixed(sv):
+            sv = np.sqrt(populations(sv))
         idx, probs, total = top_k(sv, MAX_HISTOGRAM_STATES, AMPLITUDE_THRESHOLD)
 
         self.io.writeln(f"\n  Probability distribution ({total} non-zero):\n")
@@ -220,14 +209,9 @@ class DisplayMixin(PresentationHost):
         if mode <= 1:
             return  # text/histogram mode: histogram already shown by cmd_run
         if mode == 2:
-            if self.last_sv is not None:
-                self._print_statevector(self.last_sv)
+            self.cmd_state()
         elif mode == 3:
-            if self.last_sv is not None:
-                from qubasic_core.engine import MAX_BLOCH_DISPLAY
-                for q in range(min(self.num_qubits, MAX_BLOCH_DISPLAY)):
-                    self._print_bloch_single(self.last_sv, q)
-                    self.io.writeln('')
+            self.cmd_bloch('')
         elif mode == 4:
             self.cmd_density()
         elif mode == 5:
@@ -245,11 +229,36 @@ class DisplayMixin(PresentationHost):
 class RunCommandMixin(PresentationHost):
     """RUN: the stored program run by the layers below, then its report shown."""
 
-    def cmd_run(self) -> None:
-        """RUN — execute the stored program: build and simulate its circuit, or run
-        it live (shot by shot) when it reads measurement results, or on the LOCC
-        or encoded engines in those modes, then show the histogram (and any
-        picture the program drew on a graphics SCREEN)."""
+    def cmd_run(self, rest: str = '') -> None:
+        """RUN [line | label | file] — execute the stored program, or a file's,
+        from its first line or the one named: build and simulate its circuit,
+        or run it live (shot by shot) when it reads measurement results, or on
+        the LOCC or encoded engines in those modes, then show the histogram
+        (and any picture the program drew on a graphics SCREEN)."""
+        rest = rest.strip()
+        start = int(rest) if rest.isdigit() else None
+        if rest and start is None and self.program:
+            start = self._compiled().labels.get(rest.upper())
+        if rest and start is None and not self._load_file(rest, say=False):
+            return
+        if start is not None and start not in self.program:
+            self.io.writeln(f"?LINE {start} NOT FOUND")
+            return
+        self.debug.started = start
+        self._run_program(start)
+        while self._next_program is not None:                # it ended in CHAIN or RUN file$
+            path, keep = self._next_program
+            try:
+                self._replace_program(path, keep)
+            except (OSError, ValueError) as e:
+                self.io.writeln(f"?CHAIN ERROR: {e}")
+                return
+            self._run_program()
+
+    def _run_program(self, start: int | None = None) -> None:
+        """One RUN of the stored program, from line `start` or its first."""
+        self._next_program = None
+        self._run_from = start
         self._gfx_begin_run()
         self.screen.col = 0
         self.sound.events.clear()
@@ -257,8 +266,11 @@ class RunCommandMixin(PresentationHost):
         try:
             self._run_and_show()
         finally:
-            for handle in list(self.files.handles):     # a program's end closes its files
-                self._close_file(handle)
+            self._run_from = None
+            if self._next_program is None or not self._next_program[1]:      # CHAIN leaves the files open
+                for handle in list(self.files.handles):
+                    self._close_file(handle)
+            self._close_program()
             self._gfx_present()
             if self.sound.events and self._on_terminal():
                 self.io.writeln(f"({self._sound_seconds():.2f} s of sound: SAVEWAV <file> saves it)")
@@ -294,7 +306,7 @@ class RunCommandMixin(PresentationHost):
 # ---------------------------------------------------------------------------
 
 class StateDisplayMixin(PresentationHost):
-    """State inspection commands for QBasicTerminal.
+    """State inspection commands for the terminal.
 
     All state commands use _active_sv / _active_nqubits to read from
     whichever engine (Qiskit or LOCC) last executed, ensuring displays
@@ -307,18 +319,19 @@ class StateDisplayMixin(PresentationHost):
         matrix when the last run left a mixed state."""
         if self.locc_mode:
             return self._locc_state(rest)
-        sv = self._active_sv
-        if sv is None and self._last_tableau is not None:
+        from qubasic_core.simtools import is_mixed
+        state = self._active_state
+        if state is None and self._last_tableau is not None:
             self._print_stabilizers(self._last_tableau)
             return
-        if sv is None and self._last_density_qc is not None:
-            self.io.writeln("  The state is mixed (a channel or a defect acted), so it has a density matrix:")
-            self.cmd_density('')
-            return
-        if sv is None:
+        if state is None:
             self._no_state()
             return
-        self._print_statevector(sv, self._active_nqubits)
+        if is_mixed(state):
+            self.io.writeln("  The state is mixed (noise, a channel, a defect or RESET acted), so it has a density matrix:")
+            self.cmd_density('')
+            return
+        self._print_statevector(state, self._active_nqubits)
 
     def _print_stabilizers(self, tab: Tableau) -> None:
         """A tableau's stabilizer generators, qubits in the histogram's order
@@ -340,7 +353,7 @@ class StateDisplayMixin(PresentationHost):
 
     def cmd_probs(self) -> None:
         """PROBS — the probability distribution of the current state."""
-        sv = self._active_sv
+        sv = self._active_state
         if sv is None and self._last_tableau is not None:
             self.io.writeln("?PROBS reads a statevector, and the last run held a stabilizer tableau: "
                             "STATE lists its stabilizers")
@@ -354,7 +367,7 @@ class StateDisplayMixin(PresentationHost):
         """BLOCH [qubit] — ASCII Bloch sphere of one qubit, or of each qubit (up to 8); BLOCH <reg> [qubit] in LOCC mode."""
         if self.locc_mode:
             return self._locc_bloch(rest)
-        sv = self._active_sv
+        sv = self._active_state
         tab = self._last_tableau if sv is None else None
         if tab is not None:
             for i, q in enumerate([int(rest)] if rest else range(min(tab.n, MAX_BLOCH_DISPLAY))):
@@ -392,9 +405,10 @@ class StateDisplayMixin(PresentationHost):
     _RE_PRINT_ENT = re.compile(r'ENTANGLEMENT\s*\((.+)\)\s*$', re.IGNORECASE)
 
     def _current_state(self) -> tuple[Any, int, list[int] | None]:
-        """(statevector, qubit count, LOCC register sizes) at the current point
-        of execution: the live per-shot state, the LOCC joint state, the state
-        of the circuit built so far during RUN, or the last run's state."""
+        """(state, qubit count, LOCC register sizes) at the current point of
+        execution, the state a statevector or a density matrix: the live
+        per-shot state, the LOCC joint state, the state of the circuit built
+        so far during RUN, or the last run's state."""
         live = getattr(self, '_live', None)
         if live is not None:
             return live.sv, live.n, None
@@ -402,9 +416,10 @@ class StateDisplayMixin(PresentationHost):
             return self.locc.sv, self.locc.n_total, list(self.locc.sizes)
         qc = getattr(self, '_build_qc', None)
         if qc is not None:
-            return (self._extract_state_now(qc.copy(), self.sim_precision, self._seed),
-                    qc.num_qubits, None)
-        return self.last_sv, self.num_qubits, None
+            state = (self._density_from_qc(qc) if self._mixes(qc)
+                     else self._extract_state_now(qc.copy(), self.sim_precision, self._seed))
+            return state, qc.num_qubits, None
+        return self._active_state, self.num_qubits, None
 
     def _try_quantum_print(self, text: str, run_vars: MutableMapping[str, Any]) -> str | None:
         """Quantum PRINT forms: STATE (Dirac notation), QUBIT(q) (P(1) and the
@@ -455,7 +470,9 @@ class StateDisplayMixin(PresentationHost):
         OPTION ENDIAN order; `segments` splits a LOCC joint state into its
         registers (A|B|...)."""
         from qubasic_core.engine import AMPLITUDE_THRESHOLD
-        from qubasic_core.simtools import nonzero_indices
+        from qubasic_core.simtools import is_mixed, nonzero_indices
+        if is_mixed(sv):
+            return f"mixed state, purity {float(np.real(np.sum(sv.T * sv))):.4f}"
         flat = np.asarray(sv).reshape(-1)
         idx, total = nonzero_indices(flat, AMPLITUDE_THRESHOLD, 16)
         parts = []
@@ -594,11 +611,11 @@ class VisualizeMixin(PresentationHost):
 
     def cmd_draw(self, rest: str) -> None:
         """DRAW [qubit] — braille Bloch sphere; on a graphics SCREEN, DRAW "commands"
-        runs QBASIC's DRAW macro language instead."""
+        draws with the DRAW macro language instead."""
         if self.graphics.canvas is not None and rest.strip() and not rest.strip().isdigit():
             self._gfx_draw('DRAW ' + rest, self.variables)
             return
-        sv = self._active_sv
+        sv = self._active_state
         if sv is None:
             self._no_state()
             return
@@ -625,7 +642,7 @@ class VisualizeMixin(PresentationHost):
         - S(ij) in bits (0 to 2: classical and quantum correlation). HEATMAP
         CONCURRENCE shows the Wootters concurrence instead (0 to 1: pairwise
         entanglement only; a GHZ pair reads 0, a Bell pair 1)."""
-        sv = self._active_sv
+        sv = self._active_state
         if sv is None:
             self._no_state()
             return
@@ -756,13 +773,14 @@ class VisualizeMixin(PresentationHost):
 # ---------------------------------------------------------------------------
 
 class SweepMixin(PresentationHost):
-    """Parameter sweep command for QBasicTerminal."""
+    """Parameter sweep command for the terminal."""
 
     def cmd_sweep(self, rest: str) -> None:
         """SWEEP var start end [steps] — run circuit for each parameter value.
 
-        When plotille is available, appends a braille line chart of the
-        top-state probability vs. the swept variable.
+        Each point is what RUN gives with the variable set to it. When
+        plotille is available, appends a braille line chart of the top-state
+        probability vs. the swept variable.
         """
         parts = rest.split()
         if len(parts) < 3:
@@ -781,12 +799,6 @@ class SweepMixin(PresentationHost):
             values = [start]
         else:
             values = [start + (end - start) * i / (steps - 1) for i in range(steps)]
-        backend_opts = {'method': self.sim_method}
-        if self.sim_device == 'GPU':
-            backend_opts['device'] = 'GPU'
-        if self.noise.model:
-            backend_opts['noise_model'] = self.noise.model
-        backend = AerSimulator(**backend_opts)
         sweep_xs: list[float] = []
         sweep_ys: list[float] = []
         # Parametric fast path: compile once with the swept variable as a
@@ -814,6 +826,7 @@ class SweepMixin(PresentationHost):
         # so a later RUN/STATS still sees the program's own value.
         had_prior = var in self.variables
         prior = self.variables.get(var)
+        kept = self.last_counts
         try:
             for val in values:
                 self.variables[var] = val
@@ -824,13 +837,10 @@ class SweepMixin(PresentationHost):
                         _kw = {'shots': self.shots}
                         if self._seed is not None:
                             _kw['seed_simulator'] = self._seed
-                        result = pctx['backend'].run(bound, **_kw).result()
+                        counts = dict(pctx['backend'].run(bound, **_kw).result().get_counts())
                     else:
-                        qc, has_measure = self.build_circuit()
-                        if has_measure:
-                            qc.measure_all()
-                        result = backend.run(transpile(qc, backend, optimization_level=self._transpile_opt_level), shots=self.shots).result()
-                    sweep_ys.append(self._sweep_row(var, val, dict(result.get_counts())))
+                        counts = self._counts_of_run()
+                    sweep_ys.append(self._sweep_row(var, val, counts))
                     sweep_xs.append(val)
                 except Exception as e:
                     self.io.writeln(f"  {var}={val:8.4f}  ERROR: {e}")
@@ -843,6 +853,7 @@ class SweepMixin(PresentationHost):
                 self.variables[var] = prior
             else:
                 self.variables.pop(var, None)
+            self.last_counts = kept
 
         self._sweep_chart(var, sweep_xs, sweep_ys)
         self.io.writeln('')

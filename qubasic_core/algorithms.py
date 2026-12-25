@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 import numpy as np
 
 from qubasic_core.host import ApplicationsHost
+from qubasic_core.parser import split_operands
 
 if TYPE_CHECKING:
     from qiskit import QuantumCircuit
@@ -26,34 +27,8 @@ if TYPE_CHECKING:
 # Fourier-basis adders, phase estimation, quantum walks and graph states.
 # ---------------------------------------------------------------------------
 
-_RE_RANGE = re.compile(r'^(\d+)\s*-\s*(\d+)$')
-
-
 class PrimitivesMixin(ApplicationsHost):
     """Program statements that expand to standard subcircuits."""
-
-    def _alg_qubit_list(self, spec: str, run_vars: MutableMapping[str, Any] | None = None) -> list[int]:
-        """Resolve a range spec to a validated list of qubit indices.
-
-        Accepts 'lo-hi' (inclusive, ascending or descending), a space/comma
-        separated list of expressions, or '' for all qubits.
-        """
-        spec = (spec or '').strip()
-        if not spec:
-            qs = list(range(self.num_qubits))
-        else:
-            m = _RE_RANGE.match(spec)
-            if m:
-                lo, hi = int(m.group(1)), int(m.group(2))
-                qs = list(range(lo, hi + 1)) if lo <= hi else list(range(lo, hi - 1, -1))
-            else:
-                rv = run_vars if run_vars is not None else {}
-                qs = [int(self._eval_with_vars(x, rv))
-                      for x in spec.replace(',', ' ').split()]
-        for q in qs:
-            if q < 0 or q >= self.num_qubits:
-                raise ValueError(f"QUBIT {q} OUT OF RANGE (0-{self.num_qubits - 1})")
-        return qs
 
     def _alg_guard_standard(self, name: str) -> None:
         if getattr(self, 'locc_mode', False):
@@ -91,7 +66,7 @@ class PrimitivesMixin(ApplicationsHost):
         if not m:
             return False
         self._alg_guard_standard(m.group(1).upper())
-        qs = self._alg_qubit_list(m.group(2), run_vars)
+        qs = self._qubit_list(m.group(2), run_vars)
         self._emit_qft(qc, qs, inverse=m.group(1).upper() == 'IQFT')
         return True
 
@@ -114,7 +89,7 @@ class PrimitivesMixin(ApplicationsHost):
         if not m:
             return False
         self._alg_guard_standard('DIFFUSE')
-        qs = self._alg_qubit_list(m.group(1), run_vars)
+        qs = self._qubit_list(m.group(1), run_vars)
         for q in qs:
             qc.h(q)
         for q in qs:
@@ -132,14 +107,13 @@ class PrimitivesMixin(ApplicationsHost):
             return False
         self._alg_guard_standard(m.group(1).upper())
         name = m.group(1).upper()
-        args = [a.strip() for a in m.group(2).replace(',', ' ').split() if a.strip()]
+        args = list(split_operands(m.group(2)))
         theta = None
         if name == 'MCP':
             if not args:
                 raise ValueError("MCP needs an angle, controls, and a target")
-            theta = self._eval_with_vars(args[0], run_vars)
-            args = args[1:]
-        qs = [self._resolve_qubit(a) for a in args]
+            theta = self._eval_with_vars(args.pop(0), run_vars)
+        qs = self._qubit_list(', '.join(args), run_vars) if args else []
         if len(qs) < 2:
             raise ValueError(f"{name} needs at least one control and one target")
         controls, target = qs[:-1], qs[-1]
@@ -182,8 +156,8 @@ class PrimitivesMixin(ApplicationsHost):
         if not m:
             return False
         self._alg_guard_standard('QADD')
-        a_qs = self._alg_qubit_list(m.group(1), run_vars)
-        b_qs = self._alg_qubit_list(m.group(2), run_vars)
+        a_qs = self._qubit_list(m.group(1), run_vars)
+        b_qs = self._qubit_list(m.group(2), run_vars)
         if len(a_qs) != len(b_qs):
             raise ValueError("QADD needs two registers of equal size")
         self._emit_qft(qc, a_qs, inverse=False, swaps=True)
@@ -197,7 +171,7 @@ class PrimitivesMixin(ApplicationsHost):
             return False
         self._alg_guard_standard('QADDC')
         k = int(self._eval_with_vars(m.group(1), run_vars))
-        a_qs = self._alg_qubit_list(m.group(2), run_vars)
+        a_qs = self._qubit_list(m.group(2), run_vars)
         n = len(a_qs)
         k %= (1 << n)
         self._emit_qft(qc, a_qs, inverse=False, swaps=True)
@@ -211,8 +185,8 @@ class PrimitivesMixin(ApplicationsHost):
         if not m:
             return False
         self._alg_guard_standard('QPE')
-        count_qs = self._alg_qubit_list(m.group(1), run_vars)
-        targ_qs = self._alg_qubit_list(m.group(2), run_vars)
+        count_qs = self._qubit_list(m.group(1), run_vars)
+        targ_qs = self._qubit_list(m.group(2), run_vars)
         uname = m.group(3).upper()
         if uname not in self._custom_gates:
             raise ValueError(f"QPE: unknown UNITARY '{uname}' (define one with UNITARY {uname} = ...)")
@@ -244,8 +218,7 @@ class PrimitivesMixin(ApplicationsHost):
         except ValueError:
             self.io.writeln("?USAGE: QWALK <steps>")
             return
-        from qiskit import QuantumCircuit, transpile
-        from qiskit_aer import AerSimulator
+        from qiskit import QuantumCircuit
         n = self.num_qubits
         if n < 2:
             self.io.writeln("?QWALK needs at least 2 qubits (1 coin + position)")
@@ -266,9 +239,7 @@ class PrimitivesMixin(ApplicationsHost):
             self._controlled_increment(qc, 0, pos, -1)
             qc.x(0)
         qc.measure(pos, range(m))
-        backend = AerSimulator()
-        kw = {'seed_simulator': self._seed} if self._seed is not None else {}
-        counts = backend.run(transpile(qc, backend), shots=max(2000, self.shots), **kw).result().get_counts()
+        counts = self._aer(qc, max(2000, self.shots), noise=False).get_counts()
         self.io.writeln(f"\n  Quantum walk, {steps} steps, {2 ** m} positions:")
         total = sum(counts.values())
         for state in sorted(counts, key=lambda s: int(s, 2)):
@@ -382,10 +353,12 @@ class OptimizeMixin(ApplicationsHost):
 
         Returns an evaluation context, or None when the program is not
         parameter-compatible (nonlinear expressions the symbolic path cannot
-        carry, feedforward bits, LOCC mode, or the wrong measure/no-measure
-        mode for the caller), in which case callers fall back to rebuild.
+        carry, measured bits, an engine other than Aer's, or the wrong
+        measure/no-measure mode for the caller), in which case callers fall
+        back to RUN.
         """
-        if getattr(self, 'locc_mode', False):
+        if (self.locc_mode or self._logical_mode and self._logical_mode.get('encoded')
+                or self._needs_live(sorted(self.program))):
             return None
         from qiskit.circuit import Parameter
         saved = {p: self.variables.get(p) for p in params}
@@ -395,24 +368,26 @@ class OptimizeMixin(ApplicationsHost):
                 self.variables[p] = pobjs[p]
             with self._silenced():
                 qc, has_measure = self.build_circuit()
-            if getattr(self, '_classical_bits', None):
+            if self._bit_targets:
                 return None
             if sampling != bool(has_measure):
                 return None
             if not qc.parameters:
                 return None
+            method, precision = self._select_method(qc)
+            shots = self.shots
             if sampling:
                 qc = qc.copy()
-                qc.measure_all()
-            from qiskit_aer import AerSimulator
-            method = 'statevector' if self.sim_method == 'automatic' else self.sim_method
-            backend = AerSimulator(**self._build_backend_opts(method))
-            qc_t = self._transpile_routed(qc, backend)
+                self._add_final_measurement(qc)
+                if method in ('unitary', 'superop'):
+                    return None
+            else:                                       # the SAVE_* values, as a run without MEASURE has them
+                method, shots = self._ensemble(qc, precision) or ('statevector', 1)
+            backend = self._make_backend(method, include_noise=True, precision=precision)
+            qc_t = self._compile(qc, backend, route=True)
             pmap = {p: pobjs[p] for p in params if pobjs[p] in qc_t.parameters}
             if not pmap:
                 return None
-            noisy = bool(self.noise.model or self.noise.per_qubit)
-            shots = self.shots if (sampling or noisy) else 1
             return {'qc': qc_t, 'backend': backend, 'pmap': pmap, 'shots': shots}
         except Exception:
             return None
@@ -682,12 +657,11 @@ class EstimationMixin(ApplicationsHost):
         if len(parts) < 3:
             self.io.writeln("?USAGE: IQPE <bits> <target> <UNITARY>")
             return
-        from qiskit import QuantumCircuit, transpile
+        from qiskit import QuantumCircuit
         from qiskit.circuit.library import UnitaryGate
-        from qiskit_aer import AerSimulator
         try:
             bits = int(parts[0])
-            targ = self._alg_qubit_list(parts[1])
+            targ = self._qubit_list(parts[1])
             uname = parts[2].upper()
             if uname not in self._custom_gates:
                 raise ValueError(f"unknown UNITARY '{uname}'")
@@ -696,10 +670,9 @@ class EstimationMixin(ApplicationsHost):
                 self.io.writeln("  (no program: the target starts in |0...0>, which reads "
                                 "phase 0 for a diagonal unitary — add prep gates, "
                                 "e.g. 10 X 0, to select another eigenstate)")
-            prep, _ = self.build_circuit()    # the program prepares the target eigenstate
+            prep, _ = self._program_circuit()    # the program prepares the target eigenstate
             nq = self.num_qubits
             anc = nq                          # dedicated ancilla beyond the system
-            backend = AerSimulator(noise_model=self.noise.model) if self.noise.model else AerSimulator()
             phase_bits = [0] * bits
             # Estimate from least significant bit upward, feeding back the phase.
             for k in range(bits - 1, -1, -1):
@@ -712,8 +685,8 @@ class EstimationMixin(ApplicationsHost):
                 qc.p(-2 * np.pi * fb, anc)
                 qc.h(anc)
                 qc.measure(anc, 0)
-                kw = {'seed_simulator': self._seed + k} if self._seed is not None else {}
-                counts = backend.run(transpile(qc, backend), shots=400, **kw).result().get_counts()
+                seed = self._seed + k if self._seed is not None else None
+                counts = self._aer(qc, 400, seed=seed).get_counts()
                 phase_bits[k] = 1 if counts.get('1', 0) > counts.get('0', 0) else 0
             phase = sum(b / 2 ** (i + 1) for i, b in enumerate(phase_bits))
             self.io.writeln(f"  IQPE phase = {phase:.6f}  (bits {''.join(map(str, phase_bits))})")
@@ -760,7 +733,7 @@ class EstimationMixin(ApplicationsHost):
         """Maximum-likelihood amplitude estimation (Suzuki et al., 2020).
 
         Returns (a_hat, sigma_a, exact_a or None, grover_powers)."""
-        from qiskit import QuantumCircuit, transpile
+        from qiskit import QuantumCircuit
         from qiskit.circuit import Gate
         if m < 0:
             raise ValueError("m must be >= 0")
@@ -827,14 +800,7 @@ class EstimationMixin(ApplicationsHost):
             else:
                 qc.measure(qubits, list(range(n)))
             circuits.append(qc)
-        method, precision = self._select_method(circuits[-1])
-        backend = self._make_backend(method if method != 'stabilizer' else 'automatic',
-                                     include_noise=True, precision=precision)
-        kw: dict = {'shots': shots}
-        if self._seed is not None:
-            kw['seed_simulator'] = self._seed
-        result = backend.run(transpile(circuits, backend, optimization_level=self._transpile_opt_level),
-                             **kw).result()
+        result = self._aer(circuits, shots)
         hits = []
         for i in range(len(ks)):
             counts = result.get_counts(i)
@@ -1175,7 +1141,7 @@ class PhaseMixin(ApplicationsHost):
 # ---------------------------------------------------------------------------
 
 class OracleMixin(ApplicationsHost):
-    """GROVER and SIMON commands for QBasicTerminal."""
+    """GROVER and SIMON commands for the terminal."""
 
     def _internal_bits(self, typed: str) -> str:
         """A typed bitstring in the internal order (qubit n-1 first)."""
@@ -1214,8 +1180,7 @@ class OracleMixin(ApplicationsHost):
             self.io.writeln("?GROVER searches at most 20 qubits")
             return
         try:
-            from qiskit import QuantumCircuit, transpile
-            from qiskit_aer import AerSimulator
+            from qiskit import QuantumCircuit
             internal = sorted(set(self._internal_bits(t) for t in marked))
             M, N = len(internal), 1 << n
             if M >= N:
@@ -1236,11 +1201,7 @@ class OracleMixin(ApplicationsHost):
             shots = opts.get('SHOTS', self.shots)
             meas = qc.copy()
             meas.measure_all()
-            backend = AerSimulator(noise_model=self.noise.model) if self.noise.model else AerSimulator()
-            kw: dict = {'shots': shots}
-            if self._seed is not None:
-                kw['seed_simulator'] = self._seed
-            counts = backend.run(transpile(meas, backend), **kw).result().get_counts()
+            counts = self._aer(meas, shots).get_counts()
             hits = sum(c for b, c in counts.items() if b in internal)
             p_meas = hits / shots
             p_theory = math.sin((2 * k + 1) * theta) ** 2
@@ -1283,8 +1244,7 @@ class OracleMixin(ApplicationsHost):
             self.io.writeln("?SIMON takes secrets of at most 12 bits")
             return
         try:
-            from qiskit import QuantumCircuit, transpile
-            from qiskit_aer import AerSimulator
+            from qiskit import QuantumCircuit
 
             from qubasic_core.qec import _gf2_nullspace
             s_int = self._internal_bits(secret)            # qubit n-1 first
@@ -1301,14 +1261,11 @@ class OracleMixin(ApplicationsHost):
             for q in range(n):
                 qc.h(q)
             qc.measure(range(n), range(n))
-            backend = AerSimulator()
-            kw: dict = {'shots': shots or max(4 * n, 32)}
-            if self._seed is not None:
-                kw['seed_simulator'] = self._seed
-            counts = backend.run(transpile(qc, backend), **kw).result().get_counts()
+            shots = shots or max(4 * n, 32)
+            counts = self._aer(qc, shots, noise=False).get_counts()
             rows = [[int(key[n - 1 - j]) for j in range(n)] for key in counts]
             null = _gf2_nullspace(np.array(rows, dtype=np.uint8))
-            self.io.writeln(f"\n  Simon: {n}-bit secret, {kw['shots']} shots, "
+            self.io.writeln(f"\n  Simon: {n}-bit secret, {shots} shots, "
                             f"{len(counts)} distinct equations y.s = 0")
             if null.shape[0] != 1:
                 self.io.writeln(f"    the equations leave {null.shape[0]} candidate directions; "
@@ -1342,9 +1299,8 @@ class OracleMixin(ApplicationsHost):
             self.io.writeln("?USAGE: DJ <n> CONSTANT|BALANCED (1 <= n <= 12)")
             return
         opts = {k: int(v) for k, v in zip(parts[2::2], parts[3::2]) if k in ('SEED', 'SHOTS') and v.isdigit()}
-        from qiskit import QuantumCircuit, transpile
+        from qiskit import QuantumCircuit
         from qiskit.circuit.library import DiagonalGate
-        from qiskit_aer import AerSimulator
         rng = np.random.default_rng(opts.get('SEED', self._seed))
         N = 1 << n
         if kind == 'CONSTANT':
@@ -1358,9 +1314,7 @@ class OracleMixin(ApplicationsHost):
         qc.h(range(n))
         qc.measure(range(n), range(n))
         shots = opts.get('SHOTS', 64)
-        backend = AerSimulator()
-        counts = backend.run(transpile(qc, backend), shots=shots,
-                             seed_simulator=self._seed).result().get_counts()
+        counts = self._aer(qc, shots, noise=False).get_counts()
         zeros = counts.get('0' * n, 0)
         verdict = 'CONSTANT' if zeros == shots else 'BALANCED'
         self.io.writeln(f"\n  DJ: n={n}, f {kind.lower()}, one oracle query, {shots} shots")
@@ -1375,8 +1329,7 @@ class OracleMixin(ApplicationsHost):
             self.io.writeln("?USAGE: BV <secret bits> [SHOTS k]")
             return
         shots = int(parts[2]) if len(parts) > 2 and parts[1].upper() == 'SHOTS' else 32
-        from qiskit import QuantumCircuit, transpile
-        from qiskit_aer import AerSimulator
+        from qiskit import QuantumCircuit
         n = len(secret)
         internal = self._internal_bits(secret)
         qc = QuantumCircuit(n + 1, n)
@@ -1387,9 +1340,7 @@ class OracleMixin(ApplicationsHost):
                 qc.cx(q, n)
         qc.h(range(n))
         qc.measure(range(n), range(n))
-        backend = AerSimulator()
-        counts = backend.run(transpile(qc, backend), shots=shots,
-                             seed_simulator=self._seed).result().get_counts()
+        counts = self._aer(qc, shots, noise=False).get_counts()
         top = max(counts, key=counts.get)
         found = self._bits(top)
         self.io.writeln(f"\n  BV: {n}-bit secret, one oracle query, {shots} shots")
@@ -1538,7 +1489,7 @@ def graph_edges(spec: str, rng: Any) -> tuple[list[tuple[int, int, float]], int]
 
 
 class VariationalMixin(ApplicationsHost):
-    """QAOA and VQE commands for QBasicTerminal (see the module docstring)."""
+    """QAOA and VQE commands for the terminal (see the module docstring)."""
 
     # ── shared helpers ────────────────────────────────────────────────
 
@@ -2106,13 +2057,10 @@ class FactoringMixin(ApplicationsHost):
 
     def _shor_circuit_phases(self, a: int, N: int, shots: int) -> list:
         """Run the order-finding circuit; (phase, count) pairs, most frequent first."""
-        from qiskit import transpile
-        from qiskit_aer import AerSimulator
-
         qc = order_finding_circuit(a, N)
         t = 2 * N.bit_length()
-        sim = AerSimulator(method='statevector', precision=self.sim_precision)
-        qt = transpile(qc, sim)
+        sim = self._make_backend('statevector')
+        qt = self._compile(qc, sim, level=2, noise=False)
         kw: dict = {'shots': shots}
         if self._seed is not None:
             kw['seed_simulator'] = self._seed
@@ -2130,9 +2078,8 @@ class FactoringMixin(ApplicationsHost):
 
     def _shor_oracle_phases(self, a: int, N: int, shots: int) -> list:
         """Phase estimation of the permutation unitary x -> a x mod N."""
-        from qiskit import QuantumCircuit, transpile
+        from qiskit import QuantumCircuit
         from qiskit.circuit.library import UnitaryGate
-        from qiskit_aer import AerSimulator
         w = N.bit_length()
         dim = 2 ** w
         P = np.zeros((dim, dim))
@@ -2149,11 +2096,7 @@ class FactoringMixin(ApplicationsHost):
             qc.append(UnitaryGate(Uk).control(1), [j] + list(range(count, total)))
         self._emit_qft(qc, list(range(count)), inverse=True, swaps=True)
         qc.measure(range(count), range(count))
-        backend = AerSimulator()
-        kw: dict = {'shots': shots}
-        if self._seed is not None:
-            kw['seed_simulator'] = self._seed
-        counts = backend.run(transpile(qc, backend), **kw).result().get_counts()
+        counts = self._aer(qc, shots, noise=False).get_counts()
         self.io.writeln(f"\n  Shor: N={N}, a={a}: permutation-oracle phase estimation, "
                         f"{count} counting qubits")
         ranked = sorted(((Fraction(int(bits, 2), 2 ** count), c) for bits, c in counts.items()),

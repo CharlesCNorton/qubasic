@@ -9,19 +9,25 @@ from __future__ import annotations
 
 import re
 from collections.abc import MutableMapping, Sequence
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from qiskit import QuantumCircuit, transpile
+from qiskit import QuantumCircuit
 
 from qubasic_core.engine import (
     MAX_CIRCUIT_INSTRUCTIONS,
     ExecResult,
-    QBasicBuildError,
-    QBasicRangeError,
+    MidCircuitRead,
+    ProgramEnd,
+    QubasicBuildError,
+    QubasicRangeError,
+    Transfer,
 )
+from qubasic_core.expression import Bit, LValue, NameTable, Scope, round_half_even
 from qubasic_core.host import SimulationHost
 from qubasic_core.parser import (
+    BASIC_STATEMENTS,
     GATE_ALIASES,
     GATE_TABLE,
     RE_AT_REG_LINE,
@@ -29,25 +35,43 @@ from qubasic_core.parser import (
     RE_INV,
     RE_MEAS,
     RE_MEASURE_BASIS,
-    RE_REG_INDEX,
     RE_RESET,
     RE_SYNDROME,
+    AtRegStmt,
+    BarrierStmt,
     CompiledProgram,
+    EndStmt,
+    GateStmt,
+    IfJumpStmt,
+    MeasureStmt,
+    RemStmt,
+    ReturnStmt,
+    parse_stmt,
+    split_operands,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Container, Iterable
+    from collections.abc import Container, Iterable, Iterator
 
     from qiskit import ClassicalRegister
     from qiskit.circuit import Gate
 
     from qubasic_core.engine import CircuitBackend, ExecContext, ExecOutcome
-    from qubasic_core.parser import IfJumpStmt, Stmt
+    from qubasic_core.parser import Stmt
 
 
 # ---------------------------------------------------------------------------
 # QUBASIC executor mixin — circuit building and line execution.
 # ---------------------------------------------------------------------------
+
+# The name a gate statement begins with, after CTRL or INV.
+_RE_GATE_HEAD = re.compile(r'\s*((?:(?:CTRL|INV)\s+)?([\w.]+))\s*(.*)$', re.IGNORECASE | re.DOTALL)
+# data[i]: an element of a register.
+_RE_ELEMENT = re.compile(r'([A-Za-z_]\w*)\s*\[(.+)\]$')
+_RE_QUBIT_RANGE = re.compile(r'(\d+)\s*-\s*(\d+)$|(.+?)\s+TO\s+(.+)$', re.IGNORECASE)
+# An operand that reads the same wherever it is put: a number, a name, an element.
+_RE_SIMPLE_OPERAND = re.compile(r'[\w.]+[$%!#&]?(?:\[[^\[\]]*\])?$')
+
 
 def _feedforward_test(condition: str, names: Container[str]) -> tuple[str, int] | None:
     """(bit name, value it must read) when an IF condition tests one
@@ -66,7 +90,7 @@ def _feedforward_test(condition: str, names: Container[str]) -> tuple[str, int] 
 
 
 class ExecutorMixin(SimulationHost):
-    """Circuit building and per-line execution for QBasicTerminal.
+    """Circuit building and per-line execution for the terminal.
 
     Provides the core execution pipeline: circuit compilation from stored
     programs, single-line execution, gate tokenization, qubit resolution,
@@ -130,14 +154,9 @@ class ExecutorMixin(SimulationHost):
 
     def _prepare_run(self, qc: QuantumCircuit) -> None:
         """Reset per-run state and emit pending state preparation into qc."""
-        # Fresh mid-circuit measurement registry for this build (dynamic IF).
-        self._classical_bits: dict[str, Any] = {}
+        self._forget_bits()
         # Partial-measurement subset (None = measure all at the end).
         self._measure_subset: list[int] | None = None
-        # Density matrix (and circuit) captured by a SET_DENSITY run; the
-        # matrix is solved lazily by DENSITY from the stored circuit.
-        self._last_density = None
-        self._last_density_qc = None
         # Apply any qubit state preparation requested via POKE to $0100.
         if getattr(self, '_poke_state_prep', None):
             self._emit_poke_state_prep(qc)
@@ -153,15 +172,27 @@ class ExecutorMixin(SimulationHost):
             from qiskit.quantum_info import DensityMatrix
             from qiskit_aer.library import SetDensityMatrix
             qc.append(SetDensityMatrix(DensityMatrix(_pend_d)), list(range(self.num_qubits)))
+        self._reset_run()
+
+    def _reset_run(self) -> None:
+        """What every run starts without: a previous run's ON ERROR and event
+        traps, which arm when this one executes them, its DEF SEG, and its
+        declarations (DIM AS, CONST, DIM SHARED), while DEFtype ranges apply
+        to the whole program."""
         self.events.measure_fired = False
-        # Error trapping arms when this run executes ON ERROR GOTO, never from
-        # a previous run's state.
         self.errors.target = None
         self.errors.handling = False
+        self._def_seg = None
+        self._array_segments = {}
         self._reset_events()
-        # Declarations (DIM AS, CONST, DIM SHARED) start over; DEFtype ranges
-        # apply to the whole program.
         self._reset_declarations(self._compiled())
+
+    def _forget_bits(self) -> None:
+        """No mid-circuit measurement bits: _classical_bits maps each one's
+        name (`name(` for an array of them) to the classical register it was
+        last measured into, and _bit_targets lists where each register goes."""
+        self._classical_bits: NameTable = NameTable(fold=self.symbols.fold)
+        self._bit_targets: list[tuple[LValue, ClassicalRegister]] = []
 
     def build_circuit(self, backend: CircuitBackend | None = None, *, start_ip: int = 0,
                       stop_ip: int | None = None) -> tuple['QuantumCircuit', bool]:
@@ -170,11 +201,13 @@ class ExecutorMixin(SimulationHost):
         With a live backend (see qubasic_core.simulator) the lines execute against
         its per-shot state instead, from line index start_ip up to stop_ip."""
         from qubasic_core.engine import ExecContext
-        from qubasic_core.expression import Scope
         from qubasic_core.simtools import QiskitBackend
 
         live = backend is not None
         qc = backend.qc if backend is not None else QuantumCircuit(self.num_qubits)
+        opens = start_ip == 0 and not live         # a live run opens the program once for all its shots
+        if opens:
+            self._open_program()
         if start_ip == 0:
             self._prepare_run(qc)
         if backend is None:
@@ -188,9 +221,6 @@ class ExecutorMixin(SimulationHost):
             qc=qc,
             backend=backend,
         )
-        # Reachability scan catches MEASURE inside subroutines and IF clauses,
-        # not just literal top-level MEASURE lines.
-        has_measure = False if live else self._program_has_measure(sorted(self.program))
         # The circuit under construction, so PRINT STATE / QUBIT(q) inside a
         # program can read the state at that line (a live run reads its own).
         self._build_qc = None if live else qc
@@ -198,7 +228,9 @@ class ExecutorMixin(SimulationHost):
             self._build_loop(ctx, qc, stop_ip)
         finally:
             self._build_qc = None
-        return qc, has_measure or bool(self._build_saw_measure)
+            if opens:
+                self._close_program()
+        return qc, bool(self._build_saw_measure)
 
     def _build_loop(self, ctx: ExecContext, qc: QuantumCircuit, stop_ip: int | None = None) -> None:
         """Execute program lines into qc (the body of build_circuit)."""
@@ -207,9 +239,9 @@ class ExecutorMixin(SimulationHost):
             self._build_lines(ctx, qc, stop_ip)
         finally:
             self._strict_names = prev
+            self._leave_procedures()
 
     def _build_lines(self, ctx: ExecContext, qc: QuantumCircuit, stop_ip: int | None) -> None:
-        from qubasic_core.parser import MeasureStmt, line_index
         handler_lines_run = 0
         self._build_saw_measure = False
         prog = ctx.sorted_lines
@@ -245,36 +277,30 @@ class ExecutorMixin(SimulationHost):
                     ctx.ip = _event_tgt
                     continue
 
-            if isinstance(parsed, MeasureStmt):
-                self._build_saw_measure = True
-                if parsed.qubits:
-                    self._measure_subset = [
-                        self._resolve_qubit(q)
-                        for q in parsed.qubits.replace(',', ' ').split()]
-                if self.events.measure_target is not None and not self.events.measure_fired:
-                    self.events.measure_fired = True
-                    target = line_index(prog, self.events.measure_target)
-                    if target is not None:
-                        self._gosub_stack.append(ctx.ip + 1)
-                        ctx.ip = target
-                        continue
-                ctx.ip += 1
-                continue
-
             if self.graphics.canvas is not None:
                 self._gfx_frame()
-            self._profile_line_start(line_num)
+            profiled = not isinstance(parsed, MeasureStmt)
+            if profiled:
+                self._profile_line_start(line_num)
             gates_before = len(qc.data)
             if gates_before > MAX_CIRCUIT_INSTRUCTIONS:
                 raise RuntimeError(f"CIRCUIT LIMIT ({MAX_CIRCUIT_INSTRUCTIONS:,} instructions)")
             try:
-                result = self._exec_line(stmt, parsed=parsed, ctx=ctx)
-            except QBasicBuildError as e:
+                if isinstance(parsed, MeasureStmt):
+                    result = self._measure_statement(parsed, ctx)
+                else:
+                    result = self._exec_line(stmt, parsed=parsed, ctx=ctx)
+            except ProgramEnd:
+                break
+            except Transfer as t:
+                ctx.ip = t.ip
+                continue
+            except QubasicBuildError as e:
                 if self._live_needed:
                     raise
                 _handler_ip = self._handle_error(e, line_num, ctx.sorted_lines, ctx.ip)
                 if _handler_ip is None:
-                    raise QBasicBuildError(
+                    raise QubasicBuildError(
                         f"LINE {line_num}: {e}"
                     ) from None
                 ctx.ip = _handler_ip
@@ -290,11 +316,35 @@ class ExecutorMixin(SimulationHost):
                 ctx.ip = _handler_ip
                 continue
             finally:
-                self._profile_line_end(line_num, len(qc.data) - gates_before)
+                if profiled:
+                    self._profile_line_end(line_num, len(qc.data) - gates_before)
 
             if result is ExecResult.END:
                 break
             self._advance(ctx, result)
+
+    def _measure(self, qubits: str, run_vars: MutableMapping[str, Any] | None = None) -> None:
+        """Have the run measure these qubits at its end beside those already
+        named: all of them when a MEASURE names none."""
+        first, self._build_saw_measure = not self._build_saw_measure, True
+        if not qubits:
+            self._measure_subset = None
+        elif first or self._measure_subset is not None:
+            measured = [] if first or self._measure_subset is None else self._measure_subset
+            new = self._qubit_list(qubits, run_vars)
+            self._measure_subset = [*measured, *(q for q in dict.fromkeys(new) if q not in measured)]
+
+    def _measure_statement(self, parsed: MeasureStmt, ctx: ExecContext) -> ExecOutcome:
+        """MEASURE [qubits], and the ON MEASURE handler, which the run's first
+        MEASURE calls."""
+        self._measure(parsed.qubits, ctx.run_vars)
+        target = self.events.measure_target
+        if target is None or self.events.measure_fired:
+            return ExecResult.ADVANCE
+        self.events.measure_fired = True
+        handler = self._jump_to_line(ctx.sorted_lines, target, 'ON MEASURE GOSUB')
+        self._gosub_stack.append(ctx.ip + 1)
+        return handler
 
     @staticmethod
     def _advance(ctx: ExecContext, result: ExecOutcome) -> None:
@@ -333,20 +383,9 @@ class ExecutorMixin(SimulationHost):
             run_vars = ctx.run_vars
         if loop_stack is None or sorted_lines is None or run_vars is None:
             raise TypeError("_exec_line needs ctx, or loop_stack, sorted_lines and run_vars")
-        from qubasic_core.parser import (
-            AtRegStmt,
-            BarrierStmt,
-            EndStmt,
-            GateStmt,
-            IfJumpStmt,
-            MeasureStmt,
-            RemStmt,
-            ReturnStmt,
-        )
 
         # 1. Typed fast-path: terminals that don't need control-flow dispatch
         if parsed is None:
-            from qubasic_core.parser import parse_stmt
             parsed = parse_stmt(stmt)
         if isinstance(parsed, BarrierStmt):
             if qc is not None and hasattr(qc, 'barrier'):
@@ -384,13 +423,6 @@ class ExecutorMixin(SimulationHost):
             assert result is not None          # a handled statement has an outcome
             return result
 
-        from qubasic_core.parser import RestoreStmt
-        if isinstance(parsed, RestoreStmt):
-            if isinstance(parsed.target, str):      # labels resolve when the program compiles
-                raise ValueError(f"LABEL {parsed.target} NOT FOUND")
-            self._restore_to(parsed.target)
-            return ExecResult.ADVANCE
-
         # 4. Keyword statements
         _backend = ctx.backend if ctx else None
         if self._try_stmt_handlers(stmt, qc, run_vars, backend=_backend):
@@ -400,25 +432,9 @@ class ExecutorMixin(SimulationHost):
 
         # Fast path: GateStmt already parsed by the parser
         if isinstance(parsed, GateStmt):
-            info = self._gate_info(parsed.name)
-            if info is not None:
-                n_params, n_qubits = info
-                args = list(parsed.args)
-                params = [self._eval_operand(a, run_vars) for a in args[:n_params]]
-                qubits = [self._resolve_qubit(a) for a in args[n_params:n_params + n_qubits]]
-                try:
-                    if _backend:
-                        _backend.apply_gate(parsed.name, tuple(params), qubits)
-                    else:
-                        self._apply_gate(qc, parsed.name, params, qubits)
-                except Exception as _gate_err:
-                    if 'duplicate' in str(_gate_err).lower():
-                        raise QBasicBuildError(
-                            f"duplicate qubit arguments in {parsed.name}"
-                        ) from None
-                    raise
-                return ExecResult.ADVANCE
-            # Fall through to _apply_gate_str for custom gates not in GATE_TABLE
+            params, qubits = self._gate_operands(parsed.name, parsed.args, run_vars=run_vars)
+            self._place_gate(qc, parsed.name, params, qubits, _backend)
+            return ExecResult.ADVANCE
 
         # A REPL/config command (QUBITS, SHOTS, METHOD, LOCC, ...) used as a
         # numbered program line reaches here only because it is neither a gate
@@ -427,16 +443,13 @@ class ExecutorMixin(SimulationHost):
         # them to their own error.
         _first = stmt.split(None, 1)[0].upper() if stmt.split() else ''
         if self._is_command(_first) and _first not in ('SEND', 'SHARE'):
-            raise QBasicBuildError(
+            raise QubasicBuildError(
                 f"{_first} is a configuration/session command, not a program "
                 f"statement; run it without a line number (before RUN), e.g. "
                 f"QUBITS 3 / SHOTS 1024 / METHOD statevector / LOCC 2 2")
 
         # Slow path: subroutine expansion + gate dispatch
-        expanded = self._expand_statement(stmt)
-        for gate_str in expanded:
-            self._apply_gate_str(gate_str, qc, backend=_backend)
-
+        self._apply_gate_str(stmt, qc, backend=_backend)
         return ExecResult.ADVANCE
 
     def _classical_if_target(self, condition: str) -> tuple[ClassicalRegister, int] | None:
@@ -476,7 +489,8 @@ class ExecutorMixin(SimulationHost):
             with qc.if_test((creg, val)):
                 _run(parsed.then_start, parsed.then_end)
 
-    def _parse_syndrome(self, stmt: str, run_vars: MutableMapping[str, Any]) -> tuple[str, list[int], str] | None:
+    def _parse_syndrome(self, stmt: str, run_vars: MutableMapping[str, Any],
+                        limit: int | None = None) -> tuple[str, list[int], str] | None:
         """Parse SYNDROME statement. Returns (pauli_str, qubits, var) or None."""
         m = RE_SYNDROME.match(stmt)
         if not m:
@@ -486,19 +500,18 @@ class ExecutorMixin(SimulationHost):
         if len(parts) != 2:
             raise ValueError("SYNDROME syntax: SYNDROME <paulis> <qubits> -> <var>")
         var = parts[1].strip()
-        tokens = parts[0].split()
-        if len(tokens) < 2:
+        paulis, *listed = parts[0].split(None, 1)
+        if not listed:
             raise ValueError("SYNDROME needs a Pauli string and qubit list")
-        pauli_str = tokens[0].upper()
-        qubit_args = tokens[1:]
-        if len(pauli_str) != len(qubit_args):
+        pauli_str = paulis.upper()
+        qubits = self._qubit_list(listed[0], run_vars, limit)
+        if len(pauli_str) != len(qubits):
             raise ValueError(
                 f"Pauli string length ({len(pauli_str)}) must match "
-                f"qubit count ({len(qubit_args)})")
+                f"qubit count ({len(qubits)})")
         for p in pauli_str:
             if p not in 'IXYZ':
                 raise ValueError(f"Unknown Pauli: {p} (use I, X, Y, Z)")
-        qubits = [int(self._eval_with_vars(q, run_vars)) for q in qubit_args]
         return pauli_str, qubits, var
 
     @staticmethod
@@ -507,219 +520,164 @@ class ExecutorMixin(SimulationHost):
         from qubasic_core.parser import _split_colon_stmts
         return _split_colon_stmts(stmt)
 
-    def _expand_statement(self, stmt: str, _call_stack: set[str] | None = None) -> list[str]:
-        """Expand subroutines. Returns list of gate strings.
+    # ── DEF gate sequences ────────────────────────────────────────────
 
-        Uses explicit call-stack tracking to detect recursion instead of
-        an arbitrary depth counter.
-        """
-        if _call_stack is None:
-            _call_stack = set()
+    def _macro_call(self, stmt: str) -> tuple[str, str, int] | None:
+        """(name, argument text, qubit offset) of a call of a DEF gate
+        sequence, NAME a, b @k or NAME(a, b) @k, or None for anything else."""
+        from qubasic_core.parser import _balanced
+        m = re.match(r'\s*([\w.]+)\s*(.*)$', stmt, re.DOTALL)
+        name = m.group(1).upper() if m else ''
+        if m is None or name not in self.subroutines:
+            return None
+        args, at, offset = m.group(2).partition('@')
+        args = args.strip()
+        if args.startswith('(') and args.endswith(')') and _balanced(args[1:-1]):
+            args = args[1:-1]
+        return name, args, round_half_even(self._eval_operand(offset)) if at else 0
 
-        # Handle parenthesized subroutine calls: NAME(arg1, arg2) -> NAME arg1, arg2
-        m_call = re.match(r'(\w+)\(([^)]*)\)', stmt)
-        if m_call:
-            call_name = m_call.group(1).upper()
-            if call_name in self.subroutines:
-                call_args = m_call.group(2)
-                stmt = f"{call_name} {call_args}"
-
-        parts = stmt.split()
-        word = parts[0].upper() if parts else ''
-
-        if word not in self.subroutines:
+    def _expand_statement(self, stmt: str) -> list[str]:
+        """The statements a call of a DEF gate sequence stands for, one level
+        deep, with its arguments in place of the parameters and its offset
+        added to the qubits; [stmt] for any other statement."""
+        call = self._macro_call(stmt)
+        if call is None:
             return [stmt]
-
-        if word in _call_stack:
-            raise RuntimeError(f"RECURSION: {word} calls itself")
-        _call_stack = _call_stack | {word}
-
-        sub = self.subroutines[word]
-        # Handle both legacy (list) and new (dict with params) format
-        if isinstance(sub, list):
-            body = sub
-            param_names = []
-        else:
-            body = sub['body']
-            param_names = sub['params']
-
-        # Parse arguments: NAME arg1, arg2 @offset
-        rest = stmt[len(word):].strip()
-        offset = 0
-        m_off = re.search(r'@(\d+)', rest)
-        if m_off:
-            offset = int(m_off.group(1))
-            rest = rest[:m_off.start()].strip()
-
-        # Parse call arguments
-        call_args = [a.strip() for a in rest.split(',') if a.strip()] if rest else []
-
-        # Build param map for single-pass substitution
-        param_map = {}
-        for i, pname in enumerate(param_names):
-            if i < len(call_args):
-                param_map[pname] = call_args[i]
-        if param_map:
-            pattern = re.compile(r'\b(' + '|'.join(re.escape(p) for p in param_map) + r')\b')
-            def _sub(m: re.Match[str]) -> str:
-                return param_map[m.group(1)]
-
-        result = []
-        for gate_str in body:
-            gs = pattern.sub(_sub, gate_str) if param_map else gate_str
-            if offset:
-                gs = self._offset_qubits(gs, offset)
-            result.append(gs)
-        return result
+        name, arg_text, offset = call
+        sub = self.subroutines[name]
+        body, params = (sub['body'], sub['params']) if isinstance(sub, dict) else (sub, [])
+        args = split_operands(arg_text, len(params))
+        if len(args) != len(params):
+            raise ValueError(f"ARGUMENT-COUNT MISMATCH: {name} takes {len(params)} argument(s), got {len(args)}")
+        lines = list(body)
+        if params:
+            given = {p.lower(): a if _RE_SIMPLE_OPERAND.match(a) else f'({a})' for p, a in zip(params, args)}
+            pattern = re.compile(rf"(?<![\w.])({'|'.join(map(re.escape, given))})(?![\w.])", re.IGNORECASE)
+            for i, line in enumerate(lines):
+                head = _RE_GATE_HEAD.match(line)
+                at = head.start(3) if head else 0
+                lines[i] = line[:at] + pattern.sub(lambda m: given[m.group(1).lower()], line[at:])
+        return [self._offset_qubits(line, offset) for line in lines] if offset else lines
 
     def _offset_qubits(self, gate_str: str, offset: int) -> str:
-        """Add offset to qubit indices in a gate string, preserving parameters.
-
-        Handles both plain integers and register[index] notation.
-        """
-        tokens = self._tokenize_gate(gate_str)
-        if len(tokens) < 2:
+        """A gate statement with `offset` added to its qubits, all but register
+        elements, which place themselves; a call of another DEF gate sequence
+        takes the offset itself."""
+        head = _RE_GATE_HEAD.match(gate_str)
+        if head is None:
             return gate_str
-        gate_name = tokens[0].upper()
-        gate_key = GATE_ALIASES.get(gate_name, gate_name)
-        info = self._gate_info(gate_key)
-        n_params = info[0] if info else 0
-        result = [tokens[0]]
-        for i, tok in enumerate(tokens[1:]):
-            if i < n_params:
-                result.append(tok)
-            else:
-                # Skip register[index] notation -- it resolves its own offset
-                m = RE_REG_INDEX.match(tok)
-                if m:
-                    result.append(tok)
-                else:
-                    try:
-                        result.append(str(int(tok) + offset))
-                    except ValueError:
-                        result.append(tok)
-        return ' '.join(result)
-
-    def _apply_gate_str(self, stmt: str, qc: QuantumCircuit, _call_stack: set[str] | None = None, *, backend: CircuitBackend | None = None) -> None:
-        """Parse and apply a single gate string to the circuit.
-
-        When backend is provided, standard gates are dispatched through
-        backend.apply_gate() instead of self._apply_gate(qc, ...).
-        """
-        stmt = stmt.strip()
-        if not stmt:
-            return
-
-        # Expand subroutines with call-stack tracking for recursion detection
-        if _call_stack is None:
-            _call_stack = set()
-        word = stmt.split()[0].upper() if stmt.split() else ''
-        # Also check for parenthesized call syntax: NAME(args)
-        m_paren = re.match(r'(\w+)\(', stmt)
-        if m_paren:
-            paren_name = m_paren.group(1).upper()
-            if paren_name in self.subroutines:
-                word = paren_name
-        if word in self.subroutines:
-            if word in _call_stack:
-                raise QBasicBuildError(f"RECURSION: {word} calls itself")
-            for sub_stmt in self._expand_statement(stmt, _call_stack):
-                self._apply_gate_str(sub_stmt, qc, _call_stack | {word}, backend=backend)
-            return
-
-        upper = stmt.upper()
-        if upper.startswith('REM') or upper.startswith("'") or upper == 'BARRIER':
-            if upper == 'BARRIER':
-                if backend:
-                    backend.barrier()
-                else:
-                    qc.barrier()
-            return
-        if upper == 'MEASURE':
-            return  # handled at run level
-
-        # CTRL <gate> [params,] control, target(s) -- one control on any gate
-        m_ctrl = RE_CTRL.match(stmt)
-        if m_ctrl:
-            canonical, params, qubits = self._modifier_operands(
-                'CTRL', m_ctrl.group(1), m_ctrl.group(2))
-            gate = self._gate_object(canonical, params).control(1)
-            if backend and hasattr(backend, 'append_controlled'):
-                backend.append_controlled(gate, qubits)
-            else:
-                qc.append(gate, qubits)
-            return
-
-        # INV <gate> [params,] qubit(s) -- inverse (dagger) of one gate
-        m_inv = RE_INV.match(stmt)
-        if m_inv:
-            canonical, params, qubits = self._modifier_operands(
-                'INV', m_inv.group(1), m_inv.group(2))
-            gate = self._gate_object(canonical, params).inverse()
-            if backend and hasattr(backend, 'append_controlled'):
-                backend.append_controlled(gate, qubits)
-            else:
-                qc.append(gate, qubits)
-            return
-
-        # Parse: GATE [params] qubits
-        # Tokenize
-        tokens = self._tokenize_gate(stmt)
-        if not tokens:
-            return
-
-        gate_name = tokens[0].upper()
-        gate_name = GATE_ALIASES.get(gate_name, gate_name)
-
-        info = self._gate_info(gate_name)
+        name = head.group(2).upper()
+        if name in self.subroutines:
+            args, at, inner = head.group(3).partition('@')
+            shift = f'({inner.strip()}) + {offset}' if at else str(offset)
+            return f"{head.group(1)} {args.strip()}".rstrip() + f" @{shift}"
+        info = self._gate_info(GATE_ALIASES.get(name, name))
         if info is None:
-            raise ValueError(f"UNKNOWN GATE: {gate_name}")
+            return gate_str
+        control = re.match(r'CTRL\s', head.group(1), re.IGNORECASE) is not None
+        args = [arg if i < info[0] or _RE_ELEMENT.match(arg) else str(int(arg) + offset) if arg.isdigit()
+                else f'({arg}) + {offset}'
+                for i, arg in enumerate(split_operands(head.group(3), sum(info) + control))]
+        return f"{head.group(1)} {', '.join(args)}".rstrip()
 
+    def _gate_statements(self, stmt: str, _within: frozenset[str] = frozenset()) -> Iterator[str]:
+        """The gate statements `stmt` stands for, every call of a DEF gate
+        sequence expanded."""
+        call = self._macro_call(stmt)
+        if call is None:
+            yield stmt.strip()
+            return
+        if call[0] in _within:
+            raise QubasicBuildError(f"RECURSION: {call[0]} calls itself")
+        for line in self._expand_statement(stmt):
+            yield from self._gate_statements(line, _within | {call[0]})
+
+    # ── Gate statements ───────────────────────────────────────────────
+
+    def _apply_gate_str(self, stmt: str, qc: QuantumCircuit, *, backend: CircuitBackend | None = None) -> None:
+        """Apply a gate statement, or a call of a DEF gate sequence, to the
+        circuit, through `backend` when one is given."""
+        for gate in self._gate_statements(stmt):
+            upper = gate.upper()
+            if not gate or upper.startswith(('REM', "'")):
+                continue
+            if re.match(r'MEASURE\b', upper):
+                self._measure(gate[len('MEASURE'):].strip())
+                continue
+            if upper == 'BARRIER':
+                (backend or qc).barrier()
+                continue
+            m = RE_CTRL.match(gate) or RE_INV.match(gate)
+            if m is None:
+                self._place_gate(qc, *self._gate_call(gate), backend)
+                continue
+            keyword = upper.split(None, 1)[0]
+            canonical, params, qubits = self._modifier_operands(keyword, m.group(1), m.group(2))
+            base = self._gate_object(canonical, params)
+            op = base.inverse() if keyword == 'INV' else base.control(len(qubits) - base.num_qubits)
+            if backend and hasattr(backend, 'append_controlled'):
+                backend.append_controlled(op, qubits)
+            else:
+                qc.append(op, qubits)
+
+    def _gate_call(self, stmt: str, limit: int | None = None) -> tuple[str, list, list[int]]:
+        """(gate, parameters, qubits) of a statement that applies one gate."""
+        head = _RE_GATE_HEAD.match(stmt)
+        name = head.group(2).upper() if head else stmt.strip().upper()
+        name = GATE_ALIASES.get(name, name)
+        info = self._gate_info(name)
+        if head is None or info is None:
+            word = re.match(r'\s*([A-Za-z]+)', stmt)
+            if word and word.group(1).upper() in BASIC_STATEMENTS:
+                raise ValueError(f"SYNTAX ERROR: {stmt.strip()}")
+            raise ValueError(f"UNKNOWN GATE: {name}")
+        return name, *self._gate_operands(name, split_operands(head.group(3), sum(info)), limit=limit)
+
+    def _gate_operands(self, name: str, args: Sequence[str], *, limit: int | None = None,
+                       run_vars: MutableMapping[str, Any] | None = None) -> tuple[list, list[int]]:
+        """(parameters, qubits) from the operands of a gate, which must be as
+        many as it takes."""
+        info = self._gate_info(name)
+        assert info is not None                     # the caller looked the gate up
         n_params, n_qubits = info
-        args = tokens[1:]
+        if len(args) != n_params + n_qubits:
+            raise ValueError(f"{name} needs {n_params} param(s) and {n_qubits} qubit(s), "
+                             f"got {len(args)} arg(s)")
+        return ([self._eval_operand(a, run_vars) for a in args[:n_params]],
+                [self._resolve_qubit(a, n_qubits=limit) for a in args[n_params:]])
 
-        # Parse arguments: first n_params are parameters, rest are qubits
-        if len(args) < n_params + n_qubits:
-            raise ValueError(
-                f"{gate_name} needs {n_params} param(s) and {n_qubits} qubit(s), "
-                f"got {len(args)} arg(s)")
-
-        params = [self._eval_operand(a) for a in args[:n_params]]
-        qubits = [self._resolve_qubit(a) for a in args[n_params:n_params+n_qubits]]
-
-        # Apply gate through backend when available
+    def _place_gate(self, qc: QuantumCircuit, name: str, params: list, qubits: list[int],
+                    backend: CircuitBackend | None) -> None:
         try:
             if backend:
-                backend.apply_gate(gate_name, tuple(params), qubits)
+                backend.apply_gate(name, tuple(params), qubits)
             else:
-                self._apply_gate(qc, gate_name, params, qubits)
-        except Exception as _gate_err:
-            if 'duplicate' in str(_gate_err).lower():
-                raise QBasicBuildError(
-                    f"duplicate qubit arguments in {gate_name}"
-                ) from None
+                self._apply_gate(qc, name, params, qubits)
+        except Exception as e:
+            if 'duplicate' in str(e).lower():
+                raise QubasicBuildError(f"duplicate qubit arguments in {name}") from None
             raise
 
     def _modifier_operands(self, keyword: str, gate_name: str, arg_text: str,
                            limit: int | None = None) -> tuple[str, list, list[int]]:
         """Operands of CTRL/INV: (gate, params, qubits). For CTRL the control
-        qubit comes first in `qubits`, then the gate's own qubits."""
+        qubits, one or more, come first in `qubits`, then the gate's own."""
         canonical = GATE_ALIASES.get(gate_name.upper(), gate_name.upper())
         info = self._gate_info(canonical)
         if info is None:
             raise ValueError(f"{keyword} {gate_name.upper()}: gate not found")
         n_params, n_q = info
-        args = self._tokenize_gate(f"{canonical} {arg_text}")[1:]
-        controls = 1 if keyword == 'CTRL' else 0
-        if len(args) != n_params + controls + n_q:
-            ctl = "1 control and " if controls else ""
+        controlled = keyword == 'CTRL'
+        args = split_operands(arg_text, n_params + n_q + controlled)
+        if len(args) < n_params + n_q + 1 if controlled else len(args) != n_params + n_q:
+            ctl = "1 or more controls and " if controlled else ""
             raise ValueError(
                 f"{keyword} {canonical} needs {n_params} parameter(s), {ctl}"
                 f"{n_q} target qubit(s); got {len(args)} argument(s)")
         params = [self._eval_operand(a) for a in args[:n_params]]
         qubits = [self._resolve_qubit(a, n_qubits=limit) for a in args[n_params:]]
         if len(set(qubits)) != len(qubits):
-            raise QBasicBuildError(f"duplicate qubit arguments in {keyword} {canonical}")
+            raise QubasicBuildError(f"duplicate qubit arguments in {keyword} {canonical}")
         return canonical, params, qubits
 
     def _gate_object(self, canonical: str, params: list) -> Gate:
@@ -733,60 +691,65 @@ class ExecutorMixin(SimulationHost):
             raise ValueError(f"GATE {canonical} NOT IMPLEMENTED")
         return type(lib)(*params)
 
-    def _tokenize_gate(self, stmt: str) -> list[str]:
-        """Split gate statement into tokens, handling commas and register notation.
-
-        When arguments are comma-separated, splits on commas only so that
-        compound expressions like ``I + 1`` are preserved as single tokens.
-        Falls back to whitespace splitting when no commas are present
-        (legacy format like ``CX 0 1``).
-        """
-        stmt = RE_REG_INDEX.sub(r'\1[\2]', stmt)
-        parts = stmt.strip().split(None, 1)
-        if len(parts) < 2:
-            return [parts[0]] if parts else []
-        gate = parts[0]
-        args_str = parts[1]
-        if ',' in args_str:
-            # Comma-separated: split on commas, preserving expressions
-            args = [a.strip() for a in args_str.split(',') if a.strip()]
-        else:
-            # Space-separated: split on whitespace (legacy)
-            args = [a.strip() for a in args_str.split() if a.strip()]
-        return [gate] + args
+    # ── Qubits ────────────────────────────────────────────────────────
 
     def _resolve_qubit(self, arg: str, *, n_qubits: int | None = None) -> int:
-        """Resolve a qubit argument and validate range.
-
-        Accepts: integer literal, register[index], or expression.
-        Validates against n_qubits (defaults to self.num_qubits).
-        """
+        """The qubit an operand names: an expression, rounded to an integer as
+        a subscript is, or an element of a register, data[i]. It must be below
+        n_qubits (QUBITS when not given)."""
         limit = n_qubits if n_qubits is not None else self.num_qubits
-        m = RE_REG_INDEX.match(arg)
-        if m:
-            name = m.group(1).lower()
-            idx = int(m.group(2))
-            if name not in self.registers:
-                raise QBasicRangeError(f"UNKNOWN REGISTER: {name}")
-            start, size = self.registers[name]
-            if idx >= size:
-                raise QBasicRangeError(f"{name}[{idx}] OUT OF RANGE (size={size})")
-            q = start + idx
-        else:
-            try:
-                q = int(self._eval_operand(arg))
-            except Exception:
-                raise ValueError(f"CANNOT RESOLVE QUBIT: {arg}")
+        try:
+            m = _RE_ELEMENT.match(arg.strip())
+            if m is None:
+                q = round_half_even(self._eval_operand(arg))
+            else:
+                name = m.group(1).lower()
+                if name not in self.registers:
+                    raise QubasicRangeError(f"UNKNOWN REGISTER: {name}")
+                start, size = self.registers[name]
+                index = round_half_even(self._eval_operand(m.group(2)))
+                if not 0 <= index < size:
+                    raise QubasicRangeError(f"{name}[{index}] OUT OF RANGE (size={size})")
+                q = start + index
+        except (MidCircuitRead, QubasicRangeError):
+            raise
+        except Exception:
+            raise ValueError(f"CANNOT RESOLVE QUBIT: {arg}") from None
         if q < 0 or q >= limit:
-            raise QBasicRangeError(f"QUBIT {q} OUT OF RANGE (0-{limit-1})")
+            raise QubasicRangeError(f"QUBIT {q} OUT OF RANGE (0-{limit-1})")
         return q
+
+    def _qubit_list(self, text: str, run_vars: MutableMapping[str, Any] | None = None,
+                    limit: int | None = None) -> list[int]:
+        """The qubits a list names, in its order: every qubit when it is empty,
+        else items separated by commas or, without one, by spaces. An item is
+        a qubit (_resolve_qubit), a whole register, or a range, lo-hi between
+        two numbers or a TO b between two expressions, either end first."""
+        n = limit if limit is not None else self.num_qubits
+        items = [part.strip() for part in split_operands(text, 1)]
+        if len(items) > 1 and ',' not in text and _RE_QUBIT_RANGE.match(text.strip()):
+            items = [text.strip()]
+        if not items:
+            return list(range(n))
+        qubits: list[int] = []
+        for item in items:
+            span = _RE_QUBIT_RANGE.match(item)
+            if span:
+                a, b = (self._resolve_qubit(end, n_qubits=n) for end in span.groups() if end is not None)
+                qubits.extend(range(a, b + 1) if a <= b else range(a, b - 1, -1))
+            elif item.lower() in self.registers and item not in (self.variables if run_vars is None else run_vars):
+                start, size = self.registers[item.lower()]
+                qubits.extend(range(start, start + size))
+            else:
+                qubits.append(self._resolve_qubit(item, n_qubits=n))
+        return qubits
 
     def _apply_gate(self, qc: QuantumCircuit, gate_name: str, params: list[float], qubits: list[int]) -> None:
         """Apply a gate to the quantum circuit."""
         n = qc.num_qubits
         for q in qubits:
             if q < 0 or q >= n:
-                raise QBasicRangeError(
+                raise QubasicRangeError(
                     f"QUBIT {q} OUT OF RANGE (0-{n-1}) in {gate_name}"
                 )
         method_name = self._GATE_DISPATCH.get(gate_name)
@@ -831,37 +794,56 @@ class ExecutorMixin(SimulationHost):
         from qubasic_core.parser import compile_program
         qc = QuantumCircuit(self.num_qubits)
         prog = compile_program({0: line})
-        imm_ctx = ExecContext(sorted_lines=prog, ip=0,
-                              run_vars=dict(self.variables), qc=qc)
-        while imm_ctx.ip < len(prog):
-            imm_ctx.iteration_count += 1
-            if imm_ctx.iteration_count > self._loop_limit():
+        self._forget_bits()
+        ctx = ExecContext(sorted_lines=prog, ip=0, run_vars=Scope(self.variables), qc=qc)
+        while ctx.ip < len(prog):
+            ctx.iteration_count += 1
+            if ctx.iteration_count > self._loop_limit():
                 raise RuntimeError(f"LOOP LIMIT ({self._max_iterations}) — possible infinite loop")
-            result = self._exec_line(prog.texts[imm_ctx.ip], parsed=prog.stmts[imm_ctx.ip],
-                                     ctx=imm_ctx)
+            try:
+                result = self._exec_line(prog.texts[ctx.ip], parsed=prog.stmts[ctx.ip], ctx=ctx)
+            except ProgramEnd:
+                break
             if result is ExecResult.END:
                 break
-            self._advance(imm_ctx, result)
+            self._advance(ctx, result)
         # A classical statement typed at the prompt (PRINT, MEASURE, an IF whose
         # clause printed, ...) adds no circuit operations and has already emitted
         # its own output via _exec_line. Simulating an empty circuit just to print
         # an unchanged |psi> would be spurious, so skip the statevector dump.
         if qc.size() == 0:
             return
+        self._show_immediate(qc)
+
+    def _show_immediate(self, qc: QuantumCircuit) -> None:
+        """Run what the prompt built, from |0...0>, and show the state it
+        leaves; a bit it measured keeps the outcome of that run."""
         from qubasic_core import simtools as cap
+        from qubasic_core.simulator import _has_channel
+        self.last_circuit = qc
+        if _has_channel(qc) or self._defects_idle(qc):
+            self.last_sv = None
+            self._last_density = None
+            self._last_density_qc = qc
+            self.io.writeln("  (the state is mixed: DENSITY shows it)")
+            return
         peak = cap.aer_peak_bytes(self.num_qubits, 'statevector', self.sim_precision, 'end')
         if not cap.fits(peak):
-            self.last_circuit = qc
             self.io.writeln(f"  (applied; a {self.num_qubits}-qubit state needs "
                             f"~{cap.fmt_gb(peak)}, so it is not shown)")
             return
-        qc.save_statevector(label='qb_state')
+        kept = qc.copy()
+        kept.save_statevector(label='qb_state')
         backend = self._make_backend('statevector')
-        result = backend.run(transpile(qc, backend), shots=1).result()
-        sv = np.asarray(result.data()['qb_state'].data)
-        self.last_sv = sv
-        self.last_circuit = qc
-        self._print_sv_compact(sv)
+        result = backend.run(self._compile(kept, backend), **{**self._run_kwargs(), 'shots': 1}).result()
+        if self._bit_targets:
+            outcome = int(next(iter(result.data()['counts'])), 16)
+            targets = self._bit_targets
+            self._forget_bits()
+            for target, creg in targets:
+                self._write_lvalue(target, Bit(outcome >> qc.find_bit(creg[0]).index & 1))
+        self.last_sv = np.asarray(result.data()['qb_state'].data)
+        self._print_sv_compact(self.last_sv)
 
     def _gate_info(self, name: str) -> tuple[int, int] | None:
         """Look up (n_params, n_qubits) for a gate name.
@@ -971,67 +953,69 @@ class QuantumStatementMixin(SimulationHost):
                     "into the result histogram, use MEASURE <qubit>.")
             return False
         qubit = self._resolve_qubit(m.group(1))
-        var = m.group(2)
+        target = self._lvalue(m.group(2), run_vars)
         if self._live is not None:
-            bit = self._live.measure(qubit)
-            run_vars[var] = bit
-            self.variables[var] = bit
-            return True
-        self._measure_into_bit(qc, qubit, var, 'mc')
-        run_vars[var] = self.MEAS_CIRCUIT_MODE_VALUE
-        self.variables[var] = self.MEAS_CIRCUIT_MODE_VALUE
+            self._write_lvalue(target, Bit(self._live.measure(qubit)), run_vars)
+        else:
+            self._measure_into_bit(qc, qubit, target, 'mc', run_vars)
         return True
 
-    def _measure_into_bit(self, qc: QuantumCircuit, qubit: int, var: str, prefix: str) -> None:
-        """Measure `qubit` into a fresh one-bit register recorded as `var`, so
-        IF var THEN ... compiles to feedforward on this outcome. Measuring the
-        same name again (in a loop) gets a new register; IF reads the latest."""
+    def _measure_into_bit(self, qc: QuantumCircuit, qubit: int, target: LValue, prefix: str,
+                          run_vars: MutableMapping[str, Any]) -> None:
+        """Measure `qubit` into a fresh one-bit register for `target`, so
+        IF bit THEN ... compiles to feedforward on this outcome. Measuring into
+        the same name again (in a loop) gets a new register; IF reads the
+        latest."""
         from qiskit.circuit import ClassicalRegister
+        base = f"{prefix}_{target.name.rstrip('$%!#&')}"
         taken = {r.name for r in qc.cregs}
-        name, k = f'{prefix}_{var}', 1
+        name, k = base, 1
         while name in taken:
-            name, k = f'{prefix}_{var}_{k}', k + 1
-        cr = ClassicalRegister(1, name)
-        qc.add_register(cr)
-        qc.measure(qubit, cr[0])
-        self._classical_bits[var] = cr
+            name, k = f'{base}_{k}', k + 1
+        creg = ClassicalRegister(1, name)
+        self._write_lvalue(target, Bit(self.MEAS_CIRCUIT_MODE_VALUE), run_vars)
+        qc.add_register(creg)
+        qc.measure(qubit, creg[0])
+        self._classical_bits[target.name if target.subs is None else f'{target.name}('] = creg
+        self._bit_targets.append((target, creg))
 
     def _try_exec_reset(self, stmt: str, qc: QuantumCircuit, run_vars: MutableMapping[str, Any], *, backend: CircuitBackend | None = None) -> bool:
-        """Handle RESET qubit."""
+        """RESET q, ... returns qubits to |0>; RESET alone closes every file."""
+        if stmt.strip().upper() == 'RESET':
+            for handle in list(self.files.handles):
+                self._close_file(handle)
+            return True
         m = RE_RESET.match(stmt)
         if not m:
             return False
-        qubit = self._resolve_qubit(m.group(1))
-        if self._live is not None:
-            self._live.reset(qubit)
-        else:
-            qc.reset(qubit)
+        for qubit in self._qubit_list(m.group(1), run_vars):
+            if self._live is not None:
+                self._live.reset(qubit)
+            else:
+                qc.reset(qubit)
         return True
 
     def _try_exec_measure_basis(self, stmt: str, qc: QuantumCircuit, run_vars: MutableMapping[str, Any],
                                *, backend: CircuitBackend | None = None) -> bool:
-        """Handle MEASURE_X/Y/Z qubit — measurement in a non-computational basis."""
+        """MEASURE_X/Y/Z q, ... — measurement in a non-computational basis,
+        into mx_q, my_q or mz_q."""
         m = RE_MEASURE_BASIS.match(stmt)
         if not m:
             return False
         basis = m.group(1).upper()
-        qubit = self._resolve_qubit(m.group(2))
-        var = f"m{basis.lower()}_{qubit}"
         rotation = {'X': ['H'], 'Y': ['SDG', 'H'], 'Z': []}[basis]
         live = self._live
-        if live is not None:
-            live.flush()
+        for qubit in self._qubit_list(m.group(2), run_vars):
+            target = LValue(f"m{basis.lower()}_{qubit}")
+            if live is not None:
+                live.flush()
+                for g in rotation:
+                    live.apply_named(g, (), [qubit])
+                self._write_lvalue(target, Bit(live.measure(qubit)), run_vars)
+                continue
             for g in rotation:
-                live.apply_named(g, (), [qubit])
-            bit = live.measure(qubit)
-            run_vars[var] = bit
-            self.variables[var] = bit
-            return True
-        for g in rotation:
-            self._apply_gate(qc, g, [], [qubit])
-        self._measure_into_bit(qc, qubit, var, 'meas')
-        run_vars[var] = 0
-        self.variables[var] = 0
+                self._apply_gate(qc, g, [], [qubit])
+            self._measure_into_bit(qc, qubit, target, 'meas', run_vars)
         return True
 
     _PAULI_TO_CONTROLLED = {'X': 'CX', 'Y': 'CY', 'Z': 'CZ'}
@@ -1043,6 +1027,7 @@ class QuantumStatementMixin(SimulationHost):
         if parsed is None:
             return False
         pauli_str, qubits, var = parsed
+        target = self._lvalue(var, run_vars)
         anc = self.num_qubits - 1
         if anc in qubits:
             raise ValueError(
@@ -1055,17 +1040,13 @@ class QuantumStatementMixin(SimulationHost):
             live.flush()
             for g, qs in gates:
                 live.apply_named(g, (), qs)
-            bit = live.measure(anc)
+            self._write_lvalue(target, Bit(live.measure(anc)), run_vars)
             live.reset(anc)
-            run_vars[var] = bit
-            self.variables[var] = bit
             return True
         for g, qs in gates:
             self._apply_gate(qc, g, [], qs)
-        self._measure_into_bit(qc, anc, var, 'synd')
+        self._measure_into_bit(qc, anc, target, 'synd', run_vars)
         qc.reset(anc)
-        run_vars[var] = 0
-        self.variables[var] = 0
         return True
 
     def _try_exec_delay(self, stmt: str, qc: QuantumCircuit, run_vars: MutableMapping[str, Any]) -> bool:
@@ -1075,28 +1056,25 @@ class QuantumStatementMixin(SimulationHost):
         m = re.match(r'DELAY\s+(.+)$', stmt, re.IGNORECASE)
         if not m:
             return False
-        parts = [p.strip() for p in m.group(1).split(',')]
+        parts = self._split_arg_list(m.group(1))
         if len(parts) < 2:
             raise ValueError("DELAY q[, q ...], microseconds")
         us = float(self._eval_with_vars(parts[-1], run_vars))
         if us < 0:
             raise ValueError(f"DELAY of {us:g} us is negative")
-        for q in (self._resolve_qubit(p) for p in parts[:-1]):
+        for q in self._qubit_list(', '.join(parts[:-1]), run_vars):
             if us > 0:
                 qc.delay(us, q, unit='us')
         return True
 
     def _try_exec_apply_circuit(self, stmt: str, qc: QuantumCircuit, *, backend: CircuitBackend | None = None) -> bool:
         """Handle APPLY_CIRCUIT name [@offset] inside program execution."""
-        m = re.match(r'APPLY_CIRCUIT\s+(\w+)(?:\s+@(\d+))?', stmt, re.IGNORECASE)
+        m = re.match(r'APPLY_CIRCUIT\s+([\w.]+)(.*)$', stmt, re.IGNORECASE)
         if not m:
             return False
-        name = m.group(1).upper()
-        offset = int(m.group(2)) if m.group(2) else 0
-        if name not in self.subroutines:
-            raise ValueError(f"UNDEFINED CIRCUIT: {name}")
-        call_str = f"{name} @{offset}" if offset else name
-        self._apply_gate_str(call_str, qc, backend=backend)
+        if m.group(1).upper() not in self.subroutines:
+            raise ValueError(f"UNDEFINED CIRCUIT: {m.group(1).upper()}")
+        self._apply_gate_str(m.group(1) + m.group(2), qc, backend=backend)
         return True
 
     def _try_exec_save_expect(self, stmt: str, qc: QuantumCircuit, run_vars: MutableMapping[str, Any]) -> bool:
@@ -1108,41 +1086,58 @@ class QuantumStatementMixin(SimulationHost):
         m = RE_SAVE_EXPECT.match(stmt)
         if not m:
             return False
-        pauli_str = m.group(1).upper()
-        qubits = [int(q.strip()) for q in m.group(2).replace(',', ' ').split() if q.strip()]
-        var = m.group(3)
-        try:
-            from qiskit.quantum_info import SparsePauliOp
-            if not qubits and pauli_str in getattr(self, '_hamiltonians', {}):
-                op = self._hamiltonians[pauli_str]
-                if op.num_qubits != self.num_qubits:
-                    raise ValueError(f"HAMILTONIAN {pauli_str} is {op.num_qubits}-qubit "
-                                     f"but QUBITS is {self.num_qubits}")
-            else:
-                full_pauli = ['I'] * self.num_qubits
-                for i, p in enumerate(pauli_str):
-                    if i < len(qubits):
-                        full_pauli[self.num_qubits - 1 - qubits[i]] = p
-                op = SparsePauliOp(''.join(full_pauli))
+        pauli_str, var = m.group(1).upper(), m.group(3)
+        with self._recording('SAVE_EXPECT'):
+            op = self._saved_observable(pauli_str, m.group(2), run_vars)
             if self._live is not None:
                 # Live run: the value at this point of this shot (mean over
                 # shots once the run ends).
                 val = self._live.expectation(op)
                 self._record_save('exp', var, val)
-                run_vars[var] = val
-                self.variables[var] = val
+                self._store_var(var, val, run_vars)
                 return True
             qc.save_expectation_value(op, list(range(self.num_qubits)), label=f'exp_{var}')
-            # Placeholder until the run fills the real value via
-            # _extract_save_results. Preserve any prior value instead of
-            # zeroing it, so a re-run that re-includes this SAVE line leaves
-            # earlier results readable to LET/PRINT during the build pass.
-            _prev = self.variables.get(var, 0)
-            run_vars[var] = _prev
-            self.variables[var] = _prev
-        except Exception as e:
-            self.io.writeln(f"?SAVE_EXPECT ERROR: {e}")
+            self._hold_place(var)
         return True
+
+    @contextmanager
+    def _recording(self, statement: str) -> Iterator[None]:
+        """A SAVE_* statement that cannot record says why, and the run goes on."""
+        try:
+            yield
+        except Exception as e:
+            if self._live_needed:
+                raise
+            self.io.writeln(f"?{statement} ERROR: {e}")
+
+    def _saved_observable(self, name: str, listed: str, run_vars: MutableMapping[str, Any]) -> Any:
+        """The operator SAVE_EXPECT and ESTIMATE read, over every qubit: a
+        HAMILTONIAN by name, or a Pauli string whose letters go with the
+        qubits listed (with qubits 0, 1, ... when none is)."""
+        from qiskit.quantum_info import SparsePauliOp
+        n = self.num_qubits
+        if not listed and name in getattr(self, '_hamiltonians', {}):
+            op = self._hamiltonians[name]
+            if op.num_qubits != n:
+                raise ValueError(f"HAMILTONIAN {name} is {op.num_qubits}-qubit but QUBITS is {n}")
+            return op
+        if not set(name) <= set('IXYZ'):
+            raise ValueError(f"{name} is not a Pauli string or a HAMILTONIAN")
+        qubits = self._qubit_list(listed, run_vars) if listed else list(range(len(name)))
+        if len(name) != len(qubits) or len(set(qubits)) != len(qubits):
+            raise ValueError(f"{name} needs {len(name)} different qubit(s), got {len(qubits)}")
+        if len(qubits) > n:
+            raise ValueError(f"{name} needs {len(name)} qubits; QUBITS is {n}")
+        letters = ['I'] * n
+        for letter, q in zip(name, qubits):
+            letters[n - 1 - q] = letter
+        return SparsePauliOp(''.join(letters))
+
+    def _hold_place(self, var: str) -> None:
+        """A SAVE_* variable while the circuit is built: what it held before,
+        so that a run again leaves the last results readable, or 0. The run
+        fills in its value (_extract_save_results)."""
+        self.variables.setdefault(var, 0)
 
     def _try_exec_save_probs(self, stmt: str, qc: QuantumCircuit, run_vars: MutableMapping[str, Any]) -> bool:
         """SAVE_PROBS <qubits> -> <var> — inline probability snapshot."""
@@ -1150,22 +1145,19 @@ class QuantumStatementMixin(SimulationHost):
         m = RE_SAVE_PROBS.match(stmt)
         if not m:
             return False
-        qubits = [int(q) for q in m.group(1).replace(',', ' ').split()]
         var = m.group(2)
-        try:
+        with self._recording('SAVE_PROBS'):
+            qubits = self._qubit_list(m.group(1), run_vars)
+            if len(set(qubits)) != len(qubits):
+                raise ValueError("the same qubit twice")
             if self._live is not None:
                 probs = self._live.probabilities(qubits)
                 self._record_save('prob', var, probs)
-                run_vars[var] = probs
                 self.variables[var] = probs
                 self.arrays[var] = probs.tolist()
                 return True
             qc.save_probabilities(qubits, label=f'prob_{var}')
-            _prev = self.variables.get(var, 0)   # preserve prior value (see SAVE_EXPECT)
-            run_vars[var] = _prev
-            self.variables[var] = _prev
-        except Exception as e:
-            self.io.writeln(f"?SAVE_PROBS ERROR: {e}")
+            self._hold_place(var)
         return True
 
     def _try_exec_save_amps(self, stmt: str, qc: QuantumCircuit, run_vars: MutableMapping[str, Any]) -> bool:
@@ -1174,22 +1166,21 @@ class QuantumStatementMixin(SimulationHost):
         m = RE_SAVE_AMPS.match(stmt)
         if not m:
             return False
-        indices = [int(q) for q in m.group(1).replace(',', ' ').split()]
         var = m.group(2)
-        try:
+        with self._recording('SAVE_AMPS'):
+            dim = 1 << self.num_qubits
+            indices = [round_half_even(self._eval_operand(item, run_vars)) for item in split_operands(m.group(1), 1)]
+            for index in indices:
+                if not 0 <= index < dim:
+                    raise ValueError(f"index {index} is outside 0-{dim - 1}")
             if self._live is not None:
                 amps = self._live.amplitudes(indices)
                 self._record_save('amp', var, amps)
-                run_vars[var] = amps
                 self.variables[var] = amps
                 self.arrays[var] = [complex(a) for a in amps]
                 return True
             qc.save_amplitudes(indices, label=f'amp_{var}')
-            _prev = self.variables.get(var, 0)   # preserve prior value (see SAVE_EXPECT)
-            run_vars[var] = _prev
-            self.variables[var] = _prev
-        except Exception as e:
-            self.io.writeln(f"?SAVE_AMPS ERROR: {e}")
+            self._hold_place(var)
         return True
 
     def _state_from_spec(self, spec: str) -> np.ndarray:
@@ -1285,17 +1276,14 @@ class QuantumStatementMixin(SimulationHost):
 
     def cmd_apply_circuit(self, rest: str) -> None:
         """APPLY_CIRCUIT name [@offset] — apply a circuit macro."""
-        m = re.match(r'(\w+)(?:\s+@(\d+))?', rest)
-        if not m:
+        name = re.match(r'[\w.]*', rest).group().upper()    # type: ignore[union-attr]
+        if not name:
             self.io.writeln("?USAGE: APPLY_CIRCUIT <name> [@offset]")
             return
-        name = m.group(1).upper()
-        offset = int(m.group(2)) if m.group(2) else 0
         if name not in self.subroutines:
             self.io.writeln(f"?UNDEFINED CIRCUIT: {name}")
             return
-        call_str = f"{name} @{offset}" if offset else name
-        self.run_immediate(call_str)
+        self.run_immediate(rest)
 
     # Keyword statements on qubits, merged into _STMT_KEYWORDS by the terminal;
     # each handler is (self, stmt, qc, run_vars, backend) -> handled.

@@ -12,9 +12,10 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from qubasic_core.engine import RAM_BUDGET_FRACTION, ExecResult
+from qubasic_core.engine import RAM_BUDGET_FRACTION, ExecResult, QubasicRangeError
+from qubasic_core.expression import Bit, Scope, snapshot
 from qubasic_core.host import SimulationHost
-from qubasic_core.parser import GATE_ALIASES, RE_CTRL, RE_INV
+from qubasic_core.parser import RE_CTRL, RE_INV, RE_SEND, RE_SHARE
 from qubasic_core.simtools import (
     _apply_gate_inplace,
     _marginal_p1,
@@ -330,7 +331,7 @@ class LOCCEngine:
 # ---------------------------------------------------------------------------
 
 class LOCCCommandsMixin(SimulationHost):
-    """LOCC user-facing commands for QBasicTerminal."""
+    """LOCC user-facing commands for the terminal."""
 
     @property
     def _locc_engine(self) -> LOCCEngine:
@@ -338,13 +339,6 @@ class LOCCCommandsMixin(SimulationHost):
         if self.locc is None:
             raise RuntimeError("LOCC mode is off (try: LOCC <n1> <n2>)")
         return self.locc
-
-    def _locc_noise_param(self) -> float:
-        """Return the scalar depolarizing probability for LOCC noise.
-
-        Stored by cmd_noise when a depolarizing model is set.
-        """
-        return self.noise.depol_p
 
     def cmd_locc(self, rest: str) -> None:
         """LOCC [JOINT|SPLIT] <n1> <n2> [...] | OFF | STATUS | SHOTCAP <n> — registers that share classical bits (SPLIT) or entanglement (JOINT).
@@ -486,7 +480,7 @@ class LOCCCommandsMixin(SimulationHost):
         if not self.locc_mode:
             self.io.writeln("?SEND requires LOCC mode")
             return
-        m = re.match(r'([A-Z])\s+(\S+)\s*->\s*(\w+)', rest, re.IGNORECASE)
+        m = RE_SEND.match(f"SEND {rest}")
         if not m:
             self.io.writeln("?USAGE: SEND <reg> <qubit> -> <var>")
             return
@@ -494,15 +488,13 @@ class LOCCCommandsMixin(SimulationHost):
         if reg not in self._locc_engine.names:
             self.io.writeln(f"?UNKNOWN REGISTER: {reg} (have {', '.join(self._locc_engine.names)})")
             return
-        qubit = int(self.eval_expr(m.group(2)))
         var = m.group(3)
-        n_reg = self._locc_engine.get_size(reg)
-        if qubit < 0 or qubit >= n_reg:
-            self.io.writeln(f"?QUBIT {qubit} OUT OF RANGE for register {reg} (0-{n_reg-1})")
+        try:
+            qubit = self._locc_qubit(reg, m.group(2))
+        except QubasicRangeError as e:
+            self.io.writeln(f"?{e.message} for register {reg}")
             return
-        outcome = self._locc_engine.send(reg, qubit)
-        self.variables[var] = outcome
-        self._locc_engine.classical[var] = outcome
+        outcome = self._locc_measure(reg, qubit, var, self.variables)
         self.io.writeln(f"  {reg}[{qubit}] -> {var} = {outcome}")
 
     def cmd_share(self, rest: str) -> None:
@@ -510,16 +502,16 @@ class LOCCCommandsMixin(SimulationHost):
         if not self.locc_mode:
             self.io.writeln("?SHARE requires LOCC mode")
             return
-        m = re.match(r'([A-Z])\s+(\d+)\s*,?\s*([A-Z])\s+(\d+)', rest, re.IGNORECASE)
+        m = RE_SHARE.match(f"SHARE {rest}")
         if not m:
             self.io.writeln("?USAGE: SHARE <reg1> <qubit> <reg2> <qubit>")
             return
-        reg1, q1 = m.group(1).upper(), int(m.group(2))
-        reg2, q2 = m.group(3).upper(), int(m.group(4))
+        reg1, reg2 = m.group(1).upper(), m.group(3).upper()
         for r in (reg1, reg2):
             if r not in self._locc_engine.names:
                 self.io.writeln(f"?UNKNOWN REGISTER: {r}")
                 return
+        q1, q2 = self._locc_qubit(reg1, m.group(2)), self._locc_qubit(reg2, m.group(4))
         try:
             self._locc_engine.share(reg1, q1, reg2, q2)
             self.io.writeln(f"  Bell pair |Phi+> created: {reg1}[{q1}] <-> {reg2}[{q2}]")
@@ -593,7 +585,7 @@ class LOCCCommandsMixin(SimulationHost):
 # ---------------------------------------------------------------------------
 
 class LOCCExecutionMixin(SimulationHost):
-    """LOCC execution methods for QBasicTerminal."""
+    """LOCC execution methods for the terminal."""
 
     def _locc_run(self) -> None:
         """Execute program in LOCC mode (N registers)."""
@@ -602,9 +594,10 @@ class LOCCExecutionMixin(SimulationHost):
             self.io.writeln("NOTHING TO RUN")
             return
         prog = self._compiled()
-        self._scan_subs(prog)
-        self._reset_declarations(prog)
-        self._gosub_stack.clear()
+        self._open_program()
+        self._forget_bits()
+        self._reset_run()
+        self._build_saw_measure = False
         has_measure = self._program_has_measure(sorted_lines)
         has_send = any(re.search(r'\bSEND\b', text, re.IGNORECASE) for text in prog.texts)
         if has_send:
@@ -622,7 +615,6 @@ class LOCCExecutionMixin(SimulationHost):
         (from first SEND onward) per shot. Falls back to full re-execution
         if the prefix contains jumps that could skip past the SEND.
         """
-        from qubasic_core.expression import Scope
         from qubasic_core.parser import (
             CallStmt,
             DoStmt,
@@ -674,17 +666,15 @@ class LOCCExecutionMixin(SimulationHost):
         if has_prefix_jumps or noisy or first_send_ip == 0 or first_send_ip is None:
             send_ip = 0  # no safe prefix — re-exec from start
         else:
-            prefix_vars = dict(self.variables)
             try:
-                send_ip = self._locc_execute_program(sorted_lines, stop_before_send=True,
-                                                      run_vars=Scope(prefix_vars))
+                send_ip = self._locc_execute_program(sorted_lines, stop_before_send=True)
             except (RuntimeError, ValueError) as e:
                 self.io.writeln(f"?RUNTIME ERROR: {e}")
                 return
 
         # Snapshot state after prefix
         snap = self._locc_engine.snapshot()
-        snap_vars = dict(self.variables)
+        snap_vars, snap_arrays, snap_data = snapshot(self.variables), snapshot(self.arrays), self.data.ptr
 
         per_reg: dict[str, dict[str, int]] = {name: {} for name in self._locc_engine.names}
         counts_joint: dict[str, int] = {}
@@ -694,19 +684,20 @@ class LOCCExecutionMixin(SimulationHost):
         from qubasic_core.simulator import ShotIO
         real_io = self.io
         shot_io = ShotIO(real_io)
-        first_vars: dict = {}
+        first_vars, first_arrays = snap_vars, snap_arrays
 
         for shot in range(shots):
             # Restore to post-prefix state
             self._locc_engine.restore(snap)
-            self.variables.clear()
-            self.variables.update(snap_vars)
+            self.variables.assign(snapshot(snap_vars))
+            self.arrays.assign(snapshot(snap_arrays))
+            self.data.ptr = snap_data
+            self._gosub_stack.clear()
             if shot:
                 shot_io.start_replay()
             self.io = shot_io
             try:
-                self._locc_execute_program(sorted_lines, start_ip=send_ip,
-                                           run_vars=Scope(self.variables))
+                self._locc_execute_program(sorted_lines, start_ip=send_ip)
             except (RuntimeError, ValueError) as e:
                 self.io = real_io
                 self.io.writeln(f"?RUNTIME ERROR: {e}")
@@ -714,7 +705,7 @@ class LOCCExecutionMixin(SimulationHost):
             finally:
                 self.io = real_io
             if shot == 0:
-                first_vars = dict(self.variables)
+                first_vars, first_arrays = snapshot(self.variables), snapshot(self.arrays)
             if has_measure:
                 if self._locc_engine.joint:
                     out = _sample_one_np(self._locc_engine.sv, self._locc_engine.n_total)
@@ -744,12 +735,12 @@ class LOCCExecutionMixin(SimulationHost):
         if shots > 50 and sys.stdout.isatty():
             self.io.write(" " * 40 + '\r')
         # Variables read as the first (printed) shot left them.
-        self.variables.clear()
-        self.variables.update(first_vars)
+        self.variables.assign(first_vars)
+        self.arrays.assign(first_arrays)
         dt = time.time() - t0
         self.io.writeln(f"\nRAN {len(self.program)} lines, LOCC {mode} "
                         f"{sizes_str}q, {shots} shots in {dt:.2f}s")
-        if has_measure:
+        if self._build_saw_measure:
             self._locc_display_results(per_reg, counts_joint)
             self.last_counts = counts_joint
 
@@ -773,12 +764,14 @@ class LOCCExecutionMixin(SimulationHost):
             counts_joint: dict[str, int] = {}
             real_io = self.io
             shot_io = ShotIO(real_io)
-            base_vars = dict(self.variables)
-            first_vars: dict = {}
+            base_vars, base_arrays = snapshot(self.variables), snapshot(self.arrays)
+            first_vars, first_arrays = base_vars, base_arrays
             for _shot in range(self.shots):
                 self._locc_engine.reset()
-                self.variables.clear()
-                self.variables.update(base_vars)
+                self.variables.assign(snapshot(base_vars))
+                self.arrays.assign(snapshot(base_arrays))
+                self.data.ptr = 0
+                self._gosub_stack.clear()
                 if _shot:
                     shot_io.start_replay()
                 self.io = shot_io
@@ -791,7 +784,7 @@ class LOCCExecutionMixin(SimulationHost):
                 finally:
                     self.io = real_io
                 if _shot == 0:
-                    first_vars = dict(self.variables)
+                    first_vars, first_arrays = snapshot(self.variables), snapshot(self.arrays)
                 if self._locc_engine.joint:
                     out = _sample_one_np(self._locc_engine.sv, self._locc_engine.n_total)
                     parts = []
@@ -808,13 +801,14 @@ class LOCCExecutionMixin(SimulationHost):
                     per_reg[name][bits] = per_reg[name].get(bits, 0) + 1
                 jkey = '|'.join(parts)
                 counts_joint[jkey] = counts_joint.get(jkey, 0) + 1
-            self.variables.clear()
-            self.variables.update(first_vars)
+            self.variables.assign(first_vars)
+            self.arrays.assign(first_arrays)
             dt = time.time() - t0
             self.io.writeln(f"\nRAN {len(self.program)} lines, LOCC {mode} "
                             f"{sizes_str}q, {self.shots} shots in {dt:.2f}s")
-            self._locc_display_results(per_reg, counts_joint)
-            self.last_counts = counts_joint if counts_joint else per_reg.get('A', {})
+            if self._build_saw_measure:
+                self._locc_display_results(per_reg, counts_joint)
+                self.last_counts = counts_joint if counts_joint else per_reg.get('A', {})
             return
 
         self._locc_engine.reset()
@@ -824,7 +818,7 @@ class LOCCExecutionMixin(SimulationHost):
             self.io.writeln(f"?RUNTIME ERROR: {e}")
             return
 
-        if has_measure:
+        if self._build_saw_measure:
             per_reg, cj = self._locc_engine.sample_joint(self.shots)
             dt = time.time() - t0
             self.io.writeln(f"\nRAN {len(self.program)} lines, LOCC {mode} "
@@ -846,8 +840,7 @@ class LOCCExecutionMixin(SimulationHost):
         Returns the statement where execution stopped (end of program, or the
         first SEND when stop_before_send is set).
         """
-        from qubasic_core.engine import ExecContext
-        from qubasic_core.expression import Scope
+        from qubasic_core.engine import ExecContext, ProgramEnd, Transfer
         from qubasic_core.parser import MeasureStmt, SendStmt
         if run_vars is None:
             run_vars = Scope(self.variables)
@@ -864,6 +857,10 @@ class LOCCExecutionMixin(SimulationHost):
                     raise RuntimeError(f"LOOP LIMIT ({ctx.max_iterations}) — possible infinite loop")
                 parsed = prog.stmts[ctx.ip]
                 if isinstance(parsed, MeasureStmt):
+                    if parsed.qubits:
+                        raise RuntimeError(f"LINE {prog.lines[ctx.ip]}: MEASURE takes no qubits in LOCC mode: "
+                                           "it measures every register")
+                    self._build_saw_measure = True
                     ctx.ip += 1
                     continue
                 if stop_before_send and isinstance(parsed, SendStmt):
@@ -871,13 +868,23 @@ class LOCCExecutionMixin(SimulationHost):
                 try:
                     result = self._locc_exec_line(prog.texts[ctx.ip], ctx.loop_stack, prog,
                                                   ctx.ip, run_vars, parsed=parsed)
+                except ProgramEnd:
+                    break
+                except Transfer as t:
+                    ctx.ip = t.ip
+                    continue
                 except Exception as e:
-                    raise RuntimeError(f"LINE {prog.lines[ctx.ip]}: {e}") from None
+                    handler = self._handle_error(e, prog.lines[ctx.ip], prog, ctx.ip)
+                    if handler is None:
+                        raise RuntimeError(f"LINE {prog.lines[ctx.ip]}: {e}") from None
+                    ctx.ip = handler
+                    continue
                 if result is ExecResult.END:
                     break
                 self._advance(ctx, result)
         finally:
             self._strict_names = prev_strict
+            self._leave_procedures()
         return ctx.ip
 
     def _locc_exec_line(self, stmt: str, loop_stack: list[dict[str, Any]], sorted_lines: Sequence[int], ip: int, run_vars: MutableMapping[str, Any], *, parsed: Stmt | None = None) -> ExecOutcome:
@@ -906,16 +913,14 @@ class LOCCExecutionMixin(SimulationHost):
 
         # Fast-path for LOCC-specific statements
         if isinstance(parsed, SendStmt):
-            qubit = int(self.eval_expr(parsed.qubit_expr))
-            outcome = self._locc_engine.send(parsed.reg, qubit)
-            run_vars[parsed.var] = outcome
-            self.variables[parsed.var] = outcome
-            self._locc_engine.classical[parsed.var] = outcome
+            qubit = self._locc_qubit(parsed.reg, parsed.qubit_expr)
+            outcome = self._locc_measure(parsed.reg, qubit, parsed.var, run_vars)
             self._locc_engine.correction_log.append(
                 f"SEND {parsed.reg}[{qubit}] -> {parsed.var}={outcome}")
             return ExecResult.ADVANCE
         if isinstance(parsed, ShareStmt):
-            self._locc_engine.share(parsed.reg1, parsed.q1, parsed.reg2, parsed.q2)
+            self._locc_engine.share(parsed.reg1, self._locc_qubit(parsed.reg1, parsed.q1),
+                                    parsed.reg2, self._locc_qubit(parsed.reg2, parsed.q2))
             return ExecResult.ADVANCE
         if isinstance(parsed, AtRegStmt):
             if self._locc_try_special(parsed.reg, parsed.inner, run_vars):
@@ -932,65 +937,73 @@ class LOCCExecutionMixin(SimulationHost):
             assert result is not None          # a handled statement has an outcome
             return result
 
+        # The language's keyword statements (DIM, INPUT, OPEN, RANDOMIZE, ...);
+        # those that act on qubits need a register.
+        word = re.match(r'[A-Za-z_]*', stmt.lstrip()).group().upper()    # type: ignore[union-attr]
+        if (word in self._LANGUAGE_STATEMENTS or word in ('POKE', 'WAIT')) and self._try_stmt_handlers(
+                stmt, None, run_vars):
+            return ExecResult.ADVANCE
         raise ValueError(f"LOCC mode requires @A/@B prefix, SEND, SHARE, or IF: {stmt}")
 
     def _locc_try_special(self, reg: str, stmt: str, run_vars: MutableMapping[str, Any]) -> bool:
         """Handle MEAS/RESET/MEASURE_X/Y/Z/SYNDROME in LOCC mode."""
         from qubasic_core.parser import MeasStmt, MeasureBasisStmt, ResetStmt, parse_stmt
         p = parse_stmt(stmt)
+        engine, size = self._locc_engine, self._locc_size(reg)
 
         if isinstance(p, MeasStmt):
-            qubit = int(self._eval_with_vars(p.qubit_expr, run_vars))
-            outcome = self._locc_engine.send(reg, qubit)
-            run_vars[p.var] = outcome
-            self.variables[p.var] = outcome
-            self._locc_engine.classical[p.var] = outcome
+            self._locc_measure(reg, self._locc_qubit(reg, p.qubit_expr), p.var, run_vars)
             return True
 
         if isinstance(p, ResetStmt):
-            qubit = int(self._eval_with_vars(p.qubit_expr, run_vars))
-            outcome = self._locc_engine.send(reg, qubit)
-            if outcome == 1:
-                self._locc_engine.apply(reg, 'X', (), [qubit])
+            for qubit in self._qubit_list(p.qubit_expr, run_vars, size):
+                if engine.send(reg, qubit) == 1:
+                    engine.apply(reg, 'X', (), [qubit])
             return True
 
         if isinstance(p, MeasureBasisStmt):
-            qubit = int(self._eval_with_vars(p.qubit_expr, run_vars))
-            if p.basis == 'X':
-                self._locc_engine.apply(reg, 'H', (), [qubit])
-            elif p.basis == 'Y':
-                self._locc_engine.apply(reg, 'SDG', (), [qubit])
-                self._locc_engine.apply(reg, 'H', (), [qubit])
-            outcome = self._locc_engine.send(reg, qubit)
-            var = f"m{p.basis.lower()}_{qubit}"
-            run_vars[var] = outcome
-            self.variables[var] = outcome
-            self._locc_engine.classical[var] = outcome
+            for qubit in self._qubit_list(p.qubit_expr, run_vars, size):
+                for gate in {'X': ['H'], 'Y': ['SDG', 'H'], 'Z': []}[p.basis]:
+                    engine.apply(reg, gate, (), [qubit])
+                self._locc_measure(reg, qubit, f"m{p.basis.lower()}_{qubit}", run_vars)
             return True
 
-        parsed = self._parse_syndrome(stmt, run_vars)
+        parsed = self._parse_syndrome(stmt, run_vars, size)
         if parsed is not None:
             pauli_str, qubits, var = parsed
-            n_reg = self._locc_engine.get_size(reg)
-            anc = n_reg - 1
+            anc = size - 1
             if anc in qubits:
                 raise ValueError(
                     f"Qubit {anc} needed as ancilla but appears in stabilizer. "
                     f"Increase register size by 1.")
-            self._locc_engine.apply(reg, 'H', (), [anc])
+            engine.apply(reg, 'H', (), [anc])
             for pc, q in zip(pauli_str, qubits):
                 if pc != 'I':
-                    self._locc_engine.apply(reg, self._PAULI_TO_CONTROLLED[pc], (), [anc, q])
-            self._locc_engine.apply(reg, 'H', (), [anc])
-            outcome = self._locc_engine.send(reg, anc)
-            if outcome == 1:
-                self._locc_engine.apply(reg, 'X', (), [anc])
-            run_vars[var] = outcome
-            self.variables[var] = outcome
-            self._locc_engine.classical[var] = outcome
+                    engine.apply(reg, self._PAULI_TO_CONTROLLED[pc], (), [anc, q])
+            engine.apply(reg, 'H', (), [anc])
+            if self._locc_measure(reg, anc, var, run_vars) == 1:
+                engine.apply(reg, 'X', (), [anc])
             return True
 
         return False
+
+    def _locc_size(self, reg: str) -> int:
+        """The qubits of a register, which must be one of the session's."""
+        if reg not in self._locc_engine.names:
+            raise ValueError(f"UNKNOWN REGISTER: {reg} (have {', '.join(self._locc_engine.names)})")
+        return self._locc_engine.get_size(reg)
+
+    def _locc_qubit(self, reg: str, text: str) -> int:
+        """The qubit of a register that an operand names."""
+        return self._resolve_qubit(text, n_qubits=self._locc_size(reg))
+
+    def _locc_measure(self, reg: str, qubit: int, var: str, run_vars: MutableMapping[str, Any]) -> Bit:
+        """Measure a register's qubit into a variable or an array element,
+        and into the classical record LOCCINFO shows."""
+        outcome = Bit(self._locc_engine.send(reg, qubit))
+        self._write_lvalue(self._lvalue(var, run_vars), outcome, run_vars)
+        self._locc_engine.classical[var] = outcome
+        return outcome
 
     def _locc_apply_gate(self, reg: str, gate_stmt: str) -> None:
         """Parse and apply a gate to a LOCC register via numpy.
@@ -1000,53 +1013,32 @@ class LOCCExecutionMixin(SimulationHost):
         """
         from qubasic_core.simtools import LOCCRegBackend
         backend = LOCCRegBackend(self.locc, reg)
-        n_reg = self._locc_engine.get_size(reg)
-        expanded = self._expand_statement(gate_stmt)
-        for stmt in expanded:
-            tokens = self._tokenize_gate(stmt)
-            if not tokens:
+        n_reg = self._locc_size(reg)
+        for stmt in self._gate_statements(gate_stmt):
+            if not stmt or stmt.upper().startswith(('BARRIER', 'REM', "'")):
                 continue
-            gate_name = tokens[0].upper()
-            gate_name = GATE_ALIASES.get(gate_name, gate_name)
-            if gate_name == 'BARRIER':
+            m = RE_CTRL.match(stmt) or RE_INV.match(stmt)
+            if m:
+                keyword = stmt.split(None, 1)[0].upper()
+                canonical, params, qubits = self._modifier_operands(keyword, m.group(1), m.group(2), limit=n_reg)
+                info = self._gate_info(canonical)
+                assert info is not None                 # _modifier_operands looked it up
+                controls, own = qubits[:len(qubits) - info[1]], qubits[len(qubits) - info[1]:]
+                matrix, targets = self._np_operand(canonical, params, own)
+                if keyword == 'INV':
+                    matrix = matrix.conj().T
+                else:                                   # the gate acts where every control is 1
+                    inner = matrix
+                    matrix = np.eye(len(inner) << len(controls), dtype=complex)
+                    matrix[-len(inner):, -len(inner):] = inner
+                self._locc_engine.apply_matrix(reg, matrix, controls + targets)
                 continue
-
-            # CTRL modifier: one control on any built-in or UNITARY gate
-            m_ctrl = RE_CTRL.match(stmt)
-            if m_ctrl:
-                canonical, params, qubits = self._modifier_operands(
-                    'CTRL', m_ctrl.group(1), m_ctrl.group(2), limit=n_reg)
-                inner, targets = self._np_operand(canonical, params, qubits[1:])
-                dim = inner.shape[0]
-                controlled = np.eye(2 * dim, dtype=complex)
-                controlled[dim:, dim:] = inner
-                self._locc_engine.apply_matrix(reg, controlled, [qubits[0]] + targets)
-                continue
-
-            # INV modifier
-            m_inv = RE_INV.match(stmt)
-            if m_inv:
-                canonical, params, qubits = self._modifier_operands(
-                    'INV', m_inv.group(1), m_inv.group(2), limit=n_reg)
-                inner, targets = self._np_operand(canonical, params, qubits)
-                self._locc_engine.apply_matrix(reg, inner.conj().T, targets)
-                continue
-
-            info = self._gate_info(gate_name)
-            if info is None:
-                raise ValueError(f"UNKNOWN GATE: {gate_name}")
-            n_params, n_qubits_needed = info
-            args = tokens[1:]
-            if len(args) < n_params + n_qubits_needed:
-                raise ValueError(f"{gate_name} needs {n_params} params + "
-                                 f"{n_qubits_needed} qubits")
-            gparams = tuple(self.eval_expr(a) for a in args[:n_params])
-            qubits = [self._resolve_qubit(a, n_qubits=n_reg) for a in args[n_params:n_params+n_qubits_needed]]
+            gate_name, params, qubits = self._gate_call(stmt, n_reg)
             if gate_name in self._custom_gates:
-                matrix, targets = self._np_operand(gate_name, gparams, qubits)
+                matrix, targets = self._np_operand(gate_name, params, qubits)
                 self._locc_engine.apply_matrix(reg, matrix, targets)
             else:
-                backend.apply_gate(gate_name, gparams, qubits)
+                backend.apply_gate(gate_name, tuple(params), qubits)
 
     def _np_operand(self, canonical: str, params: Sequence[float], qubits: list[int]) -> tuple[np.ndarray, list[int]]:
         """(matrix, qubits) in the numpy engine's MSB-first convention.

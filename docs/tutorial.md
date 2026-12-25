@@ -84,9 +84,9 @@ ZZ = 1  Z = 0
 
 ## BASIC
 
-QUBASIC runs QBASIC programs. Line numbers are optional in a `.bas` file and
-when the program is given through the Python API; at the prompt each program
-line carries a number.
+A program can be ordinary BASIC, with or without gates. Line numbers are
+optional in a `.bas` file and when the program is given through the Python API;
+at the prompt each program line carries a number.
 
 ```qubasic
 NEW
@@ -146,8 +146,8 @@ RUN
  4 ! is 24
 ```
 
-Variables follow QBASIC's types: `%` integer, `&` long, `!` single, `#`
-double and `$` string, or `DIM x AS type`. Assigning out of range is an
+A suffix gives a variable its type (`%` integer, `&` long, `!` single, `#`
+double and `$` string), or `DIM x AS type` does. Assigning out of range is an
 OVERFLOW error and a string to a number a TYPE MISMATCH, both trappable with
 `ON ERROR GOTO`.
 
@@ -166,6 +166,26 @@ RUN
 ```output
 error 6 at line 20
 not reached
+```
+
+`RUN` starts a program from what the prompt has set. A value typed there is an
+input to every run, and the program's own variables begin at 0 each time.
+
+```qubasic
+NEW
+10 total = total + price * 3
+20 PRINT "Total"; total
+LET price = 4
+RUN
+RUN
+LET price = 5
+RUN
+```
+
+```output
+Total 12
+Total 12
+Total 15
 ```
 
 ## Measurement inside a program
@@ -408,7 +428,7 @@ LQUBITS OFF
 
 ## Graphics and sound
 
-`SCREEN 13` opens QBASIC's 320 x 200, 256-colour mode. The picture appears when
+`SCREEN 13` opens a 320 x 200 screen of 256 colours. The picture appears when
 the program ends: as colour cells on a terminal, as shading elsewhere.
 `SAVEPNG <file> SCREEN` writes it as an image.
 
@@ -426,8 +446,9 @@ RUN
 SAVEPNG picture.png SCREEN
 ```
 
-`PLAY` takes QBASIC's music strings and `SOUND` a frequency and a duration;
-`SAVEWAV` writes what they made as a WAV file.
+`PLAY` takes a string of music (tempo, octave, note length and notes) and
+`SOUND` a frequency and a duration; `SAVEWAV` writes what they made as a WAV
+file.
 
 ```qubasic
 NEW
@@ -439,7 +460,7 @@ SAVEWAV tune.wav
 
 ## Files
 
-Sequential files work as in QBASIC, and RANDOM files hold fixed-length
+Sequential files hold lines of text, and RANDOM files hold fixed-length
 records, read and written whole.
 
 ```qubasic

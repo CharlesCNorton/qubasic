@@ -1,4 +1,5 @@
-' A QBASIC program, run unchanged: qubasic examples/classic.bas
+' Sorts eight numbers, picks out the primes and prints the mean:
+' qubasic examples/classic.bas
 DECLARE SUB SortList (a() AS INTEGER, n AS INTEGER)
 DECLARE FUNCTION IsPrime% (n AS INTEGER)
 DEFINT A-Z

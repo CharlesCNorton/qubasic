@@ -5,6 +5,7 @@ import io
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import types
@@ -16,8 +17,9 @@ from conftest import InTempDir, feed, term
 from qiskit import QuantumCircuit
 from qiskit.quantum_info import Statevector
 
-from qubasic_core import cli, display, simulator
+from qubasic_core import cli, simulator
 from qubasic_core.api import CaptureIO
+from qubasic_core.noise import measured_qubits
 
 # ---------------------------------------------------------------------------
 # Benchmarking commands, the web REPL server, and the CLI entry point.
@@ -505,7 +507,7 @@ class TestHistogramsAndTables(unittest.TestCase):
 
     def test_plain_output(self):
         t = term()
-        with mock.patch.object(display, '_RICH', False), mock.patch.object(simulator, '_RICH', False):
+        with mock.patch.object(simulator, '_RICH', False):
             out = feed(t, '10 H 0', '20 MEASURE', 'RUN')
             self.assertIn('%)', out)
             out = feed(t, '20', 'RUN', 'STATE')
@@ -894,7 +896,12 @@ class TestConsistencyAndFidelity(unittest.TestCase):
         feed(t, '30 MEASURE 0', 'RUN')
         self.assertIn('partial MEASURE subset', feed(t, 'CONSISTENCY'))
         feed(t, '30 MEASURE', 'NOISE depolarizing 0.05', 'RUN')
-        self.assertIn('one noisy trajectory', feed(t, 'CONSISTENCY'))
+        out = feed(t, 'CONSISTENCY')                    # the mixed state, against the noisy histogram
+        self.assertIn('ALL CONSISTENT', out)
+        self.assertIn('Tr(rho) == 1', out)
+        self.assertRegex(out, r'Histogram ~ state\s+PASS')
+        feed(t, 'NOISE readout 0.05', 'RUN')
+        self.assertIn('the readout error is not in the state', feed(t, 'CONSISTENCY'))
         ok, detail = t._histogram_agrees(np.array([1, 0, 0, 0]), {'00': 10, '11': 1}, 2)
         self.assertFalse(ok)
         self.assertIn('forbids', detail)
@@ -939,6 +946,41 @@ class TestTomography(unittest.TestCase):
         self.assertIn('Trace-preserving: True   Unital: True', out)
         feed(t, 'NOISE amplitude_damping 0.2', '10 ID 0')
         self.assertIn('Unital: False', feed(t, 'PTOMOGRAPHY'))
+
+    def matrix(self, out, n=1):
+        """The Pauli transfer matrix a command printed."""
+        rows = [[float(v) for v in line.split()[1:]] for line in out.splitlines()
+                if line.split() and set(line.split()[0]) <= set('IXYZ') and len(line.split()) == 4 ** n + 1
+                and re.match(r'[-+]\d', line.split()[1])]
+        return np.array(rows)
+
+    def test_the_channel_a_run_applies(self):
+        g = 0.3
+        damped_x = np.array([[1, 0, 0, 0], [0, math.sqrt(1 - g), 0, 0], [0, 0, -math.sqrt(1 - g), 0], [g, 0, 0, -(1 - g)]])
+        t = term(1, seed=1, shots=20000)
+        feed(t, f'NOISE amplitude_damping {g}', '10 X 0')
+        np.testing.assert_allclose(self.matrix(feed(t, 'PTOMOGRAPHY')), damped_x, atol=1e-3)
+        # GST's own rotations are damped too; its empty experiment takes them out.
+        r = self.matrix(feed(t, 'GST'))
+        self.assertAlmostEqual(np.trace(r), np.trace(damped_x), delta=0.06)
+        np.testing.assert_allclose(np.diag(r), np.diag(damped_x), atol=0.06)
+        reset = np.zeros((4, 4))
+        reset[0, 0] = reset[3, 0] = 1
+        t = term(1)
+        np.testing.assert_allclose(self.matrix(feed(t, '10 RESET 0', 'PTOMOGRAPHY')), reset, atol=1e-9)
+        t = term(1)
+        half_beat = self.matrix(feed(t, 'NOISE DEFECT 0 80 1e9 0.5', '10 DELAY 0, 6.25', 'PTOMOGRAPHY'))
+        np.testing.assert_allclose(half_beat, np.diag([1, 0, 0, 1]), atol=1e-3)      # half the time a half turn
+
+    def test_two_qubits_by_either_route(self):
+        """The unitary's matrix and the channel route's agree."""
+        for lines in (['10 H 0', '20 CX 0, 1'], ['10 RX 0.4, 1', '20 CX 1, 0', '30 S 0']):
+            t, u = term(2), term(2)
+            pure = self.matrix(feed(t, *lines, 'PTOMOGRAPHY'), 2)
+            feed(u, 'COUPLING linear', 'NOISE depolarizing 0.0000001', *lines)
+            np.testing.assert_allclose(self.matrix(feed(u, 'PTOMOGRAPHY'), 2), pure, atol=2e-3)
+
+    def test_what_process_tomography_refuses(self):
         self.assertIn('limited to 2 qubits', feed(term(3), '10 H 0', 'PTOMOGRAPHY'))
         self.assertIn('?NOTHING TO CHARACTERIZE', feed(term(), 'PTOMOGRAPHY'))
 
@@ -972,8 +1014,9 @@ class _FakeBackend:
 
 
 class _FakeJob:
-    def __init__(self, result, backend):
+    def __init__(self, result, backend, pubs):
         self._result, self._backend = result, backend
+        self.inputs = {'pubs': [(qc,) for qc in pubs]}
 
     def job_id(self):
         return 'job-123'
@@ -997,6 +1040,8 @@ class _FakeRuntime:
         self.jobs_sent = jobs_sent = []                  # circuits in each job, in order
         self.pubs_sent = pubs_sent = []                  # the circuits themselves
         self.options_sent = options_sent = []            # (dynamical decoupling, twirling) of each job
+        self.job = None                                  # the last one
+        runtime = self
 
         class Service:
             def backends(self):
@@ -1019,8 +1064,8 @@ class _FakeRuntime:
                 jobs_sent.append(len(pubs))
                 pubs_sent.append(list(pubs))
                 options_sent.append((vars(self.options.dynamical_decoupling), vars(self.options.twirling)))
-                job = _FakeJob(SamplerV2(seed=7).run(pubs, shots=shots).result(), self.mode)
-                jobs[job.job_id()] = job
+                job = _FakeJob(SamplerV2(seed=7).run(pubs, shots=shots).result(), self.mode, pubs)
+                jobs[job.job_id()] = runtime.job = job
                 return job
 
         self.QiskitRuntimeService = Service
@@ -1049,6 +1094,8 @@ class TestIBMHardware(unittest.TestCase):
         self.assertIn('theta=  1.5708', feed(t, 'QPU JOB job-123'))
         self.assertIn('SWEEP var start end', feed(t, 'QPU fake_five SWEEP theta 0'))
         self.assertIn('1 to 300 steps', feed(t, 'QPU fake_five SWEEP theta 0 1 301'))
+        feed(t, 'MITIGATE READOUT ON')                               # its two circuits count against the 300
+        self.assertIn('1 to 298 steps', feed(t, 'QPU fake_five SWEEP theta 0 1 299'))
 
     def test_qpu_layout_options_and_readout_calibration_in_the_job(self):
         t = term(2, seed=1)
@@ -1069,6 +1116,35 @@ class TestIBMHardware(unittest.TestCase):
         out = feed(t, '10 RY theta, 0', 'QPU fake_five SHOTS 200 SWEEP theta 0 PI 2')
         self.assertEqual(self.runtime.jobs_sent[-1], 4)
         self.assertIn('readout-mitigated with the calibrations sent in the job', out)
+
+    def test_calibration_measures_the_qubits_the_results_are_read_from(self):
+        """Routing moves a program's qubits, so the calibration follows its
+        measurements, for every point of a sweep and in any session."""
+        t = term(3, seed=1)
+        feed(t, 'LAYOUT 0, 2, 4', 'MITIGATE READOUT ON', '10 RY theta, 0', '20 CX 0, 1', '30 CX 1, 2', '40 CX 0, 2',
+             '50 MEASURE 2, 0, 1')
+        out = feed(t, 'QPU fake_five SHOTS 200 SWEEP theta 0 PI 2')
+        self.assertIn('readout-mitigated', out)
+        circuits = self.runtime.pubs_sent[-1]
+        read = [measured_qubits(qc) for qc in circuits[:2]]
+        self.assertEqual([qc.cregs[-1].name for qc in circuits[2:]], ['calib0', 'calib1'])
+        for qc in circuits[2:]:
+            wires = [qc.find_bit(inst.qubits[0]).index for inst in qc.data if inst.operation.name == 'measure']
+            self.assertLessEqual({q for each in read for q in each}, set(wires))
+        self.assertEqual(t.last_counts, {'110': 200})                # bits 0, 1, 2 are qubits 2, 0, 1
+        u = term(3, seed=1)                                          # a session that did not send the job
+        out = feed(u, 'QPU JOB job-123')
+        self.assertIn('2 points of 200 shots', out)
+        self.assertIn('readout-mitigated', out)
+        self.assertEqual((u.last_counts, set(u.last_mitigated)), (t.last_counts, {'110'}))
+
+    def test_a_collected_job_says_when_it_cannot_be_corrected(self):
+        t = term(1, seed=1)
+        feed(t, 'MITIGATE READOUT ON', '10 RY theta, 0', '20 MEASURE', 'QPU fake_five SHOTS 100 SWEEP theta 0 PI 2')
+        self.runtime.job.inputs = {}
+        out = feed(term(1), 'QPU JOB job-123')
+        self.assertIn('readout not corrected', out)
+        self.assertIn('2 points of 100 shots', out)
 
     def test_qpu_lists_runs_and_collects(self):
         t = term(2, seed=1)
@@ -1101,6 +1177,69 @@ class TestIBMHardware(unittest.TestCase):
         self.assertIsNone(t._device_target)
         feed(t, 'DEVICE IBM fake_five', 'DEVICE linear 2')            # an offline model replaces it
         self.assertIsNone(t._device_target)
+
+    def test_delays_keep_the_devices_clock(self):
+        # A device whose controls keep an alignment waits in multiples of it.
+        target = self.runtime.QiskitRuntimeService().backend('fake_five').target
+        target.acquire_alignment = target.pulse_alignment = 16
+        t = term(1, seed=1, shots=100)
+        out = feed(t, '10 H 0', '20 DELAY 0, T', '30 H 0', '40 MEASURE', 'QPU fake_five SHOTS 50 SWEEP T 0 7.3 4')
+        self.assertNotIn('?', out)
+        waits = [inst.operation.duration for qc in self.runtime.pubs_sent[-1] for inst in qc.data
+                 if inst.operation.name == 'delay']
+        self.assertEqual([w % 16 for w in waits], [0, 0, 0])
+        for wait, us in zip(waits, (7.3 / 3, 14.6 / 3, 7.3)):
+            self.assertAlmostEqual(wait * target.dt * 1e6, us, delta=16 * target.dt * 1e6)
+        out = feed(t, 'DEVICE IBM fake_five', 'LET T = 1.234', 'RUN', '15 MEAS 0 -> b', '20 IF b THEN DELAY 0, T', 'RUN')
+        self.assertNotIn('?', out)
+
+    def test_a_run_carries_the_noise_of_the_qubits_it_uses(self):
+        t = term(1, seed=1, shots=100)
+        feed(t, 'DEVICE IBM fake_five', 'LAYOUT 3', '10 H 0', '20 MEASURE', 'RUN')
+        given = t._circuit_cache[1].options.noise_model
+        self.assertEqual(set(given._local_quantum_errors['sx']), {(3,)})
+        self.assertEqual(set(given._local_readout_errors), {(3,)})
+        self.assertEqual(len(t.noise.model._local_quantum_errors['sx']), 5)
+        feed(t, 'LAYOUT 1', 'RUN')
+        self.assertEqual(set(t._circuit_cache[1].options.noise_model._local_quantum_errors['sx']), {(1,)})
+
+    def test_a_live_run_takes_the_errors_of_the_native_gates(self):
+        # The device runs CZ as its CX between one-qubit gates, so CZ has CX's error.
+        from qiskit_aer.noise import NoiseModel, depolarizing_error
+        program = ['10 X 0', '20 FOR k = 1 TO 5: CZ 0, 1: BARRIER: NEXT', '40 MEASURE 0, 1']
+        want = 0.9 ** 5 + (1 - 0.9 ** 5) / 4
+        for live in ([], ['30 MEAS 2 -> m', '31 PRINT m;']):
+            t = term(3, seed=4, shots=1500)
+            feed(t, 'DEVICE IBM fake_five', 'LAYOUT 4, 2, 0')
+            t.noise.model = NoiseModel()
+            for pair in ([4, 2], [2, 4]):
+                t.noise.model.add_quantum_error(depolarizing_error(0.1, 2), 'cx', pair)
+            out = feed(t, *program, *live, 'RUN')
+            self.assertEqual('method=live' in out, bool(live))
+            self.assertAlmostEqual(t.last_counts['01'] / 1500, want, delta=0.045, msg=f'live {bool(live)}')
+
+    def test_native_gates_follow_the_devices_couplers(self):
+        from qiskit.providers.fake_provider import GenericBackendV2
+        from qiskit.quantum_info import Operator
+        noise = simulator.LiveNoise(None, target=GenericBackendV2(3, coupling_map=[[1, 0], [1, 2]], seed=1).target)
+        for name, params, qubits in (('cz', (), [0, 1]), ('swap', (), [1, 0]), ('h', (), [2]), ('crx', (0.7,), [2, 1]),
+                                     ('ccx', (), [0, 1, 2])):
+            whole, gate = QuantumCircuit(3), QuantumCircuit(3)
+            getattr(gate, name)(*params, *qubits)
+            for own, matrix, on in noise.native(name, params, qubits):
+                self.assertIn(own, ('rz', 'sx', 'x', 'cx'))
+                self.assertIn(tuple(on), {(0,), (1,), (2,), (1, 0), (1, 2), (0, 2), (2, 0)})
+                whole.unitary(matrix, on)
+            self.assertTrue(Operator(whole).equiv(Operator(gate)), name)
+            self.assertEqual(noise.uncoupled, {(0, 2)} if name == 'ccx' else set())
+        self.assertIsNone(noise.native('cx', (), [1, 0]))
+        self.assertIsNone(simulator.LiveNoise(None).native('h', (), [0]))      # no IBM device
+        t = term(3, seed=1, shots=20)
+        backend = self.runtime.QiskitRuntimeService().backend('fake_five')
+        backend._real = GenericBackendV2(5, coupling_map=[[0, 1], [1, 2], [2, 3], [3, 4]], seed=1)
+        backend.target = backend._real.target
+        out = feed(t, 'DEVICE IBM fake_five', '10 CZ 0, 2', '20 MEAS 1 -> m', '30 PRINT m;', '40 MEASURE', 'RUN')
+        self.assertIn('no coupler for 0-2', out)
 
     def test_delay_decoheres_only_under_a_device_model(self):
         t = term(1, seed=1, shots=2000)

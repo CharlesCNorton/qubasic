@@ -12,7 +12,7 @@
     result['errors']        # the ?... lines, if any
 
 `source` is a .qb-style text (numbered program lines plus commands such as
-QUBITS, NOISE or DEF) or, when no line is numbered, QBASIC source whose lines
+QUBITS, NOISE or DEF) or, when no line is numbered, BASIC source whose lines
 are numbered as LOAD numbers a .bas file. The result is the terminal's
 `result()` (counts, variables, the statevector of a small register, method,
 depth, gate count) plus the program's output.
@@ -33,6 +33,8 @@ import sys
 from typing import Any, Iterable
 
 _RE_NUMBERED = re.compile(r'\s*\d+\s')
+# A ?... line reports an error; INPUT's own prompt is "? ", or "?? " for more values.
+_RE_ERROR = re.compile(r'\s*\?[^\s?]')
 
 
 class CaptureIO:
@@ -73,8 +75,8 @@ class Session:
                  seed: int | None = None, method: str | None = None,
                  precision: str | None = None, noise: str | None = None,
                  inputs: Iterable[str] = (), agent: bool = True) -> None:
-        from qubasic_core.terminal import QBasicTerminal
-        self.terminal = QBasicTerminal()
+        from qubasic_core.terminal import QubasicTerminal
+        self.terminal = QubasicTerminal()
         self.terminal.agent_mode = agent
         self.io = CaptureIO(inputs)
         self.terminal.io = self.io
@@ -88,7 +90,7 @@ class Session:
     def execute(self, source: str, *, basic: bool = False) -> str:
         """Process the lines of `source` as typed at the prompt (numbered lines
         enter the program, the rest run as commands) and return what they
-        printed. basic=True numbers QBASIC source first, as LOAD numbers a
+        printed. basic=True numbers BASIC source first, as LOAD numbers a
         .bas file."""
         from qubasic_core.editing import ProgramMgmtMixin, number_source
         lines = source.splitlines()
@@ -115,8 +117,7 @@ class Session:
         given) and `errors` (its ?... lines) added."""
         out = self.terminal.result()
         out['output'] = output
-        out['errors'] = [line.strip() for line in output.splitlines()
-                         if line.lstrip().startswith('?')]
+        out['errors'] = [line.strip() for line in output.splitlines() if _RE_ERROR.match(line)]
         return out
 
     @property
@@ -138,7 +139,8 @@ class Session:
 def run(source: str, *, basic: bool | None = None, **settings: Any) -> dict[str, Any]:
     """Load `source`, RUN it and return the result: counts, num_qubits, shots,
     bit_order, variables, statevector (8 qubits or fewer), method (and engine
-    for a live run), depth, gates, output and errors. A source with no numbered line is QBASIC source
+    for a live run), depth, gates, output and errors. A source with no
+    numbered line is numbered first, as LOAD numbers a .bas file
     (basic=None decides so; True or False forces it). Settings are Session's
     (qubits, shots, seed, method, precision, noise, inputs, agent)."""
     if basic is None:

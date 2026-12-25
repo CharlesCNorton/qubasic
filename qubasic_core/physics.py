@@ -240,7 +240,7 @@ class DynamicsMixin(SimulationHost):
         channels = getattr(self, '_channels', {})
         if name not in channels:
             raise ValueError(f"unknown CHANNEL '{name}' (define one with CHANNEL {name} = ...)")
-        qubits = [self._resolve_qubit(q) for q in m.group(2).replace(',', ' ').split()]
+        qubits = self._qubit_list(m.group(2), run_vars)
         from qiskit.quantum_info import Kraus
         # Shots sample the channel as quantum trajectories; a run with no
         # MEASURE keeps the mixed state for DENSITY.
@@ -342,6 +342,8 @@ class DynamicsMixin(SimulationHost):
             return
         try:
             import scipy.sparse as sp
+
+            from qubasic_core.simtools import is_mixed
             hname = parts[0].upper()
             if hname in ('NONE', '0', ''):
                 H = sp.csr_matrix((dim, dim), dtype=complex)
@@ -365,8 +367,11 @@ class DynamicsMixin(SimulationHost):
                     raise ValueError(f"qubit {q} out of range (0-{n - 1})")
                 jumps.append((np.sqrt(rate) * _JUMP_OPS[opname], q))
             # Initial density matrix from the current statevector, else |0...0>.
-            if self.last_sv is not None and np.asarray(self.last_sv).size == dim:
-                psi: np.ndarray = np.ascontiguousarray(self.last_sv).ravel().astype(complex)
+            state = self._active_state
+            if state is not None and is_mixed(state) and len(state) == dim:
+                rho = np.array(state, dtype=complex)
+            elif state is not None and np.asarray(state).size == dim:
+                psi: np.ndarray = np.ascontiguousarray(state).ravel().astype(complex)
                 psi = psi / (np.linalg.norm(psi) or 1.0)
                 rho = np.outer(psi, psi.conj())
             else:
@@ -1004,7 +1009,7 @@ _P1 = {
 
 
 class PauliPropMixin(SimulationHost):
-    """Sparse Pauli-dynamics observable estimator for QBasicTerminal."""
+    """Sparse Pauli-dynamics observable estimator for the terminal."""
 
     @staticmethod
     def _local_pauli_matrix(chars: Sequence[str]) -> np.ndarray:
@@ -1140,7 +1145,7 @@ class QuditState:
 
 
 class QuditMixin(SimulationHost):
-    """A d-level (qudit) statevector engine for QBasicTerminal."""
+    """A d-level (qudit) statevector engine for the terminal."""
 
     def _init_qudits(self) -> None:
         self.qudit = QuditState()
@@ -1311,7 +1316,7 @@ class BosonState:
 
 
 class BosonicMixin(SimulationHost):
-    """Continuous-variable Fock-space engine for QBasicTerminal."""
+    """Continuous-variable Fock-space engine for the terminal."""
 
     def _init_bosonic(self) -> None:
         self.bosons = BosonState()

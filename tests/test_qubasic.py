@@ -22,7 +22,7 @@ from qubasic_core.cli import run_script
 from qubasic_core.locc import LOCCEngine
 from qubasic_core.parser import GATE_ALIASES, GATE_TABLE
 from qubasic_core.simtools import _apply_gate_np, _measure_np, _np_gate_matrix, _sample_np
-from qubasic_core.terminal import QBasicTerminal
+from qubasic_core.terminal import QubasicTerminal
 
 
 def ptm_rows(text):
@@ -53,7 +53,7 @@ class TestExpressions(unittest.TestCase):
     arrays, errors, matrix parsing."""
 
     def setUp(self):
-        self.t = QBasicTerminal()
+        self.t = QubasicTerminal()
 
     def test_arithmetic(self):
         for expr, expected in [
@@ -102,7 +102,8 @@ class TestExpressions(unittest.TestCase):
             ('x > 0', {'x': 5}, True), ('x > 0', {'x': -1}, False),
             ('1 AND 1 AND 1', {}, True), ('1 AND 0 AND 1', {}, False),
             ('0 OR 0 OR 1', {}, True),
-            ('NOT 0', {}, True), ('NOT 1', {}, False),
+            ('NOT 0', {}, True), ('NOT 1', {}, False), ('NOT -1', {}, False), ('NOT 5', {}, False),
+            ('NOT (3 = 3)', {}, False),
             ('3 >= 3', {}, True), ('3 <= 3', {}, True), ('3 > 3', {}, False),
         ]:
             with self.subTest(expr=expr, vars_=vars_):
@@ -138,7 +139,7 @@ class TestSecurity(unittest.TestCase):
     traversal prevention, absolute-path rejection on I/O commands."""
 
     def setUp(self):
-        self.t = QBasicTerminal()
+        self.t = QubasicTerminal()
 
     def test_blocked_expressions(self):
         for expr in [
@@ -192,7 +193,7 @@ class TestGates(unittest.TestCase):
     """Gate matrices, dispatch, registry, custom gates, CTRL validation."""
 
     def setUp(self):
-        self.t = QBasicTerminal()
+        self.t = QubasicTerminal()
 
     def _is_unitary(self, m):
         return np.allclose(m @ m.conj().T, np.eye(m.shape[0]))
@@ -255,7 +256,7 @@ class TestGates(unittest.TestCase):
 
     def test_dispatch_all_gates(self):
         """_apply_gate puts every gate of the table into a circuit as the matrix
-        _np_gate_matrix gives, qubit order and global phase aside."""
+        _np_gate_matrix gives, whose first qubit is the highest bit of its index."""
         from qiskit import QuantumCircuit
         from qiskit.quantum_info import Operator
         for gate, (n_params, n_qubits) in GATE_TABLE.items():
@@ -266,8 +267,7 @@ class TestGates(unittest.TestCase):
                 qc = QuantumCircuit(n_qubits)
                 self.t._apply_gate(qc, gate, params, list(range(n_qubits)))
                 want = Operator(_np_gate_matrix(gate, tuple(params)))
-                got = Operator(qc)
-                self.assertTrue(got.equiv(want) or got.reverse_qargs().equiv(want))
+                self.assertTrue(Operator(qc).reverse_qargs().equiv(want))
 
     def test_custom_gates(self):
         from qiskit import QuantumCircuit
@@ -278,7 +278,7 @@ class TestGates(unittest.TestCase):
         self.assertEqual(qc.size(), 1)
         # Leak check
         self.t._custom_gates['LEAK'] = m
-        self.assertIsNone(QBasicTerminal()._gate_info('LEAK'))
+        self.assertIsNone(QubasicTerminal()._gate_info('LEAK'))
         # Non-unitary rejected
         self.t.num_qubits = 1
         self.t.program = {10: 'UNITARY BAD = [[1,0],[0,0]]', 20: 'MEASURE'}
@@ -286,7 +286,7 @@ class TestGates(unittest.TestCase):
         self.assertIn('not unitary', out)
         self.assertNotIn('BAD', self.t._custom_gates)
         # Valid custom gate in program (sqrt(X) applied twice = X)
-        t2 = QBasicTerminal()
+        t2 = QubasicTerminal()
         t2.num_qubits = 1; t2.shots = 100
         t2.program = {
             10: 'UNITARY SQX = [[0.5+0.5j, 0.5-0.5j], [0.5-0.5j, 0.5+0.5j]]',
@@ -300,7 +300,8 @@ class TestGates(unittest.TestCase):
         capture(self.t.cmd_locc, '4 4')
         self.t.program = {10: '@A CTRL SWAP 0, 1', 20: 'MEASURE'}
         _, out = capture(self.t.cmd_run)
-        self.assertIn('CTRL SWAP needs 0 parameter(s), 1 control and 2 target qubit(s); got 2 argument(s)', out)
+        self.assertIn('CTRL SWAP needs 0 parameter(s), 1 or more controls and 2 target qubit(s); got 2 argument(s)',
+                      out)
 
 
 # ---------------------------------------------------------------------------
@@ -350,7 +351,7 @@ class TestCommands(unittest.TestCase):
     """REPL commands and variable substitution."""
 
     def setUp(self):
-        self.t = QBasicTerminal()
+        self.t = QubasicTerminal()
 
     def test_qubit_and_shot_setup(self):
         _, out = capture(self.t.cmd_qubits, '8')
@@ -436,7 +437,7 @@ class TestCommands(unittest.TestCase):
             self.assertEqual(self.t.sim_device, 'GPU')
 
     def test_variables_in_gate_operands(self):
-        t = QBasicTerminal(); t.num_qubits = 3
+        t = QubasicTerminal(); t.num_qubits = 3
         t.variables.update({'angle': 0.5, 'qubit': 2})
         t.process('10 RX angle, qubit', track_undo=False)
         capture(t.cmd_run)
@@ -454,7 +455,7 @@ class TestExecution(unittest.TestCase):
     each statement, FOR-loop floats, RENUM targets."""
 
     def setUp(self):
-        self.t = QBasicTerminal()
+        self.t = QubasicTerminal()
 
     def test_bell_state(self):
         self.t.num_qubits = 2; self.t.shots = 1000; self.t._seed = 3
@@ -478,59 +479,59 @@ class TestExecution(unittest.TestCase):
 
     def test_loops(self):
         # FOR/NEXT
-        t = QBasicTerminal(); t.num_qubits = 4
+        t = QubasicTerminal(); t.num_qubits = 4
         t.program = {10: 'FOR I = 0 TO 3', 20: 'H I', 30: 'NEXT I', 40: 'MEASURE'}
         capture(t.cmd_run)
         self.assertGreater(len(t.last_counts), 1)
         # WHILE/WEND
-        t2 = QBasicTerminal(); t2.num_qubits = 3
+        t2 = QubasicTerminal(); t2.num_qubits = 3
         t2.program = {10: 'LET n = 0', 20: 'WHILE n < 3', 30: 'H n',
                       40: 'LET n = n + 1', 50: 'WEND', 60: 'MEASURE'}
         capture(t2.cmd_run)
         self.assertIsNotNone(t2.last_counts)
         # Float STEP
-        t3 = QBasicTerminal(); t3.num_qubits = 1; t3.variables['count'] = 0
+        t3 = QubasicTerminal(); t3.num_qubits = 1; t3.variables['count'] = 0
         t3.program = {10: 'LET count = 0', 20: 'FOR theta = 0 TO 1 STEP 0.5',
                       30: 'LET count = count + 1', 40: 'NEXT theta', 50: 'MEASURE'}
         capture(t3.cmd_run)
         self.assertEqual(t3.variables['count'], 3)
         # Integer step
-        t4 = QBasicTerminal(); t4.num_qubits = 4
+        t4 = QubasicTerminal(); t4.num_qubits = 4
         t4.program = {10: 'FOR I = 0 TO 3', 20: 'H I', 30: 'NEXT I', 40: 'MEASURE'}
         capture(t4.cmd_run)
         self.assertIsNotNone(t4.last_counts)
         # Loop limit
-        t5 = QBasicTerminal(); t5.num_qubits = 1; t5._max_iterations = 100
+        t5 = QubasicTerminal(); t5.num_qubits = 1; t5._max_iterations = 100
         t5.program = {10: 'GOTO 10'}
         _, out = capture(t5.cmd_run)
         self.assertIn('LOOP LIMIT', out)
 
     def test_branching(self):
         # IF/THEN/ELSE
-        t = QBasicTerminal(); t.num_qubits = 2; t.variables['flag'] = 1
+        t = QubasicTerminal(); t.num_qubits = 2; t.variables['flag'] = 1
         t.program = {10: 'IF flag == 1 THEN H 0 ELSE X 0', 20: 'MEASURE'}
         capture(t.cmd_run)
         self.assertIsNotNone(t.last_counts)
         # GOTO
-        t2 = QBasicTerminal(); t2.num_qubits = 1
+        t2 = QubasicTerminal(); t2.num_qubits = 1
         t2.program = {10: 'GOTO 30', 20: 'X 0', 30: 'H 0', 40: 'MEASURE'}
         capture(t2.cmd_run)
         self.assertGreater(len(t2.last_counts), 1)
         # GOSUB/RETURN
-        t3 = QBasicTerminal(); t3.num_qubits = 2
+        t3 = QubasicTerminal(); t3.num_qubits = 2
         t3.program = {10: 'GOSUB 100', 20: 'MEASURE', 30: 'END',
                       100: 'H 0', 110: 'CX 0,1', 120: 'RETURN'}
         capture(t3.cmd_run)
         for s in t3.last_counts:
             self.assertIn(s, ['00', '11'])
         # END stops
-        t4 = QBasicTerminal(); t4.num_qubits = 1
+        t4 = QubasicTerminal(); t4.num_qubits = 1
         t4.program = {10: 'H 0', 20: 'END', 30: 'X 0'}
         capture(t4.cmd_run)
         self.assertIsNone(t4.last_counts)
 
     def test_colon_subroutine_register(self):
-        t = QBasicTerminal(); t.num_qubits = 2
+        t = QubasicTerminal(); t.num_qubits = 2
         t.program = {10: 'H 0 : CX 0,1', 20: 'MEASURE'}
         capture(t.cmd_run)
         for s in t.last_counts:
@@ -542,28 +543,28 @@ class TestExecution(unittest.TestCase):
         for s in t.last_counts:
             self.assertIn(s, ['00', '11'])
         # Register notation
-        t2 = QBasicTerminal(); t2.num_qubits = 4
+        t2 = QubasicTerminal(); t2.num_qubits = 4
         capture(t2.cmd_reg, 'data 2'); capture(t2.cmd_reg, 'anc 2')
         t2.program = {10: 'H data[0]', 20: 'CX data[0],anc[0]', 30: 'MEASURE'}
         capture(t2.cmd_run)
         self.assertIsNotNone(t2.last_counts)
 
     def test_print_and_dim(self):
-        t = QBasicTerminal(); t.num_qubits = 1
+        t = QubasicTerminal(); t.num_qubits = 1
         t.program = {10: 'PRINT "hello"', 20: 'H 0'}
         _, out = capture(t.cmd_run)
         self.assertIn('hello', out)
-        t2 = QBasicTerminal(); t2.num_qubits = 1
+        t2 = QubasicTerminal(); t2.num_qubits = 1
         t2.program = {10: 'DIM vals(3)', 20: 'LET vals(0) = PI', 30: 'H 0'}
         capture(t2.cmd_run)
         self.assertAlmostEqual(t2.arrays['vals'][0], math.pi)
 
     def test_statements_run_once(self):
-        t = QBasicTerminal(); t.num_qubits = 1; t.variables['counter'] = 0
+        t = QubasicTerminal(); t.num_qubits = 1; t.variables['counter'] = 0
         t.program = {10: 'LET counter = counter + 1', 20: 'H 0', 30: 'MEASURE'}
         capture(t.cmd_run)
         self.assertEqual(t.variables['counter'], 1)
-        t2 = QBasicTerminal(); t2.num_qubits = 1; t2.variables['x'] = 10
+        t2 = QubasicTerminal(); t2.num_qubits = 1; t2.variables['x'] = 10
         t2.program = {10: 'LET x = x * 2', 20: 'H 0', 30: 'MEASURE'}
         capture(t2.cmd_run)
         self.assertEqual(t2.variables['x'], 20)
@@ -591,7 +592,7 @@ class TestExecution(unittest.TestCase):
         self.assertEqual(rv2['I'], 1)
 
     def test_colon_splitter(self):
-        sp = QBasicTerminal._split_colon_stmts
+        sp = QubasicTerminal._split_colon_stmts
         for input_, expected in [
             ('H 0 : CX 0,1', ['H 0', 'CX 0,1']),
             ('@A H 0 : X 1 : CX 0,1', ['@A H 0', '@A X 1', '@A CX 0,1']),
@@ -625,7 +626,7 @@ class TestDisplay(unittest.TestCase):
     """Display formatting, display values, banner."""
 
     def setUp(self):
-        self.t = QBasicTerminal()
+        self.t = QubasicTerminal()
         self.t.num_qubits = 2
         self.t.program = {10: 'H 0', 20: 'CX 0,1', 30: 'MEASURE'}
         capture(self.t.cmd_run)
@@ -651,12 +652,12 @@ class TestDisplay(unittest.TestCase):
 
     def test_display_values(self):
         # |+> amplitudes
-        t2 = QBasicTerminal(); t2.num_qubits = 1
+        t2 = QubasicTerminal(); t2.num_qubits = 1
         t2.program = {10: 'H 0', 20: 'MEASURE'}; capture(t2.cmd_run)
         _, out = capture(t2.cmd_state)
         self.assertIn('0.5000', out); self.assertIn('+0.7071', out)
         # deterministic hist
-        t3 = QBasicTerminal(); t3.num_qubits = 1
+        t3 = QubasicTerminal(); t3.num_qubits = 1
         t3.program = {10: 'X 0', 20: 'MEASURE'}; capture(t3.cmd_run)
         _, out = capture(t3.cmd_hist)
         self.assertIn('100.0%', out)
@@ -664,17 +665,17 @@ class TestDisplay(unittest.TestCase):
         _, out = capture(t2.cmd_probs)
         self.assertIn('50.00%', out)
         # entropy: product vs bell
-        t4 = QBasicTerminal(); t4.num_qubits = 2
+        t4 = QubasicTerminal(); t4.num_qubits = 2
         t4.program = {10: 'X 0', 20: 'MEASURE'}; capture(t4.cmd_run)
         _, out = capture(t4.cmd_entropy, '0')
         self.assertIn('0.000000', out); self.assertIn('separable', out)
-        t5 = QBasicTerminal(); t5.num_qubits = 2
+        t5 = QubasicTerminal(); t5.num_qubits = 2
         t5.program = {10: 'H 0', 20: 'CX 0,1', 30: 'MEASURE'}; capture(t5.cmd_run)
         _, out = capture(t5.cmd_entropy, '0')
         self.assertIn('1.000000', out); self.assertIn('entangled', out)
 
     def test_banner(self):
-        _, out = capture(QBasicTerminal().print_banner)
+        _, out = capture(QubasicTerminal().print_banner)
         self.assertIn('Quantum BASIC', out); self.assertIn('qubits', out)
 
 
@@ -686,7 +687,7 @@ class TestLOCC(unittest.TestCase):
     split independence, Born rule, CTRL in LOCC, per-line error, demos."""
 
     def setUp(self):
-        self.t = QBasicTerminal()
+        self.t = QubasicTerminal()
 
     def test_2party_engine(self):
         eng = LOCCEngine([3, 3])
@@ -880,7 +881,7 @@ class TestLOCC(unittest.TestCase):
         _, out = capture(self.t.cmd_demo, 'LOCC-TELEPORT')
         self.assertIn('LOCC Teleportation', out)
         self.assertIsNotNone(self.t.last_counts)
-        t2 = QBasicTerminal()
+        t2 = QubasicTerminal()
         _, out = capture(t2.cmd_demo, 'LOCC-COORD')
         self.assertIn('Classical Coordination', out)
         self.assertIsNotNone(t2.last_counts)
@@ -894,7 +895,7 @@ class TestFileIO(unittest.TestCase):
     run_script, DEF BEGIN."""
 
     def setUp(self):
-        self.t = QBasicTerminal()
+        self.t = QubasicTerminal()
 
     def test_save_load(self):
         self.t.num_qubits = 3; self.t.shots = 512
@@ -902,7 +903,7 @@ class TestFileIO(unittest.TestCase):
         path = '_test_save_load_roundtrip.qb'
         try:
             capture(self.t.cmd_save, path)
-            t2 = QBasicTerminal(); capture(t2.cmd_load, path)
+            t2 = QubasicTerminal(); capture(t2.cmd_load, path)
             self.assertEqual(t2.num_qubits, 3)
             self.assertEqual(t2.shots, 512)
             self.assertEqual(len(t2.program), 3)
@@ -914,7 +915,7 @@ class TestFileIO(unittest.TestCase):
         with open(path2, 'w') as f:
             f.write("QUBITS 2\n10 H 0\n")
         try:
-            t3 = QBasicTerminal()
+            t3 = QubasicTerminal()
             _, out = capture(t3.cmd_load, path2)
             self.assertNotIn('READY', out); self.assertIn('LOADED', out)
         finally:
@@ -929,7 +930,7 @@ class TestFileIO(unittest.TestCase):
             with open(path, 'w') as f:
                 f.write(f"10 H 0\n{cmd}\n20 X 0\n")
             try:
-                _, out = capture(QBasicTerminal().cmd_include, path)
+                _, out = capture(QubasicTerminal().cmd_include, path)
                 self.assertIn('BLOCKED', out, f"{cmd} should be blocked")
             finally:
                 os.unlink(path)
@@ -960,7 +961,7 @@ class TestFileIO(unittest.TestCase):
         with open(path, 'w') as f:
             f.write(f"10 H 0\nINCLUDE {path}\n")
         try:
-            _, out = capture(QBasicTerminal().cmd_include, path)
+            _, out = capture(QubasicTerminal().cmd_include, path)
             self.assertTrue('DEPTH LIMIT' in out or 'INCLUDE CYCLE' in out)
         finally:
             os.unlink(path)
@@ -970,7 +971,7 @@ class TestFileIO(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix='.qb', delete=False, mode='w') as f:
             f.write("QUBITS 2\nSHOTS 512\n10 H 0\n20 CX 0,1\n30 MEASURE\n"); path = f.name
         try:
-            t2 = QBasicTerminal(); capture(run_script, path, t2)
+            t2 = QubasicTerminal(); capture(run_script, path, t2)
             self.assertEqual(t2.num_qubits, 2); self.assertEqual(t2.shots, 512)
             self.assertIn(10, t2.program)
         finally:
@@ -979,7 +980,7 @@ class TestFileIO(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix='.qb', delete=False, mode='w') as f:
             f.write("DEF BEGIN BELL\nH 0\nCX 0,1\nDEF END\n10 BELL\n"); path = f.name
         try:
-            t3 = QBasicTerminal(); capture(run_script, path, t3)
+            t3 = QubasicTerminal(); capture(run_script, path, t3)
             self.assertIn('BELL', t3.subroutines)
             self.assertEqual(len(t3.subroutines['BELL']['body']), 2)
         finally:
@@ -988,7 +989,7 @@ class TestFileIO(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix='.qb', delete=False, mode='w') as f:
             f.write("# Comment\nQUBITS 3\n10 H 0\n"); path = f.name
         try:
-            t4 = QBasicTerminal(); capture(run_script, path, t4)
+            t4 = QubasicTerminal(); capture(run_script, path, t4)
             self.assertEqual(t4.num_qubits, 3)
         finally:
             os.unlink(path)
@@ -999,7 +1000,7 @@ class TestFileIO(unittest.TestCase):
             f.write("QUBITS 2\nDEF BEGIN ROT(angle, q)\nRX angle, q\nRZ angle, q\n"
                     "DEF END\n10 ROT PI/4, 0\n20 MEASURE\n"); path = f.name
         try:
-            t2 = QBasicTerminal(); capture(run_script, path, t2)
+            t2 = QubasicTerminal(); capture(run_script, path, t2)
             self.assertEqual(t2.subroutines['ROT']['params'], ['angle', 'q'])
             self.assertIsNotNone(t2.last_counts)
         finally:
@@ -1008,7 +1009,7 @@ class TestFileIO(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix='.qb', delete=False, mode='w') as f:
             f.write("DEF BEGIN H\nX 0\nDEF END\n"); path = f.name
         try:
-            _, out = capture(run_script, path, QBasicTerminal())
+            _, out = capture(run_script, path, QubasicTerminal())
             self.assertIn('CANNOT REDEFINE', out)
         finally:
             os.unlink(path)
@@ -1021,7 +1022,7 @@ class TestDemos(unittest.TestCase):
     """Demo circuits run and produce correct results."""
 
     def _run(self, name):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         _, out = capture(t.cmd_demo, name)
         return t, out
 
@@ -1053,7 +1054,7 @@ class TestDemos(unittest.TestCase):
         self.assertGreaterEqual(len(t.last_counts), 6)
 
     def test_demo_list(self):
-        _, out = capture(QBasicTerminal().cmd_demo, 'LIST')
+        _, out = capture(QubasicTerminal().cmd_demo, 'LIST')
         self.assertIn('BELL', out); self.assertIn('LOCC-TELEPORT', out)
 
 
@@ -1064,7 +1065,7 @@ class TestMeasurement(unittest.TestCase):
     """Basis measurement, MEAS, SYNDROME, RESET."""
 
     def setUp(self):
-        self.t = QBasicTerminal()
+        self.t = QubasicTerminal()
 
     def test_basis_measurements(self):
         """MEASURE_X/Y/Z rotate into the basis and measure into m<basis>_<q>: |+>
@@ -1074,7 +1075,7 @@ class TestMeasurement(unittest.TestCase):
                                        ('MEASURE_Z', 'mz_0', 'X 0', {'1'}),
                                        ('MEASURE_Y', 'my_0', 'H 0', {'0', '1'})):
             with self.subTest(basis=basis):
-                t = QBasicTerminal(); t.num_qubits = 1; t.shots = 200; t._seed = 3
+                t = QubasicTerminal(); t.num_qubits = 1; t.shots = 200; t._seed = 3
                 t.program = {10: prep, 20: f'{basis} 0', 30: 'MEASURE'}
                 capture(t.cmd_run)
                 self.assertEqual(set(t.last_counts), want)
@@ -1084,18 +1085,18 @@ class TestMeasurement(unittest.TestCase):
 
     def test_meas(self):
         # MEAS is a real mid-circuit measurement in standard mode (dynamic circuit).
-        t = QBasicTerminal(); t.num_qubits = 2
+        t = QubasicTerminal(); t.num_qubits = 2
         t.program = {10: 'X 0', 20: 'MEAS 0 -> result', 30: 'MEASURE'}
         capture(t.cmd_run)
         self.assertIsNotNone(t.last_counts)
         self.assertEqual(max(t.last_counts, key=t.last_counts.get), '01')
         # Feedforward: measure-and-correct always lands in |0>.
-        t3 = QBasicTerminal(); t3.num_qubits = 1; t3.shots = 200
+        t3 = QubasicTerminal(); t3.num_qubits = 1; t3.shots = 200
         t3.program = {10: 'H 0', 20: 'MEAS 0 -> c', 30: 'IF c THEN X 0', 40: 'MEASURE'}
         capture(t3.cmd_run)
         self.assertEqual(set(t3.last_counts), {'0'})
         # MEAS still works in LOCC mode
-        t2 = QBasicTerminal()
+        t2 = QubasicTerminal()
         capture(t2.cmd_locc, '2 2')
         t2.program = {10: '@A H 0', 20: 'SEND A 0 -> result', 30: 'MEASURE'}
         capture(t2.cmd_run)
@@ -1108,14 +1109,14 @@ class TestMeasurement(unittest.TestCase):
                                  (['X 0'], 'ZZ', 1),                # |01> has odd Z parity
                                  (['H 0', 'H 1'], 'XX', 0)):        # |++> is a +1 eigenstate of XX
             with self.subTest(pauli=pauli, prep=prep):
-                t = QBasicTerminal(); t.num_qubits = 3; t.shots = 40; t._seed = 3
+                t = QubasicTerminal(); t.num_qubits = 3; t.shots = 40; t._seed = 3
                 lines = prep + [f'SYNDROME {pauli} 0 1 -> s0', 'PRINT s0', 'MEASURE']
                 t.program = {10 * (i + 1): ln for i, ln in enumerate(lines)}
                 _, out = capture(t.cmd_run)
                 self.assertEqual(out.split('RAN ')[0].split(), [str(bit)])
                 self.assertEqual(t.variables['s0'], bit)
                 self.assertTrue(all(key[0] == '0' for key in t.last_counts))     # ancilla reset
-        t2 = QBasicTerminal(); t2.num_qubits = 4
+        t2 = QubasicTerminal(); t2.num_qubits = 4
         t2.program = {10: 'SYNDROME ZZZ 0 1 -> s', 20: 'MEASURE'}
         _, out = capture(t2.cmd_run)
         self.assertIn('Pauli string length (3) must match qubit count (2)', out)
@@ -1127,11 +1128,11 @@ class TestMeasurement(unittest.TestCase):
             ({10: 'X 0', 20: 'RESET 0', 30: 'RESET 0', 40: 'MEASURE'}, '0'),
         ]:
             with self.subTest(prog=prog):
-                t = QBasicTerminal(); t.num_qubits = 1; t.shots = 100
+                t = QubasicTerminal(); t.num_qubits = 1; t.shots = 100
                 t.program = prog; capture(t.cmd_run)
                 self.assertEqual(t.last_counts.get(expected_state, 0), 100)
         # preserves other qubits
-        t2 = QBasicTerminal(); t2.num_qubits = 2; t2.shots = 100
+        t2 = QubasicTerminal(); t2.num_qubits = 2; t2.shots = 100
         t2.program = {10: 'X 1', 20: 'H 0', 30: 'RESET 0', 40: 'MEASURE'}
         capture(t2.cmd_run)
         self.assertEqual(t2.last_counts.get('10', 0), 100)
@@ -1145,7 +1146,7 @@ class TestMisc(unittest.TestCase):
     sweep, benchmark, step mode, entropy comma, debug."""
 
     def setUp(self):
-        self.t = QBasicTerminal()
+        self.t = QubasicTerminal()
 
     def test_edge_cases(self):
         _, out = capture(self.t.cmd_run)
@@ -1156,12 +1157,12 @@ class TestMisc(unittest.TestCase):
         _, out = capture(self.t.dispatch, 'FOOBAR 0')
         self.assertIn('UNKNOWN', out)
         # nested for, negative step (keep 4 qubits throughout)
-        t4 = QBasicTerminal(); t4.num_qubits = 4
+        t4 = QubasicTerminal(); t4.num_qubits = 4
         t4.program = {10: 'FOR I = 0 TO 1', 20: 'FOR J = 2 TO 3',
                       30: 'CX I, J', 40: 'NEXT J', 50: 'NEXT I', 60: 'MEASURE'}
         capture(t4.cmd_run)
         self.assertIsNotNone(t4.last_counts)
-        t4b = QBasicTerminal(); t4b.num_qubits = 4
+        t4b = QubasicTerminal(); t4b.num_qubits = 4
         t4b.program = {10: 'FOR I = 3 TO 0 STEP -1', 20: 'H I',
                        30: 'NEXT I', 40: 'MEASURE'}
         capture(t4b.cmd_run)
@@ -1170,31 +1171,31 @@ class TestMisc(unittest.TestCase):
         capture(t4b.run_immediate, 'H 0')
         self.assertIsNotNone(t4b.last_sv)
         # CTRL
-        t3 = QBasicTerminal(); t3.num_qubits = 3
+        t3 = QubasicTerminal(); t3.num_qubits = 3
         t3.program = {10: 'X 0', 20: 'CTRL H 0, 1', 30: 'MEASURE'}
         capture(t3.cmd_run)
         self.assertIsNotNone(t3.last_counts)
         # INV
-        t1 = QBasicTerminal(); t1.num_qubits = 1
+        t1 = QubasicTerminal(); t1.num_qubits = 1
         t1.program = {10: 'H 0', 20: 'INV H 0', 30: 'MEASURE'}
         capture(t1.cmd_run)
         self.assertEqual(t1.last_counts.get('0', 0), t1.shots)
         # BARRIER
-        t2 = QBasicTerminal(); t2.num_qubits = 2
+        t2 = QubasicTerminal(); t2.num_qubits = 2
         t2.program = {10: 'H 0', 20: 'BARRIER', 30: 'CX 0,1', 40: 'MEASURE'}
         capture(t2.cmd_run)
         self.assertIsNotNone(t2.last_counts)
         # comments
-        tc = QBasicTerminal(); tc.num_qubits = 1
+        tc = QubasicTerminal(); tc.num_qubits = 1
         tc.program = {10: "REM comment", 20: 'H 0', 30: 'MEASURE'}
         capture(tc.cmd_run)
         self.assertIsNotNone(tc.last_counts)
-        tc2 = QBasicTerminal(); tc2.num_qubits = 1
+        tc2 = QubasicTerminal(); tc2.num_qubits = 1
         tc2.program = {10: "' comment", 20: 'X 0', 30: 'MEASURE'}
         capture(tc2.cmd_run)
         self.assertEqual(tc2.last_counts.get('1', 0), tc2.shots)
         # 20-qubit
-        t20 = QBasicTerminal(); t20.num_qubits = 20; t20.shots = 10; t20.program = {}
+        t20 = QubasicTerminal(); t20.num_qubits = 20; t20.shots = 10; t20.program = {}
         ln = 10
         for i in range(20):
             t20.program[ln] = f'H {i}'; ln += 10
@@ -1219,7 +1220,7 @@ class TestMisc(unittest.TestCase):
         capture(self.t.cmd_noise, 'OFF')
         self.assertIsNone(self.t.noise.model)
         # heavy depolarizing adds errors (1 qubit)
-        t1 = QBasicTerminal(); t1.num_qubits = 1; t1.shots = 1000
+        t1 = QubasicTerminal(); t1.num_qubits = 1; t1.shots = 1000
         t1.program = {10: 'X 0', 20: 'MEASURE'}
         capture(t1.cmd_run)
         self.assertEqual(t1.last_counts.get('1', 0), 1000)
@@ -1231,7 +1232,7 @@ class TestMisc(unittest.TestCase):
         t1.shots = 100; capture(t1.cmd_run)
         self.assertEqual(t1.last_counts.get('1', 0), 100)
         # 3-qubit gate
-        t3 = QBasicTerminal(); t3.num_qubits = 3; t3.shots = 1000
+        t3 = QubasicTerminal(); t3.num_qubits = 3; t3.shots = 1000
         t3.program = {10: 'X 0', 20: 'X 1', 30: 'CCX 0,1,2', 40: 'MEASURE'}
         capture(t3.cmd_run)
         self.assertEqual(t3.last_counts.get('111', 0), 1000)
@@ -1280,17 +1281,17 @@ class TestMisc(unittest.TestCase):
             capture(self.t.cmd_def, 'BEGIN BELL')
         self.assertIn('BELL', self.t.subroutines)
         self.assertEqual(len(self.t.subroutines['BELL']['body']), 2)
-        t2 = QBasicTerminal()
+        t2 = QubasicTerminal()
         with unittest.mock.patch('builtins.input', side_effect=['RX angle, q', 'RZ angle, q', 'END']):
             capture(t2.cmd_def, 'BEGIN ROT(angle, q)')
         self.assertEqual(t2.subroutines['ROT']['params'], ['angle', 'q'])
-        t3 = QBasicTerminal()
+        t3 = QubasicTerminal()
         with unittest.mock.patch('builtins.input', side_effect=KeyboardInterrupt):
             capture(t3.cmd_def, 'BEGIN FOO')
         self.assertNotIn('FOO', t3.subroutines)
 
     def test_subroutine_recursion(self):
-        t = QBasicTerminal(); t.num_qubits = 2
+        t = QubasicTerminal(); t.num_qubits = 2
         capture(t.cmd_def, 'LOOP = LOOP')
         t.program = {10: 'LOOP', 20: 'MEASURE'}
         _, out = capture(t.cmd_run)
@@ -1298,14 +1299,14 @@ class TestMisc(unittest.TestCase):
         self.assertIsNone(t.last_counts)
 
     def test_loop_without_do(self):
-        t = QBasicTerminal(); t.num_qubits = 1
+        t = QubasicTerminal(); t.num_qubits = 1
         t.program = {10: 'LOOP', 20: 'END'}
         _, out = capture(t.cmd_run)
         self.assertIn('LINE 10: LOOP without DO', out)
 
     def test_step_mode(self):
         import unittest.mock
-        t = QBasicTerminal(); t.num_qubits = 2; t.program = {10: 'H 0', 20: 'CX 0,1'}
+        t = QubasicTerminal(); t.num_qubits = 2; t.program = {10: 'H 0', 20: 'CX 0,1'}
         with unittest.mock.patch('builtins.input', side_effect=['', '', 'Q']):
             _, out = capture(t.cmd_step)
         self.assertIn('STEP MODE', out)
@@ -1313,23 +1314,37 @@ class TestMisc(unittest.TestCase):
         after_cx = out.index('+0.707|00\u27e9 +0.707|11\u27e9')
         self.assertLess(after_h, after_cx)
         self.assertIn('DONE', out)
-        _, out = capture(QBasicTerminal().cmd_step)
+        _, out = capture(QubasicTerminal().cmd_step)
         self.assertIn('NOTHING', out)
 
     def test_entropy_comma(self):
         """ENTROPY a, b takes a partition: a Bell pair on 0, 1 is pure, so it has
         no entanglement with qubit 2."""
-        t = QBasicTerminal(); t.num_qubits = 3
+        t = QubasicTerminal(); t.num_qubits = 3
         t.program = {10: 'H 0', 20: 'CX 0,1', 30: 'MEASURE'}
         capture(t.cmd_run)
         _, out = capture(t.cmd_entropy, '0, 1')
         self.assertIn('S(A) = 0.000000 bits', out)
         self.assertIn('Partition A: qubits [0, 1]', out)
 
+    def test_every_exported_name_is_there(self):
+        import qubasic_core
+        from qubasic_core import engine, terminal
+        for name in qubasic_core.__all__:
+            with self.subTest(name=name):
+                self.assertTrue(hasattr(qubasic_core, name))
+        # Code written against the classes' earlier names finds the same classes.
+        for module, kinds in ((terminal, ('Terminal',)), (engine, ('Error', 'SyntaxError', 'RuntimeError', 'BuildError',
+                                                                   'RangeError', 'IOError', 'UndefinedError'))):
+            for kind in kinds:
+                with self.subTest(kind=kind):
+                    self.assertIs(getattr(module, 'QBasic' + kind), getattr(module, 'Qubasic' + kind))
+                    self.assertIs(getattr(qubasic_core, 'QBasic' + kind), getattr(qubasic_core, 'Qubasic' + kind))
+
     def test_package_exports_and_dynamic_meas(self):
         import qubasic_core
-        self.assertTrue(hasattr(qubasic_core, 'QBasicTerminal'))
-        t = QBasicTerminal(); t.num_qubits = 2
+        self.assertTrue(hasattr(qubasic_core, 'QubasicTerminal'))
+        t = QubasicTerminal(); t.num_qubits = 2
         t.program = {10: 'X 0', 20: 'MEAS 0 -> r', 30: 'MEASURE'}
         capture(t.cmd_run)
         self.assertIsNotNone(t.last_counts)  # MEAS is a dynamic measurement, not an error
@@ -1348,7 +1363,7 @@ class TestAdditionalCoverage(unittest.TestCase):
     fallback, multi-line IF."""
 
     def setUp(self):
-        self.t = QBasicTerminal()
+        self.t = QubasicTerminal()
 
     def test_wait_timeout(self):
         # WAIT with a condition that never matches should print TIMEOUT
@@ -1460,7 +1475,7 @@ class TestAdditionalCoverage(unittest.TestCase):
 
     def test_multi_line_if(self):
         # Single-line IF/THEN/ELSE verifying the correct branch executes
-        t = QBasicTerminal(); t.num_qubits = 1; t.shots = 100
+        t = QubasicTerminal(); t.num_qubits = 1; t.shots = 100
         t.variables['flag'] = 1
         t.program = {
             10: 'IF flag == 1 THEN X 0 ELSE H 0',
@@ -1470,7 +1485,7 @@ class TestAdditionalCoverage(unittest.TestCase):
         # flag is 1, so X 0 should execute -> deterministic |1>
         self.assertEqual(t.last_counts.get('1', 0), 100)
         # Test the ELSE branch
-        t2 = QBasicTerminal(); t2.num_qubits = 1; t2.shots = 100
+        t2 = QubasicTerminal(); t2.num_qubits = 1; t2.shots = 100
         t2.variables['flag'] = 0
         t2.program = {
             10: 'IF flag == 1 THEN X 0 ELSE H 0',
@@ -1480,7 +1495,7 @@ class TestAdditionalCoverage(unittest.TestCase):
         # flag is 0, so H 0 should execute -> superposition
         self.assertGreater(len(t2.last_counts), 1)
         # Multi-line block using IF/GOTO pattern
-        t3 = QBasicTerminal(); t3.num_qubits = 1; t3.shots = 100
+        t3 = QubasicTerminal(); t3.num_qubits = 1; t3.shots = 100
         t3.variables['flag'] = 0
         t3.program = {
             10: 'IF flag == 0 THEN GOTO 30',
@@ -1492,7 +1507,7 @@ class TestAdditionalCoverage(unittest.TestCase):
         # flag is 0 -> skip X 0 -> H 0 -> superposition
         self.assertGreater(len(t3.last_counts), 1)
         # ELSE/END IF as program markers (no-op during execution)
-        t4 = QBasicTerminal(); t4.num_qubits = 1; t4.shots = 100
+        t4 = QubasicTerminal(); t4.num_qubits = 1; t4.shots = 100
         t4.program = {
             10: 'IF 1 == 1 THEN X 0',
             20: 'ELSE',
@@ -1519,7 +1534,7 @@ class TestPrintAndCompounds(unittest.TestCase):
         """LOCC: colon-compound @REG lines apply every gate (explicit and inherited)."""
         for line in ('@A H 0 : @A CX 0,1 : @A CX 0,2',   # explicit @A per clause
                      '@A H 0 : CX 0,1 : CX 0,2'):         # @A inherited
-            t = QBasicTerminal()
+            t = QubasicTerminal()
             t.locc = LOCCEngine([3], joint=True)
             t.locc_mode = True
             t.shots = 1
@@ -1532,7 +1547,7 @@ class TestPrintAndCompounds(unittest.TestCase):
 
     def test_save_expect_preserved_across_rerun(self):
         """SAVE_EXPECT keeps prior values on re-run instead of zeroing them."""
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.num_qubits = 2
         t.shots = 64
         t.process('10 H 0', track_undo=False)
@@ -1550,14 +1565,14 @@ class TestPrintAndCompounds(unittest.TestCase):
 
     def test_print_multi_item_separators(self):
         """PRINT concatenates ';' items and tab-aligns ',' items."""
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.num_qubits = 1
         t.variables['S'] = 2.8284271247
         t.process('10 PRINT "S ="; S', track_undo=False)
         _, out = capture(t.cmd_run)
         self.assertIn('S = 2.8284', out)
 
-        t2 = QBasicTerminal()
+        t2 = QubasicTerminal()
         t2.num_qubits = 1
         t2.process('10 PRINT "a", "b"', track_undo=False)
         _, out2 = capture(t2.cmd_run)
@@ -1566,7 +1581,7 @@ class TestPrintAndCompounds(unittest.TestCase):
 
     def test_print_does_not_substitute_inside_quotes(self):
         """A variable name inside a quoted PRINT literal is emitted verbatim."""
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.num_qubits = 1
         t.variables['S'] = 99.0
         t.process('10 PRINT "value of S here"', track_undo=False)
@@ -1577,13 +1592,13 @@ class TestPrintAndCompounds(unittest.TestCase):
 
     def test_print_preserves_commas_in_quotes_and_calls(self):
         """Top-level split skips commas inside quotes and inside call parens."""
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         t.num_qubits = 1
         t.process('10 PRINT "x,y,z"', track_undo=False)
         _, out = capture(t.cmd_run)
         self.assertIn('x,y,z', out)
 
-        t2 = QBasicTerminal()
+        t2 = QubasicTerminal()
         t2.num_qubits = 1
         t2.process('10 LET name$ = "hello"', track_undo=False)
         t2.process('20 PRINT LEFT$(name$, 3)', track_undo=False)
@@ -1599,19 +1614,19 @@ class TestAlgorithmPrimitives(unittest.TestCase):
         return sum(int(bs[nq - 1 - q]) << (q - lo) for q in range(lo, hi + 1))
 
     def test_qft_roundtrip(self):
-        t = QBasicTerminal(); t.num_qubits = 3
+        t = QubasicTerminal(); t.num_qubits = 3
         for ln in ['10 X 0', '20 H 1', '30 QFT 0-2', '40 IQFT 0-2']:
             t.process(ln, track_undo=False)
         capture(t.cmd_run)
         sv = np.ascontiguousarray(t.last_sv).ravel()
-        ref = QBasicTerminal(); ref.num_qubits = 3
+        ref = QubasicTerminal(); ref.num_qubits = 3
         for ln in ['10 X 0', '20 H 1']:
             ref.process(ln, track_undo=False)
         capture(ref.cmd_run)
         self.assertTrue(np.allclose(sv, np.ascontiguousarray(ref.last_sv).ravel(), atol=1e-9))
 
     def test_grover_diffuse(self):
-        t = QBasicTerminal(); t.num_qubits = 3; t.shots = 2000; t._seed = 1
+        t = QubasicTerminal(); t.num_qubits = 3; t.shots = 2000; t._seed = 1
         for line in ['10 H 0', '20 H 1', '30 H 2']:    # uniform superposition
             t.process(line, track_undo=False)
         body = ['X 1', 'MCZ 0,1,2', 'X 1', 'DIFFUSE 0-2']
@@ -1627,7 +1642,7 @@ class TestAlgorithmPrimitives(unittest.TestCase):
 
     def test_mcx_truth_table(self):
         def out(bits):
-            t = QBasicTerminal(); t.num_qubits = 4; t._seed = 1
+            t = QubasicTerminal(); t.num_qubits = 4; t._seed = 1
             for i, b in enumerate(bits):
                 if b:
                     t.process(f'{10 + i} X {i}', track_undo=False)
@@ -1640,7 +1655,7 @@ class TestAlgorithmPrimitives(unittest.TestCase):
 
     def test_qadd_and_qaddc(self):
         def qaddc(s, k, n=3):
-            t = QBasicTerminal(); t.num_qubits = n; t.shots = 200; t._seed = 1
+            t = QubasicTerminal(); t.num_qubits = n; t.shots = 200; t._seed = 1
             for b in range(n):
                 if (s >> b) & 1:
                     t.process(f'{10 + b} X {b}', track_undo=False)
@@ -1652,7 +1667,7 @@ class TestAlgorithmPrimitives(unittest.TestCase):
             self.assertEqual(qaddc(s, k), (s + k) % 8)
 
         def qadd(a, b):
-            t = QBasicTerminal(); t.num_qubits = 6; t.shots = 200; t._seed = 1
+            t = QubasicTerminal(); t.num_qubits = 6; t.shots = 200; t._seed = 1
             for bit in range(3):
                 if (a >> bit) & 1:
                     t.process(f'{10 + bit} X {bit}', track_undo=False)
@@ -1666,7 +1681,7 @@ class TestAlgorithmPrimitives(unittest.TestCase):
             self.assertEqual(qadd(a, b), (a + b) % 8)
 
     def test_qpe(self):
-        t = QBasicTerminal(); t.num_qubits = 5; t.shots = 200; t._seed = 1
+        t = QubasicTerminal(); t.num_qubits = 5; t.shots = 200; t._seed = 1
         t.process('UNITARY UPH = [[1,0],[0,1j]]', track_undo=False)  # phase 0.25 on |1>
         for ln in ['10 X 4', '20 QPE 0-3 4 UPH', '30 MEASURE']:
             t.process(ln, track_undo=False)
@@ -1679,7 +1694,7 @@ class TestNewCommands(unittest.TestCase):
     """FIDELITY, MINIMIZE, dynamic feedforward IF, device coupling."""
 
     def test_fidelity(self):
-        t = QBasicTerminal(); t.num_qubits = 2
+        t = QubasicTerminal(); t.num_qubits = 2
         for ln in ['10 H 0', '20 CX 0,1']:
             t.process(ln, track_undo=False)
         capture(t.cmd_run)
@@ -1689,7 +1704,7 @@ class TestNewCommands(unittest.TestCase):
         self.assertIn('0.500000', out2)
 
     def test_minimize_vqe(self):
-        t = QBasicTerminal(); t.num_qubits = 1
+        t = QubasicTerminal(); t.num_qubits = 1
         t.process('10 RY theta, 0', track_undo=False)
         t.process('20 SAVE_EXPECT Z 0 -> cost', track_undo=False)
         t.variables['theta'] = 0.4
@@ -1699,14 +1714,14 @@ class TestNewCommands(unittest.TestCase):
 
     def test_dynamic_feedforward(self):
         # Measure-and-correct: always lands in |0> via if_test feedforward.
-        t = QBasicTerminal(); t.num_qubits = 1; t.shots = 200; t._seed = 2
+        t = QubasicTerminal(); t.num_qubits = 1; t.shots = 200; t._seed = 2
         for ln in ['10 H 0', '20 MEAS 0 -> c', '30 IF c THEN X 0', '40 MEASURE']:
             t.process(ln, track_undo=False)
         capture(t.cmd_run)
         self.assertEqual(set(t.last_counts), {'0'})
 
     def test_coupling_routes(self):
-        t = QBasicTerminal(); t.num_qubits = 4; t.shots = 500; t._seed = 1
+        t = QubasicTerminal(); t.num_qubits = 4; t.shots = 500; t._seed = 1
         for ln in ['10 H 0', '20 CX 0,1', '30 CX 0,2', '40 CX 0,3', '50 MEASURE']:
             t.process(ln, track_undo=False)
         capture(t.cmd_coupling, 'linear')
@@ -1721,14 +1736,14 @@ class TestCharacterization(unittest.TestCase):
 
     def test_partial_measurement(self):
         # GHZ measured on a subset gives correlated subset counts.
-        t = QBasicTerminal(); t.num_qubits = 3; t.shots = 1000; t._seed = 1
+        t = QubasicTerminal(); t.num_qubits = 3; t.shots = 1000; t._seed = 1
         for ln in ['10 H 0', '20 CX 0,1', '30 CX 0,2', '40 MEASURE 0,2']:
             t.process(ln, track_undo=False)
         capture(t.cmd_run)
         self.assertTrue(all(len(k) == 2 for k in t.last_counts))   # two-bit keys
         self.assertEqual(set(t.last_counts), {'00', '11'})         # correlated
         # single-qubit subset gives one-bit keys
-        t2 = QBasicTerminal(); t2.num_qubits = 3; t2.shots = 1000; t2._seed = 1
+        t2 = QubasicTerminal(); t2.num_qubits = 3; t2.shots = 1000; t2._seed = 1
         for ln in ['10 H 0', '20 CX 0,1', '30 MEASURE 1']:
             t2.process(ln, track_undo=False)
         capture(t2.cmd_run)
@@ -1740,7 +1755,7 @@ class TestCharacterization(unittest.TestCase):
         for gate, want in (('X 0', [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, -1, 0], [0, 0, 0, -1]]),
                            ('H 0', [[1, 0, 0, 0], [0, 0, 0, 1], [0, 0, -1, 0], [0, 1, 0, 0]])):
             with self.subTest(gate=gate):
-                t = QBasicTerminal(); t.num_qubits = 1
+                t = QubasicTerminal(); t.num_qubits = 1
                 t.process(f'10 {gate}', track_undo=False)
                 _, out = capture(t.cmd_ptomography)
                 self.assertIn('Trace-preserving: True', out)
@@ -1748,7 +1763,7 @@ class TestCharacterization(unittest.TestCase):
 
     def test_randomized_benchmarking(self):
         # Noiseless single-qubit RB: perfect recovery, f = 1, error per Clifford = 0.
-        t = QBasicTerminal(); t.num_qubits = 1; t.shots = 400; t._seed = 3
+        t = QubasicTerminal(); t.num_qubits = 1; t.shots = 400; t._seed = 3
         capture(t.cmd_rb, '4 3')
         self.assertAlmostEqual(t.variables['_RB_F'], 1.0, places=6)
         self.assertAlmostEqual(t.variables['_RB_EPC'], 0.0, places=6)
@@ -1767,7 +1782,7 @@ class TestDynamics(unittest.TestCase):
         return U @ psi0
 
     def test_evolve_exact_single_term(self):
-        t = QBasicTerminal(); t.num_qubits = 1
+        t = QubasicTerminal(); t.num_qubits = 1
         t.cmd_hamiltonian('H = X 0')
         t.process('10 EVOLVE H, 0.5', track_undo=False)
         capture(t.cmd_run)
@@ -1776,7 +1791,7 @@ class TestDynamics(unittest.TestCase):
         self.assertAlmostEqual(abs(np.vdot(ref, sv)) ** 2, 1.0, places=8)
 
     def test_evolve_trotter_noncommuting(self):
-        t = QBasicTerminal(); t.num_qubits = 1
+        t = QubasicTerminal(); t.num_qubits = 1
         t.cmd_hamiltonian('H = 1.0 X 0 + 1.0 Z 0')
         t.process('10 EVOLVE H, 0.8, 300', track_undo=False)
         capture(t.cmd_run)
@@ -1786,7 +1801,7 @@ class TestDynamics(unittest.TestCase):
 
     def test_builders_unitary(self):
         for spec in ('ISING 1.0 0.5', 'HEISENBERG 1.0', 'HUBBARD 1.0 2.0', 'RYDBERG 1.0 0.5 8.0'):
-            t = QBasicTerminal(); t.num_qubits = 4
+            t = QubasicTerminal(); t.num_qubits = 4
             t.cmd_hamiltonian(f'H = {spec}')
             t.process('10 H 0', track_undo=False)
             t.process('20 EVOLVE H, 0.4, 10', track_undo=False)
@@ -1796,7 +1811,7 @@ class TestDynamics(unittest.TestCase):
 
     def test_lindblad_decay(self):
         # |1> under sigma-minus at rate 1, t=1 -> excited population e^-1.
-        t = QBasicTerminal(); t.num_qubits = 1
+        t = QubasicTerminal(); t.num_qubits = 1
         t.process('10 X 0', track_undo=False)
         capture(t.cmd_run)
         capture(t.cmd_lindblad, 'NONE, 1.0, 300, 1.0 SM 0')
@@ -1804,7 +1819,7 @@ class TestDynamics(unittest.TestCase):
 
     def test_custom_kraus_channel(self):
         import math
-        t = QBasicTerminal(); t.num_qubits = 1; t.shots = 4000; t._seed = 1
+        t = QubasicTerminal(); t.num_qubits = 1; t.shots = 4000; t._seed = 1
         t.cmd_channel(f'AD = [[1,0],[0,{math.sqrt(0.9)}]] ; [[0,{math.sqrt(0.1)}],[0,0]]')
         for ln in ['10 X 0', '20 APPLYCHANNEL AD 0', '30 MEASURE']:
             t.process(ln, track_undo=False)
@@ -1817,7 +1832,7 @@ class TestQEC(unittest.TestCase):
     """Stabilizer codes, optimal decoding, logical error rates, thresholds."""
 
     def test_codes_valid(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         from qubasic_core.qec import _anticommute
         for name in ('REP', 'STEANE', 'SHOR'):
             c = t._qec_code(name)
@@ -1828,7 +1843,7 @@ class TestQEC(unittest.TestCase):
     def test_decoder_corrects_weight_one(self):
         # A distance-3 code's optimal decoder must correct every weight-1 error.
         from qubasic_core.qec import _anticommute, _pmul
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         for name in ('REP', 'STEANE', 'SHOR'):
             c = t._qec_code(name)
             dec = t._qec_decoder(c)
@@ -1842,7 +1857,7 @@ class TestQEC(unittest.TestCase):
                                      f"{name}: weight-1 error {err} not corrected")
 
     def test_logical_error_rate_and_threshold(self):
-        t = QBasicTerminal(); t._seed = 1
+        t = QubasicTerminal(); t._seed = 1
         rng = np.random.default_rng(1)
         c3 = t._qec_code('REP', 3)
         c5 = t._qec_code('REP', 5)
@@ -1857,19 +1872,19 @@ class TestFrontier(unittest.TestCase):
     """Benchmarking, advanced algorithms, Pauli propagation, qudits, bosonic."""
 
     def test_pauli_propagation(self):
-        t = QBasicTerminal(); t.num_qubits = 1
+        t = QubasicTerminal(); t.num_qubits = 1
         t.process('10 X 0', track_undo=False)
         capture(t.cmd_run)
         capture(t.cmd_pauliprop, 'Z 0')
         self.assertAlmostEqual(t.variables['_PAULIPROP'], -1.0, places=6)
-        t2 = QBasicTerminal(); t2.num_qubits = 1
+        t2 = QubasicTerminal(); t2.num_qubits = 1
         t2.process('10 RY 0.5, 0', track_undo=False)
         capture(t2.cmd_run)
         capture(t2.cmd_pauliprop, 'Z 0')
         self.assertAlmostEqual(t2.variables['_PAULIPROP'], math.cos(0.5), places=6)
 
     def test_entanglement_measures(self):
-        t = QBasicTerminal(); t.num_qubits = 2
+        t = QubasicTerminal(); t.num_qubits = 2
         for ln in ['10 H 0', '20 CX 0,1']:
             t.process(ln, track_undo=False)
         capture(t.cmd_run)
@@ -1879,52 +1894,52 @@ class TestFrontier(unittest.TestCase):
         self.assertAlmostEqual(t.variables['_NEGATIVITY'], 0.5, places=5)
 
     def test_xeb_ideal(self):
-        t = QBasicTerminal(); t.num_qubits = 3; t.shots = 1000; t._seed = 1
+        t = QubasicTerminal(); t.num_qubits = 3; t.shots = 1000; t._seed = 1
         capture(t.cmd_xeb, '3 6 8')
         self.assertGreater(t.variables['_XEB'], 0.6)   # ideal ~ 1
 
     def test_iqpe_and_ampest(self):
-        t = QBasicTerminal(); t.num_qubits = 1; t._seed = 1
+        t = QubasicTerminal(); t.num_qubits = 1; t._seed = 1
         t.process('UNITARY UP = [[1,0],[0,-0.7071067811865476+0.7071067811865476j]]', track_undo=False)
         t.process('10 X 0', track_undo=False)
         capture(t.cmd_iqpe, '4 0 UP')
         self.assertAlmostEqual(t.variables['_IQPE'], 0.375, places=6)
-        t2 = QBasicTerminal(); t2.num_qubits = 2; t2.shots = 3000; t2._seed = 1
+        t2 = QubasicTerminal(); t2.num_qubits = 2; t2.shots = 3000; t2._seed = 1
         capture(t2.cmd_ampest, '5 0')
         self.assertAlmostEqual(t2.variables['_AMPEST'], 0.5, delta=0.08)
 
     def test_shor_factors_15(self):
-        t = QBasicTerminal(); t.shots = 3000; t._seed = 2
+        t = QubasicTerminal(); t.shots = 3000; t._seed = 2
         capture(t.cmd_shor, '15 7')
         self.assertIn(t.variables.get('_SHOR_FACTOR'), (3, 5))
 
     def test_hhl(self):
-        t = QBasicTerminal(); t.num_qubits = 2; t._seed = 1
+        t = QubasicTerminal(); t.num_qubits = 2; t._seed = 1
         capture(t.cmd_hhl, '1 0 0 2 1 1')
         self.assertGreater(t.variables['_HHL_FIDELITY'], 0.99)
 
     def test_qudits(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         capture(t.cmd_qudit, '3'); capture(t.cmd_qf, '0')
         self.assertTrue(np.allclose(np.abs(t.qudit.sv) ** 2, 1 / 3, atol=1e-9))
-        t2 = QBasicTerminal()
+        t2 = QubasicTerminal()
         capture(t2.cmd_qudit, '3')
         for _ in range(3):
             capture(t2.cmd_qx, '0')
         self.assertAlmostEqual(abs(t2.qudit.sv[0]), 1.0, places=9)
-        t3 = QBasicTerminal()
+        t3 = QubasicTerminal()
         capture(t3.cmd_qudit, '3 2'); capture(t3.cmd_qf, '0'); capture(t3.cmd_qsum, '0 1')
         nz = sorted(i for i, a in enumerate(t3.qudit.sv) if abs(a) > 1e-9)
         self.assertEqual(nz, [0, 4, 8])   # |00>, |11>, |22>
 
     def test_bosonic(self):
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         capture(t.cmd_bosonic, '1 25'); capture(t.cmd_displace, '0 1')
         diag = t._mode_rdm_diag(0)
         nbar = float(np.sum(np.arange(25) * diag))
         self.assertAlmostEqual(nbar, 1.0, places=3)          # <n> = |alpha|^2
         self.assertAlmostEqual(diag[0], math.exp(-1), places=3)  # Poisson P(0)
-        t2 = QBasicTerminal()
+        t2 = QubasicTerminal()
         capture(t2.cmd_bosonic, '1 25'); capture(t2.cmd_cat, '0 2')
         cat = t2._mode_rdm_diag(0)
         self.assertLess(sum(cat[k] for k in range(1, 25, 2)), 1e-6)  # even photons only
@@ -1935,7 +1950,7 @@ class TestQECExtras(unittest.TestCase):
 
     def test_surface_code_valid_and_distance(self):
         from qubasic_core.qec import _anticommute, _pmul
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         c = t._qec_code('SURFACE', 3)
         self.assertEqual(c['n'], 9)
         self.assertTrue(all(not _anticommute(a, b) for a in c['stab'] for b in c['stab']))
@@ -1952,7 +1967,7 @@ class TestQECExtras(unittest.TestCase):
 
     def test_matching_decoder(self):
         from qubasic_core.qec import _anticommute, _pmul
-        t = QBasicTerminal()
+        t = QubasicTerminal()
         # Corrects all weight-1 errors on repetition and surface (matching codes).
         for name, d in [('REP', 5), ('SURFACE', 3)]:
             c = t._qec_code(name, d)
@@ -1969,7 +1984,7 @@ class TestQECExtras(unittest.TestCase):
         self.assertLess(abs(lk - uf), 0.02)
 
     def test_magic_state_distillation(self):
-        t = QBasicTerminal(); t._seed = 1
+        t = QubasicTerminal(); t._seed = 1
         capture(t.cmd_distill, '0.02 200000')
         p_out = t.variables['_DISTILL_POUT']
         self.assertLess(p_out, 0.02)                 # below input
@@ -1978,7 +1993,7 @@ class TestQECExtras(unittest.TestCase):
     def test_lattice_surgery(self):
         # Z_A Z_B of |0>|0> is +1 and of |0>|1> is -1 in every shot, and the
         # split readout agrees with the merge outcome.
-        t = QBasicTerminal(); t._seed = 1
+        t = QubasicTerminal(); t._seed = 1
         capture(t.cmd_lattice, '0 0 SHOTS 60')
         self.assertEqual(t.variables['_LATTICE_PLUS'], 1.0)
         self.assertEqual(t.variables['_LATTICE_AGREE'], 1.0)
@@ -1991,19 +2006,19 @@ class TestResources(unittest.TestCase):
     """Fault-tolerant resource estimation, device models, optimization, crosstalk."""
 
     def test_resource_estimation(self):
-        t = QBasicTerminal(); t.num_qubits = 10
+        t = QubasicTerminal(); t.num_qubits = 10
         t.process('10 H 0', track_undo=False)
         capture(t.cmd_resources, '1e-12 0.001')
         self.assertEqual(t.variables['_FT_DISTANCE'] % 2, 1)   # odd distance
         self.assertGreater(t.variables['_FT_DISTANCE'], 1)
 
     def test_device_and_optimize(self):
-        t = QBasicTerminal(); t.num_qubits = 3; t.shots = 500; t._seed = 1
+        t = QubasicTerminal(); t.num_qubits = 3; t.shots = 500; t._seed = 1
         capture(t.cmd_device, 'linear 3')
         self.assertIsNotNone(t.noise.model)
         self.assertIsNotNone(t._coupling_map)
         # OPTIMIZE collapses redundant gates.
-        t2 = QBasicTerminal(); t2.num_qubits = 1
+        t2 = QubasicTerminal(); t2.num_qubits = 1
         t2.process('10 H 0', track_undo=False); t2.process('20 H 0', track_undo=False)
         capture(t2.cmd_optimize, '3')
         self.assertLessEqual(t2.variables['_OPT_DEPTH'], 1)
@@ -2016,7 +2031,7 @@ class TestResources(unittest.TestCase):
                 '80 MEASURE']
         counts = {}
         for noise in ('', 'crosstalk 0.1'):
-            t = QBasicTerminal(); t.num_qubits = 2; t.shots = 1000; t._seed = 1
+            t = QubasicTerminal(); t.num_qubits = 2; t.shots = 1000; t._seed = 1
             if noise:
                 _, out = capture(t.cmd_noise, noise)
                 self.assertIn('NOISE crosstalk (correlated ZZ after 2-qubit gates) p=0.1', out)
@@ -2035,7 +2050,7 @@ class TestExpressionsAndStrings(unittest.TestCase):
     context, string-variable assignment, and PRINT surfacing errors."""
 
     def setUp(self):
-        self.t = QBasicTerminal()
+        self.t = QubasicTerminal()
         self.t.num_qubits = 1
 
     def test_math_functions_case_insensitive(self):
@@ -2067,10 +2082,10 @@ class TestExpressionsAndStrings(unittest.TestCase):
         self.assertFalse(self.t._eval_condition('3 > 5 AND 5 > 1', {}))
         self.assertTrue(self.t._eval_condition('1 > 5 OR 5 > 1', {}))
         self.assertTrue(self.t._eval_condition('NOT 0', {}))
-        self.assertFalse(self.t._eval_condition('NOT 1', {}))
+        self.assertFalse(self.t._eval_condition('NOT 1 = 1', {}))       # NOT binds below the comparison
 
     def test_string_assignment_program_mode(self):
-        t = QBasicTerminal(); t.num_qubits = 1
+        t = QubasicTerminal(); t.num_qubits = 1
         t.program = {10: 'LET s$ = "foo" + "bar"',
                      20: 'LET t$ = LEFT$("hello", 3)',
                      30: 'LET u$ = MID$("hello", 2)'}
@@ -2103,7 +2118,7 @@ class TestConventions(unittest.TestCase):
     MEAS/MEASURE disambiguation, reserved constants, STATUS, bit-order labels."""
 
     def setUp(self):
-        self.t = QBasicTerminal()
+        self.t = QubasicTerminal()
         self.t.num_qubits = 2
 
     def test_int_floors_and_fix_truncates(self):
@@ -2121,7 +2136,7 @@ class TestConventions(unittest.TestCase):
         self.assertNotIsInstance(parse_stmt('x == 5'), LetStmt)
 
     def test_implicit_let_runs(self):
-        t = QBasicTerminal(); t.num_qubits = 1
+        t = QubasicTerminal(); t.num_qubits = 1
         t.program = {10: 'x = 5', 20: 's$ = "ok"', 30: 'y = x + 1'}
         capture(t.cmd_run)
         self.assertEqual(t.variables['x'], 5.0)
@@ -2135,15 +2150,16 @@ class TestConventions(unittest.TestCase):
         # ...while MEASURE is a different statement and is left untouched here.
         self.assertFalse(self.t._try_exec_meas('MEASURE 0', None, {}))
 
-    def test_reserved_constants_not_assignable(self):
-        for name in ('E', 'e', 'PI', 'pi', 'TAU', 'SQRT2'):
+    def test_only_a_const_is_not_assignable(self):
+        for name in ('E', 'e', 'PI', 'pi', 'TAU', 'SQRT2', 'x', 'e1'):
+            self.t._assert_assignable(name)
+        self.t._stmt_const('CONST Limit = 3', self.t.variables)
+        for name in ('Limit', 'LIMIT', 'limit!'):
             with self.assertRaises(ValueError):
                 self.t._assert_assignable(name)
-        self.t._assert_assignable('x')      # ordinary names are fine
-        self.t._assert_assignable('e1')
 
     def test_status_dict_reports_modes(self):
-        t = QBasicTerminal(); t.num_qubits = 3; t.shots = 128
+        t = QubasicTerminal(); t.num_qubits = 3; t.shots = 128
         d = t._status_dict()
         self.assertEqual(d['qubits'], 3)
         self.assertEqual(d['shots'], 128)
@@ -2152,7 +2168,7 @@ class TestConventions(unittest.TestCase):
         self.assertIn('option_base', d)
 
     def test_bit_order_label_and_result(self):
-        t = QBasicTerminal(); t.num_qubits = 3
+        t = QubasicTerminal(); t.num_qubits = 3
         note = t._bit_order_note([('001', 5)])
         self.assertIn('q2 q1 q0', note)
         self.assertIn('rightmost', note)
@@ -2162,14 +2178,14 @@ class TestConventions(unittest.TestCase):
         # A config/REPL command used as a numbered program line explains itself
         # instead of failing with the misleading "UNKNOWN GATE".
         for cmd in ('QUBITS 3', 'SHOTS 256', 'METHOD stabilizer', 'LOCC 2 2'):
-            t = QBasicTerminal(); t.num_qubits = 2
+            t = QubasicTerminal(); t.num_qubits = 2
             t.program = {10: cmd, 20: 'H 0', 30: 'MEASURE'}
             _, out = capture(t.cmd_run)
             self.assertIn('configuration', out.lower())
             self.assertNotIn('UNKNOWN GATE', out)
 
     def test_subroutine_call_not_treated_as_config_command(self):
-        t = QBasicTerminal(); t.num_qubits = 2
+        t = QubasicTerminal(); t.num_qubits = 2
         t.process('DEF BELL = H 0 : CX 0,1', track_undo=False)
         t.program = {10: 'BELL', 20: 'MEASURE'}
         capture(t.cmd_run)
@@ -2181,7 +2197,7 @@ class TestProgramState(unittest.TestCase):
     SET_DENSITY inspection, STATUS var count, immediate DEF FN."""
 
     def _runp(self, lines, nq=1):
-        t = QBasicTerminal(); t.num_qubits = nq
+        t = QubasicTerminal(); t.num_qubits = nq
         for l in lines:
             t.process(l, track_undo=False)
         capture(t.cmd_run)
@@ -2199,7 +2215,7 @@ class TestProgramState(unittest.TestCase):
         self.assertEqual(t.variables.get('s'), 10.0)
 
     def test_dimmed_array_write_is_bounds_checked(self):
-        t = QBasicTerminal(); t.num_qubits = 1
+        t = QubasicTerminal(); t.num_qubits = 1
         for l in ['10 DIM a(3)', '20 LET a(99)=1']:
             t.process(l, track_undo=False)
         _, out = capture(t.cmd_run)
@@ -2213,7 +2229,7 @@ class TestProgramState(unittest.TestCase):
         self.assertEqual(t.variables.get('t$'), 'hello')
 
     def test_set_density_no_measure_does_not_crash(self):
-        t = QBasicTerminal(); t.num_qubits = 1
+        t = QubasicTerminal(); t.num_qubits = 1
         t.process('SET_DENSITY [[0.5,0],[0,0.5]]', track_undo=False)
         t.process('10 ID 0', track_undo=False)
         _, out = capture(t.cmd_run)
@@ -2229,7 +2245,7 @@ class TestProgramState(unittest.TestCase):
         self.assertEqual(t._status_dict()['variables'], 0)
 
     def test_immediate_def_fn(self):
-        t = QBasicTerminal(); t.num_qubits = 1
+        t = QubasicTerminal(); t.num_qubits = 1
         capture(t.cmd_def, 'FN sq(x) = x*x')
         self.assertEqual(t.eval_expr('sq(5)'), 25.0)
 
@@ -2239,10 +2255,10 @@ class TestRoundingAndBounds(unittest.TestCase):
     PRESERVE, MEAS print hint, DENSITY after MEASURE."""
 
     def setUp(self):
-        self.t = QBasicTerminal(); self.t.num_qubits = 1
+        self.t = QubasicTerminal(); self.t.num_qubits = 1
 
     def _runp(self, lines, nq=1):
-        t = QBasicTerminal(); t.num_qubits = nq
+        t = QubasicTerminal(); t.num_qubits = nq
         for l in lines:
             t.process(l, track_undo=False)
         _, out = capture(t.cmd_run)
@@ -2285,7 +2301,7 @@ class TestRoundingAndBounds(unittest.TestCase):
     def test_density_after_measure(self):
         """The maximally mixed state is unchanged by H, so DENSITY after the run
         shows I/2 with purity 1/2."""
-        t = QBasicTerminal(); t.num_qubits = 1
+        t = QubasicTerminal(); t.num_qubits = 1
         t.process('SET_DENSITY [[0.5,0],[0,0.5]]', track_undo=False)
         for l in ['10 H 0', '20 MEASURE']:
             t.process(l, track_undo=False)
@@ -2295,14 +2311,14 @@ class TestRoundingAndBounds(unittest.TestCase):
         self.assertIn('Purity: 0.500000', dout)
 
     def test_meas_bit_classical_use(self):
-        t = QBasicTerminal(); t.num_qubits = 1
+        t = QubasicTerminal(); t.num_qubits = 1
         for l in ['10 X 0', '20 MEAS 0 -> m', '30 LET y = m + 1', '40 MEASURE']:
             t.process(l, track_undo=False)
         capture(t.cmd_run)
         self.assertEqual(t.variables['y'], 2.0)
 
     def test_string_array_default_empty(self):
-        t = QBasicTerminal(); t.num_qubits = 1
+        t = QubasicTerminal(); t.num_qubits = 1
         t.process('DIM s$(3)', track_undo=False)
         self.assertEqual(t._safe_eval('s$(1)'), '')
 

@@ -36,7 +36,7 @@ program lines, and most can be typed at the prompt as well.
 
 | Command | Syntax | Description |
 |---|---|---|
-| LOAD | `LOAD <filename>` | Clear state and load a .qb program file (or QBASIC source, .bas, whose unnumbered lines are numbered). |
+| LOAD | `LOAD <filename>` | Clear state and load a .qb program file (or BASIC source, .bas, whose unnumbered lines are numbered). |
 | SAVE | `SAVE <filename>` | Write program, config, and definitions to a .qb file. |
 | MERGE | `MERGE "file"` | Merge lines from another file without clearing. |
 | CHAIN | `CHAIN "file"` | Load and run a program, preserving variables. |
@@ -57,7 +57,7 @@ program lines, and most can be typed at the prompt as well.
 
 | Command | Syntax | Description |
 |---|---|---|
-| RUN | `RUN` | Execute the stored program: build and simulate its circuit, or run it live (shot by shot) when it reads measurement results, or on the LOCC or encoded engines in those modes, then show the histogram (and any picture the program drew on a graphics SCREEN). |
+| RUN | `RUN [line \| label \| file]` | Execute the stored program, or a file's, from its first line or the one named: build and simulate its circuit, or run it live (shot by shot) when it reads measurement results, or on the LOCC or encoded engines in those modes, then show the histogram (and any picture the program drew on a graphics SCREEN). |
 | STEP | `STEP` | Step through the program a line at a time, showing the state after each. |
 | CONT | `CONT` | Continue execution after STOP, resuming from the next line. |
 | TRON | `TRON` | Trace on, print each line number during execution. |
@@ -77,7 +77,7 @@ program lines, and most can be typed at the prompt as well.
 |---|---|---|
 | LET | `LET <var> = <expr>` | Assign a variable at the prompt, typed as in a program: strings (s$), typed names (n% rounds), record fields (p.x) and array elements (a(0), m(i, j)). |
 | VARS | `VARS` | List the variables and their values. |
-| CLEAR | `CLEAR var \| ARRAYS` | Remove a variable or array, or every array. |
+| CLEAR | `CLEAR [var \| ARRAYS]` | Remove every variable and array, or one, or every array. |
 | RESTORE | `RESTORE` | Reset DATA pointer to beginning. |
 | DEF | `DEF NAME[(params)] = gate : gate ...` | Define a named gate sequence (also DEF BEGIN ... DEF END blocks and DEF FN functions). |
 | DEFS | `DEFS` | List the DEF subroutines and the program's SUB and FUNCTION blocks. |
@@ -120,7 +120,7 @@ program lines, and most can be typed at the prompt as well.
 
 | Command | Syntax | Description |
 |---|---|---|
-| SCREEN | `SCREEN [mode]` | Open a QBASIC graphics mode (1, 2, 7-13) or return to text (0); 3-5 also choose how RUN shows results, as DISPLAY does. |
+| SCREEN | `SCREEN [mode]` | Open a graphics mode (1, 2, 7-13) or return to text (0); 3-5 also choose how RUN shows results, as DISPLAY does. |
 | DISPLAY | `DISPLAY [TEXT\|HIST\|STATE\|BLOCH\|DENSITY\|CIRCUIT \| 0-5]` | What RUN shows after the histogram (the statevector, Bloch spheres, density matrix or circuit), or nothing extra. |
 | SHOW | `SHOW [columns]` | Draw the graphics screen in the terminal. |
 | CLS | `CLS` | Clear the screen (on a graphics SCREEN, the picture). |
@@ -139,7 +139,7 @@ program lines, and most can be typed at the prompt as well.
 | PROBS | `PROBS` | The probability distribution of the current state. |
 | STATE | `STATE [reg]` | The statevector of the current state (one register in LOCC SPLIT mode), the stabilizer generators after a live run on the stabilizer tableau, or the density matrix when the last run left a mixed state. |
 | BLOCH | `BLOCH [qubit]` | ASCII Bloch sphere of one qubit, or of each qubit (up to 8); BLOCH <reg> [qubit] in LOCC mode. |
-| DRAW | `DRAW [qubit]` | Braille Bloch sphere; on a graphics SCREEN, DRAW "commands" runs QBASIC's DRAW macro language instead. |
+| DRAW | `DRAW [qubit]` | Braille Bloch sphere; on a graphics SCREEN, DRAW "commands" draws with the DRAW macro language instead. |
 | CIRCUIT | `CIRCUIT` | Draw the last run's circuit as text. |
 | DECOMPOSE | `DECOMPOSE` | Gate counts of the last run's circuit. |
 | DENSITY | `DENSITY [reg]` | The density matrix of the current state (a summary for large registers). |
@@ -155,14 +155,14 @@ program lines, and most can be typed at the prompt as well.
 |---|---|---|
 | EXPECT | `EXPECT [reg] pauli [qubits]` | Expectation value of a Pauli string such as ZZ 0 1 (reg: a LOCC SPLIT register). |
 | ENTROPY | `ENTROPY [reg] [qubits]` | Entanglement entropy in bits of the qubits against the rest (reg: a LOCC SPLIT register). |
-| FIDELITY | `FIDELITY <target>` | State fidelity \|<target\|psi>\|^2 of the current state. |
+| FIDELITY | `FIDELITY <target>` | State fidelity \|<target\|psi>\|^2 of the current state (<target\|rho\|target> of a mixed one). |
 | CONCURRENCE | `CONCURRENCE [a b]` | Wootters concurrence of the two-qubit pair (a, b). |
 | NEGATIVITY | `NEGATIVITY [qubits]` | Entanglement negativity across a bipartition. |
 | CONSISTENCY | `CONSISTENCY` | Cross-check the state, its reduced qubit states, two independent <Z> computations, and the histogram against the state's distribution. Memory stays at the state plus one scratch block. |
 | TOMOGRAPHY | `TOMOGRAPHY [shots]` | Reconstruct the density matrix from Pauli expectations. |
 | PTOMOGRAPHY | `PTOMOGRAPHY` | Reconstruct the circuit's process as a Pauli Transfer Matrix. |
-| SAMPLE | `SAMPLE [shots]` | Sample the program through Aer's SamplerV2 primitive: the program's MEASURE subset (or every qubit), with the active noise model, precision and SEED. |
-| ESTIMATE | `ESTIMATE <pauli> [qubits]` | Expectation value through Aer's EstimatorV2 primitive, with the active noise model, precision and SEED. |
+| SAMPLE | `SAMPLE [shots]` | Sample the program through Aer's SamplerV2 primitive: the program's MEASURE subset (or every qubit), under every setting RUN applies. A program RUN does not run as one circuit is sampled by RUN's own engine. |
+| ESTIMATE | `ESTIMATE <pauli \| HAMILTONIAN> [qubits]` | The observable's expectation value at the end of the program, exact, over the noise's ensemble when noise is active. |
 | PAULIPROP | `PAULIPROP <pauli> [qubits] [threshold]` | Expectation value by Heisenberg-picture Pauli propagation, truncated below threshold. |
 
 ### Algorithms
@@ -284,12 +284,12 @@ program lines, and most can be typed at the prompt as well.
 | `FOR v = a TO b [STEP s] ... NEXT [v]` | Counted loop; zero-trip when the step cannot reach b. |
 | `WHILE cond ... WEND` | Pre-test loop. |
 | `DO [WHILE \| UNTIL cond] ... LOOP [WHILE \| UNTIL cond]` | Loop with the test at either end, or none. |
-| `EXIT FOR \| WHILE \| DO \| SUB \| FUNCTION` | Leave the innermost loop or procedure of that kind. |
+| `EXIT FOR \| WHILE \| DO \| SUB \| FUNCTION \| DEF` | Leave the innermost loop or procedure of that kind. |
 | `SELECT CASE expr / CASE v, a TO b, IS > v / CASE ELSE / END SELECT` | Multi-way branch on values, ranges and comparisons. |
 | `END` | End the program. |
 | `STOP` | Break into the debugger; CONT resumes. |
 | `SYSTEM` | End the program. |
-| `SLEEP [seconds]` | Pause. |
+| `SLEEP [seconds]` | Pause for that long or until a key is pressed (alone, until a key). |
 | `REM text \| ' text` | Comment. |
 | `name:` | A line label, the target of GOTO, GOSUB, RESTORE, RESUME and ON ERROR. |
 
@@ -300,11 +300,11 @@ program lines, and most can be typed at the prompt as well.
 | `SUB name [(params)] [STATIC] ... END SUB` | Procedure with its own variables; params by reference. |
 | `FUNCTION name [(params)] [STATIC] ... END FUNCTION` | Function returning the value assigned to its name. |
 | `CALL name [(args)] \| name args` | Call a SUB. |
-| `DECLARE SUB \| FUNCTION name (params)` | Accepted for QBASIC compatibility. |
+| `DECLARE SUB \| FUNCTION name (params)` | Accepted; procedures need no declaration. |
 | `LOCAL v, ...` | Zero names inside a procedure (QUBASIC extension). |
 | `STATIC v, ...` | Keep a procedure variable between calls. |
 | `SHARED v, ...` | Use one of the module's variables inside a procedure. |
-| `DEF FNname[(params)] = expr` | Single-expression function. |
+| `DEF FNname[(params)] = expr \| DEF FNname[(params)] ... END DEF` | Function of one expression, or a block that assigns to its name. |
 | `DEF NAME[(params)] = gates` | Gate macro (also DEF BEGIN NAME(params) ... DEF END). |
 | `APPLY_CIRCUIT name [@offset]` | Apply a CIRCUIT_DEF macro, shifted by offset qubits. |
 
@@ -315,8 +315,8 @@ program lines, and most can be typed at the prompt as well.
 | `[LET] var = expr` | Assignment; var may be an element a(i) or a field r.x. |
 | `CONST name = expr [, ...]` | Named constant. |
 | `DIM [SHARED] a([lo TO] hi, ...) [AS type] \| DIM v AS type` | Declare arrays and typed variables. |
-| `REDIM [PRESERVE] a([lo TO] hi, ...)` | Resize an array; PRESERVE keeps its contents. |
-| `ERASE a [, ...]` | Delete arrays. |
+| `REDIM [SHARED] [PRESERVE] a([lo TO] hi, ...)` | Resize an array; PRESERVE keeps each element under its subscripts. |
+| `ERASE a [, ...]` | Set every element of an array back to 0 or "". |
 | `SWAP a, b` | Exchange two variables, elements or fields. |
 | `DEFINT \| DEFLNG \| DEFSNG \| DEFDBL \| DEFSTR A-Z` | Default type of names by first letter. |
 | `TYPE Name / field AS type / END TYPE` | Record type: INTEGER, LONG, SINGLE, DOUBLE, STRING, STRING * n or a record. |
@@ -324,7 +324,7 @@ program lines, and most can be typed at the prompt as well.
 | `DATA v1, v2, ...` | Values for READ (numbers, strings, \|state> names). |
 | `READ var, ...` | Take the next DATA values. |
 | `RESTORE [line \| label]` | Rewind READ to the first (or a given) DATA. |
-| `RANDOMIZE [seed \| TIMER]` | Reseed RND. |
+| `RANDOMIZE [seed \| TIMER]` | Seed RND: the same seed gives the same numbers, and the clock seeds it when no number does. |
 | `MID$(s$, start [, length]) = text$` | Overwrite part of a string. |
 | `COMMON [SHARED] var, ...` | Variables kept across CHAIN (SHARED also opens them to procedures). |
 
@@ -339,18 +339,18 @@ program lines, and most can be typed at the prompt as well.
 | `LINE INPUT ["prompt";] s$` | Read a whole line. |
 | `WRITE items` | Print comma-separated values, strings quoted. |
 | `GET k$` | Read one key. |
-| `LPRINT items` | Print to the log (stderr). |
+| `LPRINT items` | Print to the printer's file, or to the screen when it has none. |
 | `CLS` | Clear the screen (and the graphics page). |
 | `COLOR [fg] [, bg]` | Text colours, or the drawing colour on a graphics SCREEN. |
 | `LOCATE row, col` | Move the text cursor. |
-| `WIDTH columns` | Accepted for QBASIC compatibility. |
+| `WIDTH [columns] [, rows]` | Text screen size: 40 or 80 columns, 25, 30, 43, 50 or 60 rows (WIDTH #n and WIDTH LPRINT are accepted). |
 | `BEEP` | Bell, and an 800 Hz tone in the sound track. |
 
 ### Files
 
 | Syntax | Description |
 |---|---|
-| `OPEN f$ FOR INPUT \| OUTPUT \| APPEND \| RANDOM \| BINARY [ACCESS a] [LOCK l] AS #n [LEN = r]` | Open a file (also OPEN mode$, #n, f$ [, r]). |
+| `OPEN f$ FOR INPUT \| OUTPUT \| APPEND \| RANDOM \| BINARY [ACCESS a] [LOCK l] AS #n [LEN = r] [ENCODING e]` | Open a file (also OPEN mode$, #n, f$ [, r]), or a device: SCRN:, CONS:, KYBD:, LPT1: or NUL; text is UTF-8 unless ENCODING names another encoding, or binary for a byte a character. |
 | `CLOSE [#n, ...]` | Close files (all when none named). |
 | `PRINT #n, items \| PRINT #n, USING fmt$; items` | Print to a file. |
 | `WRITE #n, items` | Write comma-separated values. |
@@ -358,8 +358,8 @@ program lines, and most can be typed at the prompt as well.
 | `LINE INPUT #n, s$` | Read a line from a file. |
 | `FIELD #n, width AS s$, ...` | Lay string variables over a RANDOM record. |
 | `LSET s$ = text$ \| RSET s$ = text$` | Fill a FIELD variable, left or right justified. |
-| `GET #n [, record] [, var]` | Read a RANDOM record or BINARY bytes. |
-| `PUT #n [, record] [, var]` | Write a RANDOM record or BINARY bytes. |
+| `GET [#]n [, record] [, var]` | Read a RANDOM record or BINARY bytes. |
+| `PUT [#]n [, record] [, var]` | Write a RANDOM record or BINARY bytes. |
 | `SEEK #n, position` | Move to a record (RANDOM) or byte (BINARY). |
 | `KILL f$ \| NAME old$ AS new$` | Delete or rename a file. |
 | `MKDIR d$ \| RMDIR d$ \| CHDIR d$` | Make, remove or enter a directory. |
@@ -376,13 +376,13 @@ program lines, and most can be typed at the prompt as well.
 | `PSET [STEP] (x, y) [, colour] \| PRESET ...` | Plot a point (PRESET in the background colour). |
 | `LINE [[STEP] (x1, y1)] - [STEP] (x2, y2) [, [colour] [, B \| BF] [, style]]` | Line, box or filled box. |
 | `CIRCLE [STEP] (x, y), r [, [colour] [, [start] [, [end] [, aspect]]]]` | Circle, ellipse, arc or sector. |
-| `PAINT [STEP] (x, y) [, [colour] [, border]]` | Flood fill up to a border colour. |
+| `PAINT [STEP] (x, y) [, [colour \| pattern$] [, border]]` | Flood fill up to a border colour, with a colour or a pattern. |
 | `DRAW commands$` | Turtle drawing: U D L R E F G H M B N A TA C S P. |
 | `VIEW [[SCREEN] (x1, y1) - (x2, y2) [, [fill] [, border]]]` | Viewport. |
 | `WINDOW [[SCREEN] (x1, y1) - (x2, y2)]` | Logical coordinates over the viewport. |
 | `PALETTE [attribute, colour] \| PALETTE USING a(start)` | Remap colour attributes. |
-| `GET [STEP] (x1, y1) - [STEP] (x2, y2), a` | Copy a block of the screen into an array. |
-| `PUT [STEP] (x, y), a [, PSET \| PRESET \| AND \| OR \| XOR]` | Draw a block saved by GET. |
+| `GET [STEP] (x1, y1) - [STEP] (x2, y2), a[(i)]` | Copy a block of the screen into an array. |
+| `PUT [STEP] (x, y), a[(i)] [, PSET \| PRESET \| AND \| OR \| XOR]` | Draw a block an array holds. |
 | `PCOPY source, destination` | Copy a video page. |
 
 ### Sound
@@ -398,21 +398,23 @@ program lines, and most can be typed at the prompt as well.
 |---|---|
 | `ON TIMER(seconds) GOSUB line \| label` | Call a handler every interval while TIMER ON is in force. |
 | `TIMER ON \| OFF \| STOP` | Enable, disable or hold timer events. |
-| `ON MEASURE GOSUB line` | Call a handler when the run's first MEASURE executes. |
+| `ON MEASURE GOSUB line \| label` | Call a handler when the run's first MEASURE executes. |
 | `ON KEY(n) GOSUB line \| label` | Call a handler when key n is pressed under KEY(n) ON: F1-F10 (1-10), the arrows (11-14), F11 and F12 (30, 31), or a key KEY 15-25 defines. |
 | `ON PLAY(n) GOSUB line \| label` | Call a handler when the background music queue drops below n notes, under PLAY ON. |
 | `PLAY ON \| OFF \| STOP` | Arm, disarm or hold the ON PLAY trap. |
 | `ON COM(n) \| PEN \| STRIG(n) \| UEVENT GOSUB target` | Accepted; those devices raise no events here. |
 | `UEVENT ON \| OFF \| STOP` | Accepted; no user event source is attached. |
 | `KEY(n) ON \| OFF \| STOP \| KEY n, keys$ \| KEY ON \| OFF \| LIST` | Arm, disarm or hold key trap n (0 for all); define key 15-25 from CHR$(shift flags) + CHR$(scan code); KEY ON, OFF and LIST are accepted. |
-| `PEN \| STRIG(n) \| COM(n) ON \| OFF \| STOP` | Accepted for QBASIC compatibility. |
+| `PEN \| STRIG(n) \| COM(n) ON \| OFF \| STOP` | Accepted; those devices raise no events here. |
 
 ### Program
 
 | Syntax | Description |
 |---|---|
-| `RUN [line \| label]` | Start the program again with its variables, arrays, files and traps cleared. |
-| `CLEAR [, , stack]` | Clear every variable and array, close the files and empty the GOSUB stack. |
+| `RUN [line \| label \| file$]` | Start the program again, or another one, with the variables, arrays, files and traps cleared. |
+| `CHAIN file$` | End here and run another program with this one's variables and open files. |
+| `CLEAR [, , stack]` | Set every variable and array back to 0 or "", close the files and empty the GOSUB stack. |
+| `TRON \| TROFF` | Start or stop printing the number of each line as it runs. |
 | `SHELL command$` | Run a command in the system shell and print its output (off in agent mode). |
 | `ENVIRON "NAME=value"` | Set an environment variable (off in agent mode). |
 
@@ -438,7 +440,7 @@ program lines, and most can be typed at the prompt as well.
 |---|---|
 | `ON ERROR GOTO line \| label \| 0` | Trap runtime errors (0 turns trapping off). |
 | `RESUME [0 \| NEXT \| line \| label]` | Leave an error handler: retry, skip, or jump. |
-| `ERROR n` | Raise error n (ERR and ERL report it). |
+| `ERROR n` | Raise error n, 1 to 255 (ERR and ERL report it). |
 | `ASSERT cond` | Stop with an error when cond is false. |
 
 ### Quantum circuit
@@ -446,14 +448,14 @@ program lines, and most can be typed at the prompt as well.
 | Syntax | Description |
 |---|---|
 | `H q \| RX theta, q \| CX c, t \| ...` | A gate from the gate table (HELP <gate>). |
-| `CTRL gate [params,] controls..., target` | Controlled version of any gate. |
+| `CTRL gate [params,] control, target...` | Controlled version of any gate. |
 | `INV gate args` | Inverse of a gate. |
 | `UNITARY NAME = [[...], ...]` | Define a gate from a unitary matrix. |
 | `BARRIER` | Optimization barrier. |
-| `RESET q` | Reset a qubit to \|0>. |
-| `MEASURE [q, ...]` | Measure every qubit (or a subset) into the histogram. |
-| `MEAS q -> bit` | Mid-circuit measurement; IF bit THEN gates feeds forward, any other read runs the program live. |
-| `MEASURE_X \| MEASURE_Y \| MEASURE_Z q` | Measure in a Pauli basis (result in mx_q, my_q, mz_q). |
+| `RESET q, ...` | Reset qubits to \|0>. |
+| `MEASURE [q, ... \| lo-hi \| register]` | Measure every qubit (or a subset) into the histogram. |
+| `MEAS q -> bit \| bits(i)` | Mid-circuit measurement; IF bit THEN gates feeds forward, any other read runs the program live. |
+| `MEASURE_X \| MEASURE_Y \| MEASURE_Z q, ...` | Measure in a Pauli basis (result in mx_q, my_q, mz_q). |
 | `SYNDROME paulis q... -> var` | Non-destructive stabilizer measurement through an ancilla. |
 | `SET_STATE \|name> \| [amplitudes]` | Inject a state at this point. |
 | `QFT lo-hi \| IQFT lo-hi` | Quantum Fourier transform and its inverse. |
@@ -467,7 +469,7 @@ program lines, and most can be typed at the prompt as well.
 | `EVOLVE H, time, steps` | Trotterized exp(-iHt) of a HAMILTONIAN. |
 | `APPLYCHANNEL name q...` | Apply a CHANNEL (Kraus operators). |
 | `DELAY q[, q ...], microseconds` | Leave qubits idle; a device noise model or a QPU run decoheres them. |
-| `SAVE_EXPECT obs q... -> var \| SAVE_EXPECT H -> var` | Record an expectation value after RUN. |
+| `SAVE_EXPECT paulis [q...] -> var \| SAVE_EXPECT H -> var` | Record an expectation value after RUN (of the first qubits when none is named). |
 | `SAVE_PROBS q... -> array` | Record probabilities after RUN. |
 | `SAVE_AMPS i, j, ... -> array` | Record amplitudes after RUN. |
 
@@ -491,7 +493,7 @@ program lines, and most can be typed at the prompt as well.
 | `FIX(x)` | X truncated toward zero. |
 | `CINT(x) \| CLNG(x)` | Round half to even into INTEGER or LONG range. |
 | `CSNG(x) \| CDBL(x)` | Convert to single or double. |
-| `ROUND(x [, digits])` | Round half to even. |
+| `ROUND(x [, digits])` | Round half away from zero. |
 | `CEIL(x) \| FLOOR(x)` | Round up or down. |
 | `SQR(x) \| SQRT(x)` | Square root. |
 | `EXP(x) \| LOG(x)` | Exponential and natural logarithm. |
@@ -499,7 +501,7 @@ program lines, and most can be typed at the prompt as well.
 | `ATN(x) \| ATAN(x) \| ASIN(x) \| ACOS(x) \| ATAN2(y, x)` | Inverse trigonometry. |
 | `MIN(a, b, ...) \| MAX(a, b, ...)` | Smallest or largest argument. |
 | `FLOAT(x)` | X as a floating-point number. |
-| `RND [(n)]` | Random number in [0, 1); RND(0) repeats the last. |
+| `RND [(n)]` | Random number in [0, 1), new ones each run unless SEED is set; RND(0) repeats the last and a negative n reseeds. |
 
 ### Strings
 
@@ -511,7 +513,7 @@ program lines, and most can be typed at the prompt as well.
 | `UCASE$(s$) \| LCASE$(s$)` | Change case. |
 | `LTRIM$(s$) \| RTRIM$(s$)` | Strip leading or trailing spaces. |
 | `SPACE$(n) \| STRING$(n, c)` | Repeated characters. |
-| `CHR$(n) \| ASC(s$)` | Character from code and back. |
+| `CHR$(n) \| ASC(s$)` | Character from code and back (0-255 in code page 437). |
 | `STR$(x) \| VAL(s$)` | Number to string and back (VAL reads &H, &O). |
 | `HEX$(n) \| OCT$(n) \| BIN$(n)` | Number in base 16, 8 or 2. |
 | `MKI$(n) \| MKL$(n) \| MKS$(x) \| MKD$(x)` | Number as its 2, 4, 4 or 8 file bytes. |
@@ -563,14 +565,16 @@ program lines, and most can be typed at the prompt as well.
 | `INP(port)` | The VGA status (&H3DA) and palette data (&H3C9) ports, the keyboard port (&H60); other ports read 0. |
 | `ERDEV \| ERDEV$` | The last device error and its device (none occur). |
 | `STICK(n) \| STRIG(n) \| PEN(n) \| IOCTL$(n)` | 0 or "": no joystick, light pen or device channel is attached. |
-| `VARPTR(v) \| VARSEG(v) \| SADD(s$) \| VARPTR$(v)` | An error: variables have no memory address. |
+| `VARSEG(a(i)) \| VARPTR(a(i))` | The segment and offset of an array element, for DEF SEG, PEEK, POKE, BSAVE and BLOAD. |
+| `VARPTR$(v)` | A variable's place, for X and = in DRAW and PLAY strings. |
+| `SADD(s$)` | An error: a string has no memory address. |
 
 ### Conversion
 
 | Syntax | Description |
 |---|---|
-| `MKSMBF$(x) \| MKDMBF$(x)` | A number in Microsoft Binary Format, 4 or 8 characters. |
-| `CVSMBF(s$) \| CVDMBF(s$)` | The number a Microsoft Binary Format string holds. |
+| `MKSMBF$(x) \| MKDMBF$(x)` | A number in MBF, the floating-point format from before IEEE 754, 4 or 8 characters. |
+| `CVSMBF(s$) \| CVDMBF(s$)` | The number an MBF string holds. |
 
 ## Gates
 
@@ -695,9 +699,9 @@ Simulation method codes at `$D002`: 0 automatic, 1 statevector, 2 stabilizer, 3 
 
 | Name | Call | Description |
 |---|---|---|
-| run | `run(source, *, basic=None, **settings)` | Load `source`, RUN it and return the result: counts, num_qubits, shots, bit_order, variables, statevector (8 qubits or fewer), method (and engine for a live run), depth, gates, output and errors. A source with no numbered line is QBASIC source (basic=None decides so; True or False forces it). Settings are Session's (qubits, shots, seed, method, precision, noise, inputs, agent). |
+| run | `run(source, *, basic=None, **settings)` | Load `source`, RUN it and return the result: counts, num_qubits, shots, bit_order, variables, statevector (8 qubits or fewer), method (and engine for a live run), depth, gates, output and errors. A source with no numbered line is numbered first, as LOAD numbers a .bas file (basic=None decides so; True or False forces it). Settings are Session's (qubits, shots, seed, method, precision, noise, inputs, agent). |
 | Session | `Session(*, qubits=None, shots=None, seed=None, method=None, precision=None, noise=None, inputs=(), agent=True)` | One QUBASIC terminal driven from Python (see the module docstring). |
-| Session.execute | `execute(source, *, basic=False)` | Process the lines of `source` as typed at the prompt (numbered lines enter the program, the rest run as commands) and return what they printed. basic=True numbers QBASIC source first, as LOAD numbers a .bas file. |
+| Session.execute | `execute(source, *, basic=False)` | Process the lines of `source` as typed at the prompt (numbered lines enter the program, the rest run as commands) and return what they printed. basic=True numbers BASIC source first, as LOAD numbers a .bas file. |
 | Session.run | `run()` | RUN the program; the result dict (see run()). |
 | Session.result | `result(output='')` | The terminal's result() for the last run, with `output` (the text given) and `errors` (its ?... lines) added. |
 | Session.counts | `property` | The last run's histogram, or None before a run that measures. |

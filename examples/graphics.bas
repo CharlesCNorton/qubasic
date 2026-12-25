@@ -1,4 +1,4 @@
-' QBASIC graphics, run unchanged: qubasic examples/graphics.bas
+' Rings, a wave, a box and text on a graphics screen: qubasic examples/graphics.bas
 ' Draws in SCREEN 13 (320 x 200, 256 colours); the picture shows when the
 ' program ends, and SAVEPNG picture.png SCREEN at the prompt saves it.
 SCREEN 13

@@ -5,6 +5,7 @@ configuration commands and the qudit engine."""
 import json
 import math
 import os
+import re
 import tempfile
 import unittest
 from unittest import mock
@@ -12,7 +13,8 @@ from unittest import mock
 import numpy as np
 from conftest import feed, term
 from qiskit import QuantumCircuit
-from qiskit.quantum_info import Operator
+from qiskit.circuit.library import CXGate, RXGate, RYGate
+from qiskit.quantum_info import DensityMatrix, Operator, Pauli, Statevector, SuperOp
 
 from qubasic_core import simtools
 from qubasic_core.api import CaptureIO
@@ -25,6 +27,8 @@ from qubasic_core.simtools import (
     _measure_inplace,
     _np_gate_matrix,
     _sample_counts,
+    is_mixed,
+    subsystem_rdm,
 )
 from qubasic_core.simulator import BufferedIO, LiveNoise, LiveState, ShotIO
 
@@ -326,13 +330,24 @@ class TestMitigateCommand(unittest.TestCase):
         t.dispatch('MITIGATE')
         self.assertTrue(t.io.text.rstrip().endswith('MITIGATE READOUT OFF'))
 
-    def test_width_change_needs_recalibration(self):
-        t = term(4, seed=11)
-        self._program(t)
-        t.dispatch('MITIGATE READOUT ON')
-        t.dispatch('QUBITS 4')
-        t.dispatch('RUN')
-        self.assertIn('recalibrate', t.io.text)
+    def test_a_run_calibrates_what_it_reads(self):
+        """The histogram is corrected with the errors of the qubits its bits
+        were read from, under the noise it was taken with."""
+        t = term(4, seed=11, shots=20000)
+        feed(t, 'QUBITS 1', 'NOISE readout 0.1 0.2', 'MITIGATE READOUT ON', 'QUBITS 4', '10 X 1', '20 MEASURE 3, 1', 'RUN')
+        self.assertGreater(t.last_mitigated['10'], 0.97)
+        self.assertEqual(set(t.noise.readout), {0, 1, 3})
+        feed(t, 'NOISE readout 0.02 0.3', 'RUN')
+        self.assertGreater(t.last_mitigated['10'], 0.97)
+        self.assertAlmostEqual(t.noise.readout[1][1], 0.3, delta=0.03)
+
+    def test_a_layout_is_calibrated_where_routing_leaves_the_program(self):
+        t = term(3, seed=11, shots=20000)
+        feed(t, 'COUPLING linear 5', 'LAYOUT 0, 2, 4', 'NOISE readout 0.1 0.2', 'MITIGATE READOUT ON', '10 X 0',
+             '20 CX 0, 1', '30 CX 1, 2', '40 CX 0, 2', '50 MEASURE', 'RUN')
+        self.assertGreater(t.last_mitigated['011'], 0.97)
+        self.assertEqual(sorted(t._measured_wires), sorted(set(t._measured_wires)))
+        self.assertLessEqual(set(t._measured_wires), set(t.noise.readout))
 
     def test_usage(self):
         t = term(4, seed=11)
@@ -952,33 +967,401 @@ class TestCombinations(unittest.TestCase):
                   'device': ['DEVICE linear 3'], 'device+layout': ['DEVICE linear 5', 'LAYOUT 4, 2, 0']}
     NOISES = {'none': [], 'depolarizing': ['NOISE depolarizing 0.01'], 'defect': ['NOISE DEFECT 0 50 20']}
 
-    def test_every_combination(self):
-        shots = 600
-        reference = {}
+    SHOTS = 600
+
+    def run_program(self, pname, *setup):
+        t = term(3, seed=11, shots=self.SHOTS)
+        out = feed(t, *setup, *self.PROGRAMS[pname], 'RUN')
+        if pname != 'live':
+            out += feed(t, 'STATE', 'DENSITY')
+        self.assertEqual([ln for ln in out.splitlines() if ln.lstrip().startswith('?')], [])
+        return t
+
+    def check(self, topology):
         for pname, program in self.PROGRAMS.items():
-            for topo, tlines in self.TOPOLOGIES.items():
-                for noise, nlines in self.NOISES.items():
-                    for method in ('automatic', 'density_matrix'):
-                        with self.subTest(program=pname, topology=topo, noise=noise, method=method):
-                            t = term(3, seed=11, shots=shots)
-                            out = feed(t, *tlines, *nlines, f'METHOD {method}', *program, 'RUN')
-                            if pname != 'live':
-                                out += feed(t, 'STATE', 'DENSITY')
-                            errors = [ln for ln in out.splitlines() if ln.lstrip().startswith('?')]
-                            self.assertEqual(errors, [])
-                            exact = noise == 'none' and not topo.startswith('device')
-                            if 'zz' in program[-1] or pname == 'saves':
-                                self.assertIn('zz', t.variables)
-                                if exact:
-                                    self.assertAlmostEqual(t.variables['zz'], 1.0, places=6)
-                            if pname == 'measure-free':
-                                continue
-                            self.assertEqual(sum(t.last_counts.values()), shots)
-                            if exact and pname != 'channel':
-                                ref = reference.setdefault(pname, t.last_counts)
-                                tvd = 0.5 * sum(abs(ref.get(k, 0) - t.last_counts.get(k, 0))
-                                                for k in set(ref) | set(t.last_counts)) / shots
-                                self.assertLess(tvd, 0.12)
+            reference = None
+            for noise, nlines in self.NOISES.items():
+                for method in ('automatic', 'density_matrix'):
+                    with self.subTest(program=pname, topology=topology, noise=noise, method=method):
+                        t = self.run_program(pname, *self.TOPOLOGIES[topology], *nlines, f'METHOD {method}')
+                        exact = noise == 'none' and not topology.startswith('device')
+                        if 'zz' in program[-1] or pname == 'saves':
+                            self.assertIn('zz', t.variables)
+                            if exact:
+                                self.assertAlmostEqual(t.variables['zz'], 1.0, places=6)
+                        if pname == 'measure-free':
+                            continue
+                        self.assertEqual(sum(t.last_counts.values()), self.SHOTS)
+                        if exact and pname != 'channel':
+                            reference = reference or self.run_program(pname).last_counts
+                            tvd = 0.5 * sum(abs(reference.get(k, 0) - t.last_counts.get(k, 0))
+                                            for k in set(reference) | set(t.last_counts)) / self.SHOTS
+                            self.assertLess(tvd, 0.12)
+
+    def test_plain(self):
+        self.check('plain')
+
+    def test_coupling(self):
+        self.check('coupling')
+
+    def test_coupling_and_basis(self):
+        self.check('coupling+basis')
+
+    def test_device(self):
+        self.check('device')
+
+    def test_device_and_layout(self):
+        self.check('device+layout')
+
+
+class TestMeasureThatNeverRuns(unittest.TestCase):
+    """Only a MEASURE the program gets to measures."""
+
+    def counts(self, *lines, qubits=1):
+        t = term(qubits, seed=1, shots=20)
+        out = feed(t, *lines, 'RUN')
+        return t.last_counts, out
+
+    def test_skipped(self):
+        for lines in (['10 H 0', '20 IF n = 1 THEN MEASURE'], ['10 H 0', '20 GOTO 40', '30 MEASURE', '40 X 0'],
+                      ['10 H 0', '20 END', '30 SUB Look', '40 MEASURE', '50 END SUB'],
+                      ['10 H 0', '20 MEAS 0 -> a', '30 PRINT a;', '40 IF a > 5 THEN MEASURE']):
+            with self.subTest(lines=lines):
+                counts, out = self.counts(*lines)
+                self.assertIsNone(counts)
+                self.assertRegex(out, r'MEASURE')            # the note that says so
+        counts, _ = self.counts('LOCC 1 1', '10 @A H 0', '20 IF n = 1 THEN MEASURE', qubits=2)
+        self.assertIsNone(counts)
+
+    def test_reached(self):
+        for lines in (['10 H 0', '20 Look', '30 END', '40 SUB Look', '50 MEASURE', '60 END SUB'],
+                      ['DEF FOO = H 0 : MEASURE', '10 FOO'], ['10 X 0', '20 IF 1 THEN MEASURE'],
+                      ['10 H 0', '20 MEAS 0 -> a', '30 PRINT a;', '40 IF a < 5 THEN MEASURE']):
+            with self.subTest(lines=lines):
+                self.assertEqual(sum(self.counts(*lines)[0].values()), 20)
+
+
+class TestOperands(unittest.TestCase):
+    """Gates, measurements and resets take their whole operand: expressions
+    however they are spaced, registers, ranges and lists."""
+
+    def counts(self, *lines, qubits=3):
+        t = term(qubits, seed=1, shots=50)
+        out = feed(t, *lines, 'RUN')
+        return t, (set(t.last_counts) if t.last_counts else None), out
+
+    def test_what_each_form_acts_on(self):
+        cases = [
+            (['10 i = 1', '20 X i + 1', '30 MEASURE'], '100'),
+            (['10 X LOG(8) / LOG(2) - 1', '20 MEASURE'], '100'),
+            (['10 FOR i = 0 TO 2 STEP 2', '20 X i', '30 NEXT', '40 MEASURE'], '101'),
+            (['10 i = 0', '20 X 0 : X 1', '30 RESET i + 1', '40 MEASURE'], '001'),
+            (['10 X 0 : X 1 : X 2', '20 RESET 0, 2', '30 MEASURE'], '010'),
+            (['REG data 3', '10 FOR i = 0 TO 1', '20 X data[i + 1]', '30 NEXT', '40 MEASURE'], '110'),
+            (['REG low 2', '10 X 0 : X 1 : X 2', '20 RESET low', '30 MEASURE'], '100'),
+            (['10 CX (0) 1 : X 0 : CX 0 1', '20 MEASURE'], '011'),
+            (['10 RX ATAN2(0, -1) 1', '20 MEASURE'], '010'),
+            (['10 X 0 : X 1', '20 CTRL X 0, 1, 2', '30 MEASURE'], '111'),
+            (['10 X 0', '20 CTRL X 0, 1, 2', '30 MEASURE'], '001'),
+        ]
+        for lines, want in cases:
+            with self.subTest(lines=lines):
+                _, got, out = self.counts(*lines)
+                self.assertEqual(got, {want}, out)
+
+    def test_measure_lists(self):
+        prepare = '10 X 2'
+        cases = [('MEASURE i + 1', '1'), ('MEASURE 2, 0', '01'), ('MEASURE 0-2', '100'), ('MEASURE 2-0', '001'),
+                 ('MEASURE 0 TO i', '00'), ('MEASURE i TO i + 1', '10'), ('MEASURE high', '1'), ('MEASURE high[0]', '1'),
+                 ('MEASURE 2 : MEASURE 0', '01'), ('MEASURE 0 : MEASURE', '100'), ('MEASURE 2 : MEASURE 2, 1', '01')]
+        for statement, want in cases:
+            with self.subTest(statement=statement):
+                _, got, out = self.counts('REG low 2', 'REG high 1', prepare, '20 i = 1', f'30 {statement}')
+                self.assertEqual(got, {want}, out)
+
+    def test_what_does_not_fit_is_an_error(self):
+        for lines, message in [
+                (['10 X 0, 1, 2'], 'X needs 0 param(s) and 1 qubit(s), got 3 arg(s)'),
+                (['10 H 0 1'], 'H needs 0 param(s) and 1 qubit(s), got 2 arg(s)'),
+                (['10 MEASURE 7'], 'QUBIT 7 OUT OF RANGE'),
+                (['10 RESET nope[0]'], 'UNKNOWN REGISTER: nope'),
+                (['DEF FLIP = X 0', '10 FLIP 2'], 'ARGUMENT-COUNT MISMATCH: FLIP takes 0 argument(s), got 1'),
+                (['10 SAVE_EXPECT ZZ 0 -> e', '20 MEASURE'], 'ZZ needs 2 different qubit(s), got 1'),
+                (['10 SAVE_PROBS 1, 1 -> p', '20 MEASURE'], 'the same qubit twice'),
+                (['10 SAVE_AMPS 9 -> a', '20 MEASURE'], 'index 9 is outside 0-7'),
+                (['10 SYNDROME ZZ 0 -> s'], 'Pauli string length (2) must match')]:
+            with self.subTest(lines=lines):
+                _, _, out = self.counts(*lines)
+                self.assertIn(message, out)
+
+    def test_bits_go_into_arrays(self):
+        t, _, out = self.counts('5 DIM b(2)', '10 X 1', '20 FOR i = 0 TO 2 : MEAS i -> b(i) : NEXT',
+                                '30 PRINT b(0); b(1); b(2)', '40 IF b(1) THEN X 0', '50 MEASURE')
+        self.assertIn(' 0  1  0 ', out)
+        self.assertEqual(set(t.last_counts), {'011'})
+        t, got, out = self.counts('10 X 0 : X 1', '20 SYNDROME ZZ 0, 1 -> s(1)', '30 MEASURE_X 0-1', '40 PRINT s(1); mz_0; mx_1 * 0',
+                                  '50 MEASURE')
+        self.assertIn(' 0  0  0 ', out)
+
+    def test_not_of_a_bit_is_the_other_outcome(self):
+        _, got, _ = self.counts('10 MEAS 0 -> m', '20 IF NOT m THEN X 1', '30 MEASURE')           # one circuit
+        self.assertEqual(got, {'010'})
+        _, got, out = self.counts('10 X 0 : MEAS 0 -> m : MEAS 1 -> k', '20 PRINT NOT m; NOT k; m XOR k; m AND 1',
+                                  '30 IF NOT m THEN X 2', '40 MEASURE')                             # live
+        self.assertEqual(got, {'001'})
+        self.assertIn(' 0  1  1  1 ', out)
+
+    def test_a_run_leaves_one_shots_bits(self):
+        t, _, _ = self.counts('10 X 0', '20 MEAS 0 -> m : MEAS 1 -> k', '30 IF m THEN X 1', '40 MEASURE')
+        self.assertIn(' 1  0 ', feed(t, 'PRINT m; k'))
+
+
+class TestAtThePrompt(unittest.TestCase):
+    """What a statement typed at the prompt leaves is what RUN leaves."""
+
+    def test_states_agree(self):
+        for line in ('X 0 : SWAP 0, 1', 'X 0 : RY 0.7, 2 : SWAP 0, 1 : SWAP 1, 2', 'X 0 : RX 0.4, 1 : QFT 0-2'):
+            with self.subTest(line=line):
+                t, u = term(3), term(3)
+                feed(t, line)
+                feed(u, f'10 {line}', 'RUN')
+                self.assertAlmostEqual(abs(np.vdot(t.last_sv, u.last_sv)), 1.0, places=9)
+                self.assertAlmostEqual(abs(np.vdot(t.last_sv, Statevector(u.last_circuit).data)), 1.0, places=9)
+
+    def test_bits_and_variables(self):
+        t = term(2)
+        feed(t, 'X 0 : MEAS 0 -> m : MEAS 1 -> k(3)')
+        self.assertIn(' 1  0 ', feed(t, 'PRINT m; k(3)'))
+        feed(t, 'v = 2', 'SWAP v, w')
+        self.assertIn(' 0  2 ', feed(t, 'PRINT v; w'))
+
+    def test_messages_name_the_error(self):
+        t = term(2)
+        self.assertEqual(feed(t, 'PRINT 1 / 0'), '?DIVISION BY ZERO\n')
+        self.assertTrue(feed(t, 'PRINT 2 +').startswith('?SYNTAX ERROR: expression ends early'))
+        self.assertIn('?SYNTAX ERROR: UNKNOWN GATE: HH', feed(t, 'HH 0'))
+
+
+class TestCommandsRunTheProgramAsRunDoes(unittest.TestCase):
+    """Every command that runs the program's circuit applies what RUN applies
+    to it: noise, defects, the device model and LAYOUT, the MEASURE subset,
+    SET_STATE and precision."""
+
+    PROGRAM = ['10 RX a, 0', '20 CX 0, 1', '30 RY 0.7, 2', '40 CX 1, 2', '50 DELAY 0, 1, 2, 4']
+    SHOTS = 6000
+    SETTINGS = {
+        'plain': [], 'single': ['PRECISION SINGLE'], 'mps': ['METHOD matrix_product_state'],
+        'noise': ['NOISE depolarizing 0.03 0.08'], 'readout': ['NOISE readout 0.06 0.15'],
+        'poked': ['POKE $D102, 1', 'POKE $D103, 0.3'],
+        'defects': ['NOISE DEFECT 0 80 25 0.5', 'NOISE DEFECT 2 60 10 0.3'],
+        'coupling': ['COUPLING linear', 'BASIS rz, sx, x, cx'], 'layout': ['COUPLING linear 5', 'LAYOUT 0, 2, 4'],
+        'device': ['DEVICE linear 5 60 40', 'LAYOUT 4, 1, 0'], 'state': ['SET_STATE [0.6, 0, 0.8, 0, 0, 0, 0, 0]'],
+    }
+
+    def session(self, setting, *extra):
+        t = term(3, seed=11, shots=self.SHOTS)
+        feed(t, *self.SETTINGS[setting], *self.PROGRAM, *extra, 'LET a = 0.9')
+        return t
+
+    def value(self, text, pattern=r'= (-?[\d.]+)'):
+        m = re.search(pattern, text)
+        self.assertIsNotNone(m, text)
+        return float(m.group(1))
+
+    def far(self, a, b):
+        """The total variation distance of two histograms."""
+        return 0.5 * sum(abs(a.get(k, 0) / sum(a.values()) - b.get(k, 0) / sum(b.values())) for k in set(a) | set(b))
+
+    def test_expectation_values(self):
+        for setting in self.SETTINGS:
+            with self.subTest(setting=setting):
+                t = self.session(setting, '60 SAVE_EXPECT ZZ 0, 2 -> zz')
+                feed(t, 'RUN')
+                exact = t.variables['zz']
+                ctx = t._alg_parametric_setup(['a'])                   # what MINIMIZE and GRADIENT evaluate
+                self.assertIsNotNone(ctx)
+                self.assertAlmostEqual(t._alg_eval_cost_parametric(ctx, ['a'], [0.9], 'zz'), exact, places=4)
+                t = self.session(setting)
+                feed(t, 'RUN')
+                self.assertAlmostEqual(self.value(feed(t, 'EXPECT ZZ 0 2')), exact, places=4)
+                self.assertAlmostEqual(self.value(feed(t, 'ESTIMATE ZZ 0, 2')), exact, places=4)
+                self.assertAlmostEqual(self.value(feed(t, 'ZNE 1.0 ZZ 0 2'), r'scale 1\s+<O> = ([-+][\d.]+)'), exact, delta=3e-3)
+
+    def test_histograms(self):
+        for setting in self.SETTINGS:
+            with self.subTest(setting=setting):
+                t = self.session(setting, '60 MEASURE 2, 0')
+                feed(t, 'RUN')
+                ran = t.last_counts
+                self.assertEqual(set(map(len, ran)), {2})
+                feed(t, 'SAMPLE')
+                self.assertLess(self.far(t.last_counts, ran), 0.03)
+                feed(t, 'STATS CLEAR', 'STATS 1')
+                self.assertLess(self.far(t.machine.runs[0], ran), 0.03)
+                out = feed(t, 'SWEEP a 0.9 0.9 1')
+                m = re.search(r'\|(\d+)\u27e9\s+(\d+)/', out)
+                self.assertIsNotNone(m, out)
+                self.assertAlmostEqual(int(m.group(2)) / self.SHOTS, ran.get(m.group(1), 0) / self.SHOTS, delta=0.03)
+
+    def test_step_is_a_shot_of_the_run(self):
+        t = term(1, seed=4, inputs=[''] * 400)
+        feed(t, 'NOISE DEFECT 0 80 1e9 0.5', '10 H 0', '20 DELAY 0, 6.25', '30 H 0')      # half a beat, half the time
+        ended = []
+        for seed in range(40):
+            t._seed = seed
+            feed(t, 'STEP')
+            ended.append(int(abs(t.last_sv[1]) > 0.5))
+        self.assertTrue(8 < sum(ended) < 32, ended)
+
+    def test_data_is_read_from_the_start(self):
+        t = term(1, seed=1)
+        feed(t, '10 READ a', '20 RX a, 0', '30 DATA 3.141592653589793', 'RUN')
+        self.assertAlmostEqual(self.value(feed(t, 'ESTIMATE Z 0')), -1.0, places=5)
+        feed(t, 'SAMPLE 100')
+        self.assertEqual(t.last_counts, {'1': 100})
+
+    def test_what_is_not_one_circuit(self):
+        t = term(2, seed=1, shots=100)
+        feed(t, '10 X 0', '20 MEAS 0 -> m', '30 PRINT m', '40 MEASURE')
+        feed(t, 'SAMPLE 60')
+        self.assertEqual(t.last_counts, {'01': 60})
+        self.assertIn('runs shot by shot', feed(t, 'ESTIMATE Z 0'))
+        self.assertIn('|01\u27e9   100/100', feed(t, 'SWEEP a 0 1 1'))
+        self.assertIn('no MEASURE', feed(t, '40', 'SWEEP a 0 1 1'))
+
+    def test_channels_by_hand(self):
+        """RUN, SAVE_EXPECT and the state commands under NOISE against the
+        depolarizing channels applied to a density matrix here."""
+        def depolarize(p, n):
+            d = 2 ** n
+            eye = np.eye(d).reshape(-1)
+            return SuperOp((1 - p) * np.eye(d * d) + p * np.outer(eye / d, eye))
+        t = term(2, seed=5, shots=20000)
+        feed(t, 'NOISE depolarizing 0.1 0.2', '10 RY 0.8, 0', '20 CX 0, 1', '30 RX 0.4, 1', '40 SAVE_EXPECT XX 0, 1 -> xx', '50 MEASURE',
+             'RUN')
+        rho = DensityMatrix.from_label('00')
+        for gate, p, qubits in ((RYGate(0.8), 0.1, [0]), (CXGate(), 0.2, [0, 1]), (RXGate(0.4), 0.1, [1])):
+            rho = rho.evolve(gate, qubits).evolve(depolarize(p, len(qubits)), qubits)
+        self.assertAlmostEqual(t.variables['xx'], rho.expectation_value(Pauli('XX')).real, places=6)
+        np.testing.assert_allclose(t._active_state, rho.data, atol=1e-6)
+        for key, p in rho.probabilities_dict().items():
+            self.assertAlmostEqual(t.last_counts.get(key, 0) / 20000, p, delta=0.015)
+
+
+class TestMixedStates(unittest.TestCase):
+    """A run whose shots end in different states leaves a density matrix, and
+    every command that reads the state reads it."""
+
+    def test_noise(self):
+        t = term(1, seed=3)
+        feed(t, 'NOISE depolarizing 0.4', '10 H 0', '20 PRINT STATE', 'RUN')
+        self.assertIsNone(t.last_sv)
+        self.assertIn('Purity: 0.680000', feed(t, 'DENSITY'))
+        self.assertIn('= 0.600000', feed(t, 'EXPECT X 0'))
+        self.assertIn('(0.600, 0.000, 0.000)', feed(t, 'BLOCH 0'))
+        self.assertIn('The state is mixed', feed(t, 'STATE'))
+        self.assertIn('F = <target|rho|target> = 0.800000', feed(t, 'FIDELITY |+>'))
+        self.assertIn('mixed state, purity 0.6800', feed(t, 'PRINT STATE'))
+        self.assertAlmostEqual(t._peek(0x0101), 0.6, places=6)                      # the memory map's Bloch x
+        self.assertIn('Trace distance to the simulated mixed state = 0.000000', feed(t, 'TOMOGRAPHY'))
+
+    def test_a_noisy_pair(self):
+        t = term(2, seed=3)
+        feed(t, 'NOISE depolarizing 0.2', '10 H 0', '20 CX 0, 1', 'RUN')
+        rho = t._active_state
+        self.assertTrue(is_mixed(rho))
+        for command, want in [('CONCURRENCE 0 1', '= 0.540000'), ('NEGATIVITY 0', '= 0.270000'),
+                              ('PROBS', '45.00%'), ('ENTROPY 0', 'S(A) = 1.000000 bits, of 1.105181 in the whole')]:
+            self.assertIn(want, feed(t, command))
+        self.assertAlmostEqual(np.trace(subsystem_rdm(rho, [1])).real, 1.0, places=9)
+
+    def test_reset(self):
+        t = term(2, seed=3)
+        out = feed(t, '10 H 0', '20 CX 0, 1', '30 RESET 0', '40 SAVE_EXPECT Z 1 -> z', 'RUN')
+        self.assertIn('the state is mixed', out)
+        self.assertAlmostEqual(t.variables['z'], 0.0, places=9)
+        np.testing.assert_allclose(t._active_state, np.diag([0.5, 0, 0.5, 0]), atol=1e-9)
+        out = feed(t, '10 RESET 0', '20 H 1', '30', '40', 'RUN', 'STATE')           # nothing was entangled with it
+        self.assertIn('Statevector', out)
+        self.assertIn('+0.7071', out)
+
+    def test_after_meas_the_state_is_one_shots(self):
+        t = term(2, seed=3, shots=4000)
+        feed(t, '10 H 0', '20 CX 0, 1', '30 MEAS 0 -> m', '40 SAVE_EXPECT Z 1 -> z', 'RUN')
+        self.assertAlmostEqual(t.variables['z'], 0.0, delta=0.06)                   # the mean over the shots
+        self.assertAlmostEqual(np.max(np.abs(t.last_sv)), 1.0, places=9)
+
+    def test_a_new_state_replaces_it(self):
+        t = term(1, seed=3)
+        feed(t, 'NOISE depolarizing 0.4', '10 H 0', 'RUN', 'SAMPLE 10')
+        self.assertIn('0.680000', feed(t, 'DENSITY'))                               # sampling left it alone
+        feed(t, 'SET_STATE |1>')
+        self.assertIn('= -1.000000', feed(t, 'EXPECT Z 0'))
+        feed(t, 'NOISE readout 0.2', 'RUN')                                         # a readout error leaves the state pure
+        self.assertIsNotNone(t.last_sv)
+
+
+class TestActiveNoise(unittest.TestCase):
+
+    def test_what_replaces_what(self):
+        t = term(2)
+        feed(t, 'LOCC 1 1', 'NOISE depolarizing 0.4', 'DEVICE linear 2')
+        self.assertEqual((t.noise.depol_p, t.noise.spec, t.locc.noise_param), (0.0, None, 0.0))
+        feed(t, 'NOISE depolarizing 0.1', 'LQUBITS OFF')
+        self.assertEqual((t.noise.depol_p, t.noise.spec), (0.1, 'depolarizing 0.1'))
+        self.assertIsNotNone(t.noise.model)
+        model = t.noise.model
+        feed(t, 'LQUBITS 2 CODE SURFACE 3 PHYS 0.001')
+        self.assertIsNot(t.noise.model, model)
+        self.assertEqual(t.noise.depol_p, 0.0)
+        feed(t, 'LQUBITS OFF')
+        self.assertIs(t.noise.model, model)
+        self.assertEqual((t.noise.depol_p, t.locc.noise_param), (0.1, 0.1))
+        feed(t, 'POKE $D100, 1', 'POKE $D101, 0.3', 'NOISE OFF')
+        self.assertEqual(t.noise.per_qubit, {})
+
+    def test_routing_repeats(self):
+        t = term(4, shots=100)
+        feed(t, 'DEVICE linear 6', '10 H 0', '20 CX 0, 3', '30 CX 1, 3', '40 CX 2, 0', '50 MEASURE')
+        routed = []
+        for _ in range(2):
+            t._circuit_cache_key = None
+            self.assertIn('routed onto device', feed(t, 'RUN'))
+            routed.append(t._last_transpiled)
+        self.assertEqual(*routed)
+        self.assertIn('routed onto device', feed(t, 'RUN'))                          # from the cache as well
+
+
+class TestLoccPrograms(unittest.TestCase):
+    """The BASIC a LOCC program is written in is the whole language."""
+
+    def test_data_arrays_and_random_numbers(self):
+        t = term(2, seed=3, shots=30)
+        out = feed(t, 'LOCC JOINT 2 2', '10 DATA 1, 2, 3', '20 DIM a(3)', '30 READ x, y', '40 a(1) = a(1) + x', '45 r = RND',
+                   '50 @A H 0', '60 SEND A 0 -> m', '70 IF m THEN @B X 0', '80 PRINT x; y; a(1); r', '90 MEASURE', 'RUN')
+        self.assertRegex(out, r' 1  2  1  [\d.E-]+ ')
+        self.assertEqual(t.arrays['a'][1], 1.0)                                     # each shot starts from the same arrays
+        self.assertTrue(all(k[1] == k[4] for k in t.last_counts), t.last_counts)
+
+    def test_expressions_and_arrays_of_bits(self):
+        t = term(2, seed=3, shots=20)
+        feed(t, 'LOCC JOINT 2 2', '10 i = 0', '20 SHARE A i, B i + 1', '30 SEND A i -> b(i)', '40 IF b(i) = 1 THEN @B X i + 1',
+             '50 MEASURE', 'RUN')
+        self.assertTrue(t.last_counts)
+        self.assertTrue(all(k.split('|')[1][0] == '0' for k in t.last_counts), t.last_counts)
+
+    def test_macros_and_controls(self):
+        t = term(2, seed=3, shots=200)
+        feed(t, 'LOCC JOINT 3 1', 'DEF PAIR(q) = X q : CTRL X q, q + 1', '10 @A PAIR 0', '20 @A CTRL X 0, 1, 2', '30 MEASURE', 'RUN')
+        self.assertEqual(set(t.last_counts), {'111|0'})
+
+    def test_errors(self):
+        t = term(2, shots=5)
+        out = feed(t, 'LOCC 1 1', '5 ON ERROR GOTO 100', '10 x = 1 / 0', '20 PRINT "on"', '30 @A X 0', '40 MEASURE', '50 END',
+                   '100 PRINT "trapped"; ERR', '110 RESUME NEXT', 'RUN')
+        self.assertIn('trapped 11 \non\n', out)
+        self.assertIn('MEASURE takes no qubits in LOCC mode', feed(t, '40 MEASURE 0', 'RUN'))
+        self.assertIn('UNKNOWN REGISTER: C', feed(t, '5', '10', '40 @C X 0', 'RUN'))
 
 
 class TestInputAcrossShots(unittest.TestCase):
@@ -1047,9 +1430,13 @@ class TestMacros(unittest.TestCase):
         self.assertIn('barrier', names)
         self.assertIn('rx', names)
         self.assertIn('sdg', [i.operation.name for i in qc.decompose().data] + names)
-        self.assertEqual(t._offset_qubits('RX 0.5, 1', 2), 'RX 0.5 3')
+        self.assertEqual(t._offset_qubits('RX 0.5, 1', 2), 'RX 0.5, 3')
         self.assertEqual(t._offset_qubits('H', 2), 'H')
-        self.assertEqual(t._offset_qubits('CX q, 1', 1), 'CX q 2')
+        self.assertEqual(t._offset_qubits('CX q, 1', 1), 'CX (q) + 1, 2')
+        self.assertEqual(t._offset_qubits('CTRL X 0, q + 1', 2), 'CTRL X 2, (q + 1) + 2')
+        self.assertEqual(t._offset_qubits('X data[1]', 2), 'X data[1]')
+        self.assertEqual(t._offset_qubits('BELL', 2), 'BELL @2')
+        self.assertEqual(t._offset_qubits('BELL @1', 2), 'BELL @(1) + 2')
 
     def test_registers(self):
         t = term(4)
@@ -1065,7 +1452,7 @@ class TestMacros(unittest.TestCase):
             'DEF BAD = FROB 0': 'UNKNOWN GATE: FROB',
             'DEF SHORT = CX 0': 'needs 0 param(s) and 2 qubit(s)',
             'DEF DUP = CX 1, 1': 'duplicate qubit',
-            'DEF CTL = CTRL X 0': 'needs 0 parameter(s), 1 control and 1 target',
+            'DEF CTL = CTRL X 0': 'needs 0 parameter(s), 1 or more controls and 1 target',
             'DEF CTLDUP = CTRL X 1, 1': 'duplicate qubit arguments in CTRL X',
             'DEF WHAT = CTRL FROB 0, 1': 'CTRL FROB: gate not found',
             'DEF FAR = H 7': 'OUT OF RANGE',
@@ -1155,7 +1542,7 @@ class TestRegisterStatements(unittest.TestCase):
         self.assertAlmostEqual(abs(b[0]), 1.0)                      # H then INV H
         out = feed(t, '@A FROB 0', '@A CX 0', '@A H 5')
         self.assertIn('UNKNOWN GATE: FROB', out)
-        self.assertIn('needs 0 params + 2 qubits', out)
+        self.assertIn('CX needs 0 param(s) and 2 qubit(s), got 1 arg(s)', out)
         self.assertIn('OUT OF RANGE', out)
 
     def test_lines_need_a_register(self):

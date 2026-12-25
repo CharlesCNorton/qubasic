@@ -11,13 +11,13 @@ from typing import Any
 from qubasic_core.engine import (
     ExecContext,
     IOPort,
-    QBasicBuildError,
-    QBasicError,
-    QBasicIOError,
-    QBasicRangeError,
-    QBasicRuntimeError,
-    QBasicSyntaxError,
-    QBasicUndefinedError,
+    QubasicBuildError,
+    QubasicError,
+    QubasicIOError,
+    QubasicRangeError,
+    QubasicRuntimeError,
+    QubasicSyntaxError,
+    QubasicUndefinedError,
     StdIOPort,
 )
 
@@ -25,7 +25,7 @@ from qubasic_core.engine import (
 from qubasic_core.parser import GateStmt, RawStmt, Stmt
 
 __all__ = [
-    'QBasicTerminal', 'LOCCEngine', 'ExecResult', 'ExecOutcome',
+    'QubasicTerminal', 'LOCCEngine', 'ExecResult', 'ExecOutcome',
     'ExpressionMixin', 'DisplayMixin', 'DemoMixin', 'ControlFlowMixin',
     'LOCCMixin', 'LOCCCommandsMixin', 'LOCCExecutionMixin',
     'NoiseMixin', 'StateDisplayMixin', 'HELP_TEXT', 'BANNER_ART',
@@ -34,8 +34,8 @@ __all__ = [
     'SubroutineMixin', 'DebugMixin', 'ProgramMgmtMixin', 'ProfilerMixin',
     'TerminalProtocol',
     'Engine', 'ExecutorMixin',
-    'QBasicError', 'QBasicSyntaxError', 'QBasicRuntimeError',
-    'QBasicBuildError', 'QBasicRangeError', 'QBasicIOError', 'QBasicUndefinedError',
+    'QubasicError', 'QubasicSyntaxError', 'QubasicRuntimeError',
+    'QubasicBuildError', 'QubasicRangeError', 'QubasicIOError', 'QubasicUndefinedError',
     'IOPort', 'StdIOPort',
     'Stmt', 'GateStmt', 'RawStmt', 'parse_stmt',
     'ExecContext', 'Scope',
@@ -44,17 +44,31 @@ __all__ = [
     'run', 'Session',
 ]
 
+# The names the classes had before, for code that imports them.
+_EARLIER_NAMES = {
+    'QBasicTerminal': 'qubasic_core.terminal',
+    'QBasicError': 'qubasic_core.engine',
+    'QBasicSyntaxError': 'qubasic_core.engine',
+    'QBasicRuntimeError': 'qubasic_core.engine',
+    'QBasicBuildError': 'qubasic_core.engine',
+    'QBasicRangeError': 'qubasic_core.engine',
+    'QBasicIOError': 'qubasic_core.engine',
+    'QBasicUndefinedError': 'qubasic_core.engine',
+}
+__all__ += list(_EARLIER_NAMES)
+
 __version__ = '0.34.0'
 
 def __getattr__(name: str) -> Any:
     """Lazy import heavy modules on first access."""
     _lazy_imports = {
+        **_EARLIER_NAMES,
         'GATE_TABLE': 'qubasic_core.parser',
         'GATE_ALIASES': 'qubasic_core.parser',
         'LOCCEngine': 'qubasic_core.locc',
         'ExecResult': 'qubasic_core.engine',
         'ExecOutcome': 'qubasic_core.engine',
-        'QBasicTerminal': 'qubasic_core.terminal',
+        'QubasicTerminal': 'qubasic_core.terminal',
         'Engine': 'qubasic_core.terminal',
         'ExecutorMixin': 'qubasic_core.circuits',
         'ExpressionMixin': 'qubasic_core.expression',

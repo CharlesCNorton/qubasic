@@ -4,6 +4,7 @@ screen control and files.
 
 from __future__ import annotations
 
+import codecs
 import colorsys
 import fnmatch
 import io
@@ -16,26 +17,42 @@ import sys
 import time
 import wave
 import zlib
-from collections.abc import MutableMapping
+from collections.abc import Iterator, MutableMapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import IO, Any, Callable
 
 import numpy as np
 
 from qubasic_core.engine import NullIO
-from qubasic_core.expression import Record, fixed_length, is_string_kind, next_column
+from qubasic_core.expression import (
+    CP437,
+    ELEMENT_FORMAT,
+    Double,
+    LValue,
+    Record,
+    _asc,
+    array_bytes,
+    bytes_of,
+    fixed_length,
+    is_string_kind,
+    next_column,
+    round_half_even,
+    store_bytes,
+    text_of,
+)
 from qubasic_core.host import LanguageHost
 from qubasic_core.parser import PrintUsingStmt, _top_split, parse_stmt
 
 # ---------------------------------------------------------------------------
-# QBASIC graphics as a framebuffer: the SCREEN modes, their palettes, and the
+# QUBASIC graphics as a framebuffer: the SCREEN modes, their palettes, and the
 # drawing operations PSET, LINE, CIRCLE, PAINT, DRAW, POINT, VIEW, WINDOW,
 # PMAP, GET and PUT, with the picture shown as terminal text or saved as PNG.
 #
-# Coordinates follow QBASIC. Physical pixels count from the top left of the
-# screen; VIEW restricts drawing to a viewport, and WINDOW gives logical
-# coordinates that map onto it (y grows upward unless WINDOW SCREEN). The
-# graphics cursor is the last point referenced, the origin of STEP and of DRAW.
+# Physical pixels count from the top left of the screen; VIEW restricts drawing
+# to a viewport, and WINDOW gives logical coordinates that map onto it (y grows
+# upward unless WINDOW SCREEN). The graphics cursor is the last point
+# referenced, the origin of STEP and of DRAW.
 # ---------------------------------------------------------------------------
 
 # mode -> (width, height, colours)
@@ -95,9 +112,10 @@ def vga_long(c: int) -> tuple[int, int, int]:
 
 
 
-# The font QBASIC prints with on a graphics SCREEN: printable ASCII, eight
-# bytes a character, top row first, the high bit the leftmost pixel. Other
-# characters print as a hollow box.
+# The font PRINT uses on a graphics SCREEN: printable ASCII, eight bytes a
+# character, top row first, the high bit the leftmost pixel, and code page
+# 437's shades, blocks and box drawings (_block_glyphs). Other characters print
+# as a hollow box.
 FONT_8X8 = bytes.fromhex(
     '0000000000000000183c3c18180018006c6c4800000000006c6cfe6cfe6c6c00307cc0780cf8300000c6cc183066c600'
     '386c3876dccc76006060c000000000001830606060301800603018181830600000663cff3c660000003030fc30300000'
@@ -119,12 +137,124 @@ FONT_8X8 = bytes.fromhex(
 _MISSING_GLYPH = bytes.fromhex('7e42424242427e00')
 
 
+def _box_glyph(up: int, right: int, down: int, left: int) -> bytes:
+    """A box-drawing character from the weight of its four arms (0 none, 1
+    single, 2 double). A double line is the outline of a channel, so channels
+    that meet open into each other; a single line stops at a double one it
+    meets and passes through one it crosses."""
+    channel = {(y, x) for y in range(8) for x in range(8)
+               if 2 <= x <= 6 and (up == 2 and y <= 4 or down == 2 and y >= 2)
+               or 2 <= y <= 4 and (left == 2 and x <= 6 or right == 2 and x >= 2)}
+
+    def inside(y: int, x: int) -> bool:
+        return (min(max(y, 0), 7), min(max(x, 0), 7)) in channel
+
+    ink = {(y, x) for y, x in channel
+           if not all(inside(y + dy, x + dx) for dy, dx in ((-1, 0), (1, 0), (0, -2), (0, -1), (0, 1), (0, 2)))}
+    crossed = 2 in (left, right)
+    if up == 1 or down == 1:
+        top = 0 if up == 1 else 4 if crossed else 3
+        bottom = 7 if down == 1 else 2 if crossed else 3
+        ink |= {(y, x) for y in range(top, bottom + 1) for x in (3, 4)}
+    crossed = 2 in (up, down)
+    if left == 1 or right == 1:
+        first = 0 if left == 1 else 5 if crossed else 3
+        last = 7 if right == 1 else 3 if crossed else 4
+        ink |= {(3, x) for x in range(first, last + 1)}
+    return bytes(sum(0x80 >> x for x in range(8) if (y, x) in ink) for y in range(8))
+
+
+def _block_glyphs() -> dict[str, bytes]:
+    """The glyphs of code page 437's shades, blocks and box drawings."""
+    import unicodedata
+    glyphs = {'\u2591': bytes.fromhex('2288228822882288'), '\u2592': bytes.fromhex('55aa55aa55aa55aa'),
+              '\u2593': bytes.fromhex('db77dbeedb77dbee'), '\u2588': b'\xff' * 8, '\u2584': bytes(4) + b'\xff' * 4,
+              '\u2580': b'\xff' * 4 + bytes(4), '\u258c': b'\xf0' * 8, '\u2590': b'\x0f' * 8,
+              '\u25a0': bytes.fromhex('00003c3c3c3c0000')}
+    arms = {'UP': (0,), 'RIGHT': (1,), 'DOWN': (2,), 'LEFT': (3,), 'VERTICAL': (0, 2), 'HORIZONTAL': (1, 3)}
+    for ch in CP437[179:219]:
+        words = unicodedata.name(ch, '').removeprefix('BOX DRAWINGS ').split()
+        if not words or ch in glyphs:
+            continue
+        weight = 2 if words[0] == 'DOUBLE' else 1
+        weights = [0, 0, 0, 0]
+        for k, word in enumerate(words):
+            after = words[k + 1] if k + 1 < len(words) else ''
+            for arm in arms.get(word, ()):
+                weights[arm] = {'SINGLE': 1, 'DOUBLE': 2}.get(after, weight)
+        glyphs[ch] = _box_glyph(*weights)
+    return glyphs
+
+
+_BLOCKS = _block_glyphs()
+
+
 def glyph(ch: str) -> bytes:
-    """The eight rows of a character in FONT_8X8."""
+    """The eight rows of a character."""
     code = ord(ch)
     if 32 <= code < 127:
         return FONT_8X8[(code - 32) * 8:(code - 31) * 8]
-    return _MISSING_GLYPH
+    return _BLOCKS.get(ch, _MISSING_GLYPH)
+
+
+# What the screen shows for the control codes PRINT does not act on.
+CONTROL_GLYPHS = str.maketrans({1: '\u263a', 2: '\u263b', 3: '\u2665', 4: '\u2666', 5: '\u2663', 6: '\u2660',
+                                14: '\u266b', 15: '\u263c', 16: '\u25ba', 17: '\u25c4', 18: '\u2195', 19: '\u203c',
+                                20: '\u00b6', 21: '\u00a7', 22: '\u25ac', 23: '\u21a8', 24: '\u2191', 25: '\u2193',
+                                26: '\u2192'})
+
+
+# mode -> (bits a pixel takes in each plane, planes): how GET lays a picture out
+# in its array and PAINT reads a pattern.
+_DEPTH = {1: (2, 1), 2: (1, 1), 7: (1, 4), 8: (1, 4), 9: (1, 4), 10: (1, 2), 11: (1, 1), 12: (1, 4), 13: (8, 1)}
+
+
+def image_size(width: int, height: int, mode: int) -> int:
+    """The bytes of a picture after its header; `width` counts the bits of a row."""
+    return (width + 7) // 8 * _DEPTH[mode][1] * height
+
+
+def _packed(pixels: np.ndarray, mode: int) -> bytes:
+    """Rows of colour numbers as the bytes of the mode: plane after plane for
+    each row, blue first, the leftmost pixel in the highest bits."""
+    bits, planes = _DEPTH[mode]
+    rows, width = pixels.shape
+    if bits == 8:
+        return pixels.astype(np.uint8).tobytes()
+    if bits == 2:
+        return np.packbits(np.stack([pixels >> 1 & 1, pixels & 1], axis=2).reshape(rows, 2 * width), axis=1).tobytes()
+    return np.packbits(pixels[:, None, :] >> np.arange(planes)[None, :, None] & 1, axis=2).tobytes()
+
+
+def _unpacked(data: bytes, width: int, rows: int, mode: int) -> np.ndarray:
+    """The colour numbers of rows `width` bits wide (_packed's inverse)."""
+    bits, planes = _DEPTH[mode]
+    raw = np.frombuffer(data, dtype=np.uint8)
+    if bits == 8:
+        return raw.reshape(rows, width // 8).astype(int)
+    flat = np.unpackbits(raw.reshape(rows, planes, -1), axis=2)[:, :, :width].astype(int)
+    if bits == 2:
+        return flat[:, 0, 0:width // 2 * 2:2] * 2 + flat[:, 0, 1:width // 2 * 2:2]
+    return (flat << np.arange(planes)[None, :, None]).sum(axis=1)
+
+
+def image_bytes(block: np.ndarray, mode: int) -> bytes:
+    """What GET stores: the bits of a row, the number of rows, the rows."""
+    rows, width = block.shape
+    return struct.pack('<HH', width * _DEPTH[mode][0], rows) + _packed(block.astype(int), mode)
+
+
+def image_of(data: bytes, width: int, height: int, mode: int) -> np.ndarray:
+    """The picture PUT draws from the rows GET stored."""
+    return _unpacked(data, width, height, mode)
+
+
+def tile_of(data: bytes, mode: int) -> np.ndarray:
+    """PAINT's pattern: rows of eight pixels (four in SCREEN 1), a byte for
+    each plane of a row; in SCREEN 13 a byte is the colour of a whole row."""
+    planes = _DEPTH[mode][1]
+    data = data.ljust(-(-len(data) // planes) * planes, b'\0')
+    return _unpacked(data, 8, len(data) // planes, mode)
 
 
 class Canvas:
@@ -146,6 +276,7 @@ class Canvas:
         self.last = (float(self.width // 2), float(self.height // 2))   # logical
         self.draw_angle = 0.0            # DRAW A/TA, degrees counterclockwise
         self.draw_scale = 4              # DRAW S: units of 1/4 pixel
+        self.text_lines = 30 if self.height == 480 else 25
         self.drawn = False
 
     # ── coordinates ─────────────────────────────────────────────────────
@@ -328,7 +459,7 @@ class Canvas:
         a0 = 0.0 if start is None else start
         a1 = 2 * math.pi if end is None else end
         for a in (a0, a1):
-            if abs(a) > 2 * math.pi + 1e-9:
+            if abs(a) > 2 * math.pi + 1e-6:             # a SINGLE holds 2 * PI to 7 digits
                 raise ValueError("CIRCLE angles must lie in -2*PI to 2*PI")
         radius0, radius1 = a0 < 0, a1 < 0
         a0, a1 = abs(a0), abs(a1)
@@ -355,8 +486,10 @@ class Canvas:
 
     # ── PAINT ───────────────────────────────────────────────────────────
 
-    def paint(self, x: float, y: float, c: int | None = None, border: int | None = None) -> None:
-        """Flood-fill from (x, y) up to pixels of the border colour."""
+    def paint(self, x: float, y: float, c: int | None = None, border: int | None = None,
+              pattern: np.ndarray | None = None) -> None:
+        """Flood-fill from (x, y) up to pixels of the border colour, with a
+        colour or with a pattern repeated from the screen's corner."""
         from scipy import ndimage
         col = self.color_or_fg(c)
         edge = col if border is None else int(border)
@@ -370,7 +503,11 @@ class Canvas:
             return
         labels, _ = ndimage.label(region != edge)
         mask = labels == labels[py - vy1, px - vx1]
-        region[mask] = col
+        if pattern is None:
+            region[mask] = col
+        else:
+            ys, xs = np.nonzero(mask)
+            region[ys, xs] = pattern[(ys + vy1) % pattern.shape[0], (xs + vx1) % pattern.shape[1]]
         self.drawn = True
 
     # ── DRAW ────────────────────────────────────────────────────────────
@@ -482,6 +619,7 @@ class Canvas:
         if px < 0 or py < 0 or px + w > self.width or py + h > self.height:
             raise ValueError("PUT: the image leaves the screen")
         target = self.pixels[py:py + h, px:px + w]
+        block = block.astype(target.dtype)
         top = self.colors - 1
         if action == 'PSET':
             target[:] = block
@@ -507,10 +645,16 @@ class Canvas:
     # ── text ────────────────────────────────────────────────────────────
 
     def text_grid(self) -> tuple[int, int, int]:
-        """(columns, rows, cell height) of QBASIC's text in this mode: 8-pixel
-        wide cells, 25 rows on 200- and 350-line screens, 30 on 480 lines."""
-        rows = 30 if self.height == 480 else 25
-        return self.width // 8, rows, self.height // rows
+        """(columns, rows, cell height) of the text in this mode: 8-pixel wide
+        cells, 25 rows on 200- and 350-line screens and 30 on 480 lines unless
+        WIDTH chose others."""
+        return self.width // 8, self.text_lines, self.height // self.text_lines
+
+    def set_text_rows(self, rows: int | None) -> None:
+        """WIDTH , rows: 43 rows on 350 lines and 60 on 480 fit 8-line cells."""
+        if rows is not None and rows not in {200: (25,), 350: (25, 43), 480: (30, 60)}.get(self.height, (25,)):
+            raise ValueError(f"ILLEGAL FUNCTION CALL: {rows} text rows on SCREEN {self.mode}")
+        self.text_lines = rows or self.text_lines
 
     def draw_char(self, ch: str, col: int, row: int) -> None:
         """Draw a character in text cell (col, row), counted from 0, in the
@@ -545,7 +689,9 @@ class Canvas:
         found = FONT_8X8.find(bytes(rows))
         while found >= 0 and found % 8:
             found = FONT_8X8.find(bytes(rows), found + 1)
-        return 32 + found // 8 if found >= 0 else 0
+        if found < 0:
+            return next((_asc(ch) for ch, shape in _BLOCKS.items() if shape == bytes(rows)), 0)
+        return 32 + found // 8
 
     def set_palette(self, attribute: int | None = None, color: int | None = None) -> None:
         if attribute is None:
@@ -670,11 +816,10 @@ def _match_paren(text: str, start: int) -> int:
 
 @dataclass
 class GraphicsState:
-    """A graphics SCREEN's state: the canvas, GET's sprites, the text cursor on
+    """A graphics SCREEN's state: the canvas, the text cursor on
     the canvas, the VGA palette ports, and how this run's frames are drawn."""
 
     canvas: Canvas | None = None                                              # the SCREEN's pixels, None in text mode
-    sprites: dict[tuple[str, int], np.ndarray] = field(default_factory=dict)  # GET's blocks by (array, index)
     row: int = 1                                                              # the text cursor on a graphics screen,
     col: int = 1                                                              # counted from 1 as LOCATE counts
     dac_index: int = 0                                                        # the VGA palette ports' state
@@ -686,12 +831,18 @@ class GraphicsState:
     run_start: float = 0.0
 
 
+# X or = and the type byte and two place bytes VARPTR$ gives.
+_RE_POINTER = re.compile('([Xx=])[\x02\x03\x04\x08\x14](.)(.)', re.DOTALL)
+
+
 class GraphicsMixin(LanguageHost):
-    """QBASIC's graphics statements on a Canvas."""
+    """The graphics statements, on a Canvas."""
 
     def _init_graphics(self) -> None:
         self.graphics = GraphicsState()
         self._def_seg: int | None = None            # DEF SEG: the segment PEEK and POKE address
+        self._array_segments: dict[int, tuple[Any, str]] = {}      # VARSEG's segments: (array, element type)
+        self._pointers: dict[tuple[Any, ...], tuple[int, LValue]] = {}     # what VARPTR$ has pointed at
 
     # ── helpers ─────────────────────────────────────────────────────────
 
@@ -742,7 +893,6 @@ class GraphicsMixin(LanguageHost):
             self.graphics.canvas = None
             return
         self.graphics.canvas = Canvas(mode)
-        self.graphics.sprites.clear()
         self.graphics.row = self.graphics.col = 1
 
     def _gfx_begin_run(self) -> None:
@@ -807,8 +957,7 @@ class GraphicsMixin(LanguageHost):
 
     def _gfx_print(self, text: str, newline: bool) -> None:
         """Draw printed text on the graphics screen at its text cursor, wrapping
-        at the right edge and scrolling the screen up past the bottom row, as
-        QBASIC prints on a graphics SCREEN."""
+        at the right edge and scrolling the screen up past the bottom row."""
         c = self.graphics.canvas
         if c is None:
             return
@@ -848,18 +997,31 @@ class GraphicsMixin(LanguageHost):
         self._def_seg = None if m.group(1) is None else int(self._eval_with_vars(m.group(1), run_vars)) & 0xFFFF
         return True
 
+    def _array_segment(self, name: str) -> int:
+        """VARSEG of an array: the segment through which PEEK, POKE, BSAVE and
+        BLOAD reach its memory."""
+        array = self.arrays[name]
+        for seg, (held, _) in self._array_segments.items():
+            if held is array:
+                return seg
+        seg = 0x4000 + len(self._array_segments)
+        self._array_segments[seg] = (array, self._array_kind(name))
+        return seg
+
     def _segment_read(self, offset: int) -> int:
         """PEEK under DEF SEG: a byte of the emulated PC memory."""
         seg = self._def_seg or 0
+        if seg in self._array_segments:
+            return array_bytes(*self._array_segments[seg], offset, 1)[0]
         linear = seg * 16 + offset
         if seg == 0xA000:
             c = self._video13()
             return int(c.pixels.flat[offset]) if c is not None and 0 <= offset < c.pixels.size else 0
         if seg in (0xB800, 0xB000):
             cell, attr = divmod(offset, 2)
-            row, col = divmod(cell, 80)
-            if 0 <= row < 25:
-                return self.screen.attrs[row][col] if attr else ord(self.screen.cells[row][col])
+            row, col = divmod(cell, self.screen.width)
+            if 0 <= row < self.screen.rows:
+                return self.screen.attrs[row][col] if attr else _asc(self.screen.cells[row][col]) & 0xFF
             return 0
         if 0x46C <= linear <= 0x46F:                     # BIOS ticks since midnight
             ticks = int(self._seconds_since_midnight() * 18.2065)
@@ -870,21 +1032,23 @@ class GraphicsMixin(LanguageHost):
         """POKE under DEF SEG."""
         seg = self._def_seg or 0
         value = int(value) & 0xFF
-        if seg == 0xA000:
+        if seg in self._array_segments:
+            store_bytes(*self._array_segments[seg], offset, bytes([value]))
+        elif seg == 0xA000:
             c = self._video13()
             if c is not None and 0 <= offset < c.pixels.size:
                 c.pixels.flat[offset] = value
                 c.drawn = True
         elif seg in (0xB800, 0xB000):
             cell, attr = divmod(offset, 2)
-            row, col = divmod(cell, 80)
-            if 0 <= row < 25:
+            row, col = divmod(cell, self.screen.width)
+            if 0 <= row < self.screen.rows:
                 if attr:
                     self.screen.attrs[row][col] = value
                 else:
-                    self.screen.cells[row][col] = chr(value)
+                    ch = self.screen.cells[row][col] = CP437[value]
                     if self._on_terminal() and not getattr(self.io, 'replay', False):
-                        self.io.write(f'\x1b7\x1b[{row + 1};{col + 1}H{chr(value)}\x1b8')
+                        self.io.write(f'\x1b7\x1b[{row + 1};{col + 1}H{ch.translate(CONTROL_GLYPHS)}\x1b8')
 
     def _video13(self) -> Canvas | None:
         """SCREEN 13's canvas, whose pixels are the bytes at &HA000; in other
@@ -902,7 +1066,7 @@ class GraphicsMixin(LanguageHost):
         """INP(port): the VGA status (&H3DA, vertical retrace at 70 Hz), palette
         data (&H3C9), the keyboard (&H60, the scan code of the last key); other
         ports read 0."""
-        p = int(port)
+        p = int(port) & 0xFFFF
         if p == 0x3DA:
             phase = (time.monotonic() * 70) % 1
             return 9 if phase < 0.15 else 0
@@ -927,7 +1091,7 @@ class GraphicsMixin(LanguageHost):
         parts = _top_split(m.group(1))
         if len(parts) != 2:
             raise ValueError("SYNTAX ERROR: OUT port, value")
-        port = int(self._eval_with_vars(parts[0], run_vars))
+        port = int(self._eval_with_vars(parts[0], run_vars)) & 0xFFFF
         value = int(self._eval_with_vars(parts[1], run_vars)) & 0xFF
         if port == 0x3C8:
             self.graphics.dac_index, self.graphics.dac_rgb = value, []
@@ -958,7 +1122,8 @@ class GraphicsMixin(LanguageHost):
 
     def _stmt_bsave(self, stmt: str, run_vars: MutableMapping[str, Any]) -> bool:
         """BSAVE file$, offset, length — write bytes of the DEF SEG segment
-        with QBASIC's 7-byte header."""
+        after a 7-byte header: a marker, the segment, the offset and the
+        length."""
         m = re.match(r'BSAVE\s+(.+)$', stmt.strip(), re.IGNORECASE)
         if not m:
             return False
@@ -966,11 +1131,13 @@ class GraphicsMixin(LanguageHost):
         if len(parts) != 3:
             raise ValueError("SYNTAX ERROR: BSAVE file$, offset, length")
         path = self._basic_path(self._file_name_value(parts[0], run_vars), 'BSAVE')
-        offset = int(self._eval_with_vars(parts[1], run_vars))
-        length = int(self._eval_with_vars(parts[2], run_vars))
+        offset = int(self._eval_with_vars(parts[1], run_vars)) & 0xFFFF
+        length = int(self._eval_with_vars(parts[2], run_vars)) & 0xFFFF
         if self._def_seg is None:
             raise ValueError("ILLEGAL FUNCTION CALL: BSAVE needs DEF SEG")
-        data = bytes(self._segment_read(offset + k) for k in range(length))
+        held = self._array_segments.get(self._def_seg)
+        data = array_bytes(*held, offset, length) if held and length else bytes(
+            self._segment_read(offset + k) for k in range(length))
         header = bytes([0xFD]) + struct.pack('<HHH', self._def_seg, offset & 0xFFFF, length & 0xFFFF)
         with open(path, 'wb') as fh:
             fh.write(header + data)
@@ -994,7 +1161,10 @@ class GraphicsMixin(LanguageHost):
         if len(parts) > 1:
             if self._def_seg is None:
                 raise ValueError("ILLEGAL FUNCTION CALL: BLOAD to an offset needs DEF SEG")
-            seg, offset = self._def_seg, int(self._eval_with_vars(parts[1], run_vars))
+            seg, offset = self._def_seg, int(self._eval_with_vars(parts[1], run_vars)) & 0xFFFF
+        if seg in self._array_segments:
+            store_bytes(*self._array_segments[seg], offset, raw[7:7 + length])
+            return True
         saved, self._def_seg = self._def_seg, seg
         try:
             for k, b in enumerate(raw[7:7 + length]):
@@ -1092,9 +1262,15 @@ class GraphicsMixin(LanguageHost):
         c = self._gfx()
         x, y, pos = self._gfx_coord(stmt, m.end(), run_vars)
         fields = self._gfx_rest(stmt, pos)
-        paint = self._gfx_opt(fields, 0, run_vars)
+        fill = self._safe_eval(fields[0], extra_ns=run_vars) if fields and fields[0].strip() else None
         border = self._gfx_opt(fields, 1, run_vars)
-        c.paint(x, y, None if paint is None else int(paint), None if border is None else int(border))
+        edge = None if border is None else int(border)
+        if isinstance(fill, str):
+            if not fill:
+                raise ValueError("ILLEGAL FUNCTION CALL: PAINT with an empty pattern")
+            c.paint(x, y, None, edge, pattern=tile_of(bytes_of(fill), c.mode))
+        else:
+            c.paint(x, y, None if fill is None else round_half_even(fill), edge)
         return True
 
     def _gfx_draw(self, stmt: str, run_vars: MutableMapping[str, Any]) -> bool:
@@ -1104,8 +1280,22 @@ class GraphicsMixin(LanguageHost):
         commands = self._safe_eval(m.group(1), extra_ns=run_vars)
         if not isinstance(commands, str):
             raise ValueError("TYPE MISMATCH: DRAW takes a string")
-        self._gfx().draw(commands)
+        self._gfx().draw(self._follow_pointers(commands, run_vars))
         return True
+
+    def _follow_pointers(self, commands: str, run_vars: MutableMapping[str, Any]) -> str:
+        """A DRAW or PLAY string with what VARPTR$ stands for in its place:
+        the commands of the string after X, the number after =."""
+        def value(m: re.Match) -> str:
+            at = _asc(m.group(2)) + 256 * _asc(m.group(3))
+            held = next((lv for n, lv in self._pointers.values() if n == at), None)
+            if held is None:
+                raise ValueError("ILLEGAL FUNCTION CALL: no variable there (use VARPTR$)")
+            v = self._read_lvalue(held, run_vars)
+            if isinstance(v, str) != (m.group(1) in 'Xx'):
+                raise ValueError("TYPE MISMATCH: X takes a string's VARPTR$ and = a number's")
+            return self._follow_pointers(v, run_vars) if isinstance(v, str) else f'{v:g}'
+        return _RE_POINTER.sub(value, commands)
 
     def _gfx_view(self, stmt: str, run_vars: MutableMapping[str, Any]) -> bool:
         m = re.match(r'\s*VIEW\b\s*(SCREEN\b)?\s*', stmt, re.IGNORECASE)
@@ -1113,7 +1303,7 @@ class GraphicsMixin(LanguageHost):
             return False
         vp = re.match(r'\s*VIEW\s+PRINT\b\s*(?:(.+?)\s+TO\s+(.+))?$', stmt, re.IGNORECASE)
         if vp:
-            rows = self.graphics.canvas.text_grid()[1] if self.graphics.canvas is not None else 25
+            rows = self.graphics.canvas.text_grid()[1] if self.graphics.canvas is not None else self.screen.rows
             if vp.group(1) is None:
                 self.screen.top, self.screen.bottom = 1, rows
             else:
@@ -1167,9 +1357,11 @@ class GraphicsMixin(LanguageHost):
         m = re.match(r'\s*PALETTE\b\s*(USING\b)?\s*(.*)$', stmt, re.IGNORECASE)
         if not m:
             return False
+        if self.graphics.canvas is None:           # the text screen's colours are the terminal's
+            return True
         c = self._gfx()
         if m.group(1):
-            name = re.match(r'([A-Za-z_]\w*[%&!#]?)', m.group(2).strip())
+            name = re.match(r'([A-Za-z_][\w.]*[%&!#]?)', m.group(2).strip())
             if not name or name.group(1) not in self.arrays:
                 raise ValueError("PALETTE USING needs an array")
             values = list(self.arrays[name.group(1)])
@@ -1190,13 +1382,14 @@ class GraphicsMixin(LanguageHost):
         """PCOPY source, destination: one display page here, so nothing moves."""
         return bool(re.match(r'\s*PCOPY\b', stmt, re.IGNORECASE))
 
-    def _gfx_array_target(self, text: str, run_vars: MutableMapping[str, Any]) -> tuple[str, int]:
-        m = re.match(r'\s*([A-Za-z_]\w*[%&!#]?)\s*(?:\((.*)\))?\s*$', text)
+    def _gfx_array_target(self, text: str, run_vars: MutableMapping[str, Any]) -> tuple[Any, int, str]:
+        """(array, byte offset, element type) of the array, or the element a
+        picture starts at, that GET or PUT names."""
+        m = re.match(r'\s*([A-Za-z_][\w.]*[%&!#]?)\s*(?:\((.*)\))?\s*$', text)
         if not m:
             raise ValueError(f"SYNTAX ERROR: expected an array, got {text.strip()!r}")
-        name = m.group(1)
-        index = int(self._gfx_num(m.group(2), run_vars)) if m.group(2) and m.group(2).strip() else 0
-        return name, index
+        subs = [self._gfx_num(s, run_vars) for s in self._split_arg_list(m.group(2))] if (m.group(2) or '').strip() else []
+        return self._memory_index(m.group(1), subs)
 
     def _gfx_get(self, stmt: str, run_vars: MutableMapping[str, Any]) -> bool:
         m = re.match(r'\s*GET\b\s*(?=STEP\b|\()', stmt, re.IGNORECASE)
@@ -1212,12 +1405,8 @@ class GraphicsMixin(LanguageHost):
         fields = self._gfx_rest(stmt, pos)
         if len(fields) != 1:
             raise ValueError("SYNTAX ERROR: GET (x1, y1)-(x2, y2), array")
-        name, index = self._gfx_array_target(fields[0], run_vars)
-        block = c.get_block(x1, y1, x2, y2)
-        self.graphics.sprites[(name.upper(), index)] = block
-        if name in self.arrays and len(self.arrays[name]) >= 2:
-            h, w = block.shape
-            self.arrays[name][0], self.arrays[name][1] = float(w), float(h)
+        array, offset, kind = self._gfx_array_target(fields[0], run_vars)
+        store_bytes(array, kind, offset, image_bytes(c.get_block(x1, y1, x2, y2), c.mode))
         return True
 
     def _gfx_put(self, stmt: str, run_vars: MutableMapping[str, Any]) -> bool:
@@ -1229,13 +1418,16 @@ class GraphicsMixin(LanguageHost):
         fields = self._gfx_rest(stmt, pos)
         if not fields:
             raise ValueError("SYNTAX ERROR: PUT (x, y), array[, action]")
-        name, index = self._gfx_array_target(fields[0], run_vars)
+        array, offset, kind = self._gfx_array_target(fields[0], run_vars)
         action = fields[1].strip().upper() if len(fields) > 1 and fields[1].strip() else 'XOR'
         if action not in _PUT_ACTIONS:
             raise ValueError(f"SYNTAX ERROR: PUT action {action}")
-        block = self.graphics.sprites.get((name.upper(), index))
-        if block is None:
-            raise ValueError(f"ILLEGAL FUNCTION CALL: {name} holds no image (use GET first)")
+        width, height = struct.unpack('<HH', array_bytes(array, kind, offset, 4))
+        room = max(len(array) * struct.calcsize('<' + ELEMENT_FORMAT[kind]) - offset - 4, 0)
+        need = image_size(width, height, c.mode)
+        if not width or not height or need > room:
+            raise ValueError(f"ILLEGAL FUNCTION CALL: {fields[0].strip()} holds no image (use GET first)")
+        block = image_of(array_bytes(array, kind, offset + 4, need), width, height, c.mode)
         c.put_block(x, y, block, action)
         c.last = (x, y)
         return True
@@ -1264,11 +1456,11 @@ class GraphicsMixin(LanguageHost):
 # ---------------------------------------------------------------------------
 # QUBASIC sound: PLAY's music macro language, SOUND and BEEP. At an
 # interactive terminal with AUDIO ON they play through the speaker, foreground
-# music (MF, the default) holding the program until it ends as in QBASIC and
-# background music (MB) queueing behind what is playing; everywhere they are
+# music (MF, the default) holding the program until it ends and background
+# music (MB) queueing behind what is playing; everywhere they are
 # also gathered into a waveform that SAVEWAV writes as a WAV file.
 #
-# PLAY follows QBASIC: notes A-G with # or + (sharp) and - (flat), N n (note
+# PLAY takes notes A-G with # or + (sharp) and - (flat), N n (note
 # number 0-84, 0 a rest), O n (octave 0-6, middle C starts octave 3), < and >,
 # L n (default length 1-64), T n (tempo, quarter notes a minute, 32-255),
 # P n or R n (pause), dots (each adds half the previous value), MN, ML and
@@ -1289,7 +1481,7 @@ def note_frequency(n: int) -> float:
 
 @dataclass
 class PlayState:
-    """What PLAY remembers between strings, as QBASIC does."""
+    """What PLAY remembers from one string to the next."""
     tempo: int = 120
     length: int = 4
     octave: int = 4
@@ -1433,7 +1625,7 @@ def wav_bytes(samples: np.ndarray, rate: int = SAMPLE_RATE) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# The keyboard, as QBASIC's INKEY$ and event traps see it: a key with a
+# The keyboard, as INKEY$ and the event traps see it: a key with a
 # character reads as that character, any other key as CHR$(0) followed by its
 # scan code. KEY(1)-KEY(10) trap F1-F10, KEY(11)-KEY(14) the up, left, right
 # and down arrows, KEY(30) and KEY(31) F11 and F12, and KEY(15)-KEY(25) the
@@ -1667,7 +1859,7 @@ class SoundMixin(LanguageHost):
         text = self._safe_eval(m.group(1), extra_ns=run_vars)
         if not isinstance(text, str):
             raise ValueError("TYPE MISMATCH: PLAY takes a string")
-        events = parse_play(text, self.sound.play)
+        events = parse_play(self._follow_pointers(text, run_vars), self.sound.play)
         self.sound.events.extend(events)
         self._sound_out(events, self.sound.play.background)
         return True
@@ -1677,14 +1869,14 @@ class SoundMixin(LanguageHost):
         m = re.match(r'\s*SOUND\b\s*(.*)$', stmt, re.IGNORECASE)
         if not m:
             return False
-        parts = [p.strip() for p in m.group(1).split(',')]
+        parts = [p.strip() for p in _top_split(m.group(1))]
         if len(parts) != 2 or not all(parts):
             raise ValueError("SYNTAX ERROR: SOUND frequency, duration")
         freq = float(self._eval_with_vars(parts[0], run_vars))
         ticks = float(self._eval_with_vars(parts[1], run_vars))
-        if not (37 <= freq <= 32767) or not 0 <= ticks <= 65535:
+        if not (37 <= freq <= 32767 or freq == 0) or not 0 <= ticks <= 65535:
             raise ValueError(f"ILLEGAL FUNCTION CALL: SOUND {freq:g}, {ticks:g}")
-        tone = (0.0 if freq >= 32767 else freq, ticks / TICKS_PER_SECOND)
+        tone = (0.0 if freq >= 32767 else freq, ticks / TICKS_PER_SECOND)      # 0 and 32767 are a rest
         self.sound.events.append(tone)
         self._sound_out([tone], self.sound.play.background)
         return True
@@ -1729,10 +1921,13 @@ class SoundMixin(LanguageHost):
 
 @dataclass
 class TextScreen:
-    """QBASIC's 80x25 text screen, kept beside the terminal for SCREEN(), CSRLIN
-    and the text video memory at &HB800: its characters and attributes, the
-    cursor, the rows VIEW PRINT scrolls, and the COLOR codes."""
+    """The text screen, 80x25 unless WIDTH changes it, kept beside the
+    terminal for SCREEN(), CSRLIN and the text video memory at &HB800: its
+    characters and attributes, the cursor, the rows VIEW PRINT scrolls, and the
+    COLOR codes."""
 
+    width: int = 80
+    rows: int = 25
     cells: list[list[str]] = field(default_factory=lambda: [[' '] * 80 for _ in range(25)])  # characters by row
     attrs: list[list[int]] = field(default_factory=lambda: [[7] * 80 for _ in range(25)])    # attributes by row
     row: int = 1                                                                             # cursor row (CSRLIN), counted from 1
@@ -1744,42 +1939,53 @@ class TextScreen:
 
 
 class ScreenMixin(LanguageHost):
-    """Screen control commands for QBasicTerminal."""
+    """Screen control commands for the terminal."""
 
     def _init_screen(self) -> None:
         self.screen = TextScreen()
         self._prompt: str = '] '
 
-    def _text_put(self, text: str, newline: bool, col: int) -> None:
-        """Copy printed text onto the text screen from column col (counted
-        from 0) of the cursor row, wrapping at column 80 and scrolling the
-        VIEW PRINT rows."""
+    def _text_put(self, text: str, newline: bool) -> None:
+        """Copy printed text onto the text screen at the cursor, wrapping at
+        its right edge and scrolling the VIEW PRINT rows, and leave the cursor
+        after it."""
+        s = self.screen
         for ch in text:
-            if ch == '\n' or col >= 80:
+            if ch == '\n' or s.col >= s.width:
                 self._text_newline()
-                col = 0
                 if ch == '\n':
                     continue
             if ch in '\r\a':
                 continue
-            self.screen.cells[self.screen.row - 1][col] = ch
-            col += 1
+            s.cells[s.row - 1][s.col] = ch
+            s.col += 1
         if newline:
             self._text_newline()
 
     def _text_newline(self) -> None:
-        self.screen.row += 1
-        if self.screen.row > self.screen.bottom:
-            top, bottom = self.screen.top - 1, self.screen.bottom
-            self.screen.cells[top:bottom] = self.screen.cells[top + 1:bottom] + [[' '] * 80]
-            self.screen.attrs[top:bottom] = self.screen.attrs[top + 1:bottom] + [[7] * 80]
-            self.screen.row = self.screen.bottom
+        s = self.screen
+        s.col = 0
+        s.row += 1
+        if s.row > s.bottom:
+            top, bottom = s.top - 1, s.bottom
+            s.cells[top:bottom] = s.cells[top + 1:bottom] + [[' '] * s.width]
+            s.attrs[top:bottom] = s.attrs[top + 1:bottom] + [[7] * s.width]
+            s.row = s.bottom
 
     def _text_clear(self) -> None:
-        for r in range(self.screen.top - 1, self.screen.bottom):
-            self.screen.cells[r] = [' '] * 80
-            self.screen.attrs[r] = [7] * 80
-        self.screen.row = self.screen.top
+        s = self.screen
+        for r in range(s.top - 1, s.bottom):
+            s.cells[r] = [' '] * s.width
+            s.attrs[r] = [7] * s.width
+        s.row, s.col = s.top, 0
+
+    def _text_resize(self, width: int, rows: int) -> None:
+        """WIDTH: a cleared text screen of another size."""
+        s = self.screen
+        s.width, s.rows = width, rows
+        s.cells = [[' '] * width for _ in range(rows)]
+        s.attrs = [[7] * width for _ in range(rows)]
+        s.top, s.bottom, s.row, s.col = 1, rows, 1, 0
 
     def _csrlin(self) -> int:
         """CSRLIN: the cursor's row."""
@@ -1788,16 +1994,16 @@ class ScreenMixin(LanguageHost):
     def _screen_fn(self, row: float, col: float, colorflag: float = 0) -> int:
         """SCREEN(row, column[, 1]): the character code at a text position,
         or with 1 its colour attribute."""
-        r, c = int(row), int(col)
+        r, c = round_half_even(row), round_half_even(col)
         canvas = self.graphics.canvas
         if canvas is not None:
             cols, rows, _ = canvas.text_grid()
             if not (1 <= r <= rows and 1 <= c <= cols):
                 raise ValueError(f"ILLEGAL FUNCTION CALL: SCREEN({r}, {c})")
             return canvas.fg if colorflag else canvas.char_at(c - 1, r - 1)
-        if not (1 <= r <= 25 and 1 <= c <= 80):
+        if not (1 <= r <= self.screen.rows and 1 <= c <= self.screen.width):
             raise ValueError(f"ILLEGAL FUNCTION CALL: SCREEN({r}, {c})")
-        return self.screen.attrs[r - 1][c - 1] if colorflag else ord(self.screen.cells[r - 1][c - 1])
+        return self.screen.attrs[r - 1][c - 1] if colorflag else _asc(self.screen.cells[r - 1][c - 1])
 
     _DISPLAY_NAMES = {0: 'text', 1: 'histogram', 2: 'statevector', 3: 'Bloch',
                       4: 'density', 5: 'circuit'}
@@ -1805,7 +2011,7 @@ class ScreenMixin(LanguageHost):
                       'BLOCH': 3, 'DENSITY': 4, 'CIRCUIT': 5}
 
     def cmd_screen(self, rest: str) -> None:
-        """SCREEN [mode] — open a QBASIC graphics mode (1, 2, 7-13) or return to
+        """SCREEN [mode] — open a graphics mode (1, 2, 7-13) or return to
         text (0); 3-5 also choose how RUN shows results, as DISPLAY does."""
         arg = rest.split(',')[0].strip()
         if not arg:
@@ -1936,12 +2142,13 @@ class ScreenMixin(LanguageHost):
 # records of LEN bytes (128 by default), read and written whole: through the
 # variables a FIELD statement lays over the record buffer (set with LSET and
 # RSET), or as one variable (a number, a string or a TYPE record). A BINARY
-# file reads and writes variables at byte positions. Numbers are stored as
-# QBASIC stores them: INTEGER 2 bytes, LONG 4, SINGLE 4, DOUBLE 8, little
-# endian; strings one byte per character (Latin-1).
+# file reads and writes variables at byte positions. In both, an INTEGER takes
+# 2 bytes, a LONG or SINGLE 4 and a DOUBLE 8, little endian, and a string one
+# byte per character (code page 437). Sequential files are UTF-8 text (see
+# TextFile). SCRN:, CONS:, KYBD:, LPTn: and NUL open as devices (DeviceFile).
 #
 # Paths are relative to the directory CHDIR sets (the working directory at
-# first); in agent mode every path stays inside the working directory.
+# first) and stay inside the working directory.
 # ---------------------------------------------------------------------------
 
 _RE_OPEN = re.compile(
@@ -1951,7 +2158,7 @@ _RE_OPEN = re.compile(
     r'\s+AS\s+#?\s*(?P<num>.+?)'
     r'(?:\s+LEN\s*=\s*(?P<len>.+?))?'
     r'(?:\s+ENCODING\s+"?(?P<enc>[^"]*)"?)?\s*$', re.IGNORECASE)
-# The GW-BASIC form: OPEN mode$, [#]n, file$[, reclen]
+# The short form: OPEN mode$, [#]n, file$[, reclen]
 _RE_OPEN_OLD = re.compile(r'OPEN\s+(?P<mode>"[IOARB]"|\w+\$?)\s*,\s*#?\s*(?P<rest>.+)$', re.IGNORECASE)
 _OLD_MODES = {'I': 'INPUT', 'O': 'OUTPUT', 'A': 'APPEND', 'R': 'RANDOM', 'B': 'BINARY'}
 _NUM_FORMATS = {'INTEGER': '<h', 'LONG': '<i', 'SINGLE': '<f', 'DOUBLE': '<d'}
@@ -1968,32 +2175,196 @@ class RecordFile:
     past_end: bool = False            # the last GET read beyond the end
 
 
-def _latin(data: bytes) -> str:
-    return data.decode('latin-1')
+def file_encoding(path: str) -> str:
+    """How a text file is written: UTF-8 when it reads as that, else code page 437."""
+    try:
+        with open(path, encoding='utf-8') as f:
+            while f.read(1 << 16):
+                pass
+    except UnicodeDecodeError:
+        return 'cp437'
+    return 'utf-8'
 
 
-def _bytes(text: str) -> bytes:
-    return text.encode('latin-1', errors='replace')
+# INPUT #'s items: blanks and line ends before one are passed over. A number
+# (True) ends at a blank, a comma or the line's end; a string in quotes at the
+# closing quote and any other at a comma or the line's end.
+_RE_ITEM = {True: re.compile(rb'[ \t\r\n]*([^ \t\r\n,]*)[ \t]*(?:,|\r\n?|\n)?'),
+            False: re.compile(rb'[ \t\r\n]*(?:"([^"]*)"?[ \t]*|([^\r\n,]*))(?:,|\r\n?|\n)?')}
+_BLANK = b' \t\r\n'
+
+
+class TextFile:
+    """A file opened FOR INPUT, OUTPUT or APPEND: UTF-8 text, or code page 437
+    when the file to read or add to is not UTF-8. ENCODING names another
+    encoding, or binary (a byte a character, LF at the end of a line)."""
+
+    def __init__(self, path: str, mode: str, encoding: str = '') -> None:
+        self.name, self.mode = path, {'INPUT': 'r', 'OUTPUT': 'w', 'APPEND': 'a'}[mode]
+        binary = encoding.lower() == 'binary'
+        self.newline = b'\n' if binary else os.linesep.encode()
+        self.encoding = 'cp437' if binary else encoding or (
+            file_encoding(path) if mode != 'OUTPUT' and os.path.isfile(path) else 'utf-8')
+        codecs.lookup(self.encoding)
+        self.raw: IO[bytes] = open(path, self.mode + 'b')
+        self.end = self.size()
+        if mode == 'INPUT' and self.raw.read(3) != b'\xef\xbb\xbf':       # past a UTF-8 file's mark
+            self.raw.seek(0)
+
+    @classmethod
+    def over(cls, raw: IO[bytes], position: int) -> TextFile:
+        """The text of an open BINARY file from a byte position on."""
+        text = cls.__new__(cls)
+        text.name, text.mode, text.encoding, text.raw = raw.name, 'r', 'cp437', raw
+        text.end = text.size()
+        text.seek(position)
+        return text
+
+    # ── writing ─────────────────────────────────────────────────────────
+
+    def write(self, text: str, newline: bool = False) -> None:
+        """Add text, and a line end after it when asked."""
+        self.raw.write(text.encode(self.encoding, 'replace') + (self.newline if newline else b''))
+        self.raw.flush()
+
+    # ── reading ─────────────────────────────────────────────────────────
+
+    def ahead(self, count: int) -> bytes:
+        """Up to `count` bytes from here on, without moving."""
+        at = self.raw.tell()
+        data = self.raw.read(max(0, min(count, self.end - at)))
+        self.raw.seek(at)
+        return data
+
+    def skip(self, count: int) -> None:
+        self.raw.seek(count, os.SEEK_CUR)
+
+    def _take(self, pattern: re.Pattern[bytes]) -> re.Match[bytes]:
+        """Match what comes next, however far it reaches, and move past it."""
+        count = 256
+        while True:
+            data = self.ahead(count)
+            m = pattern.match(data)
+            assert m is not None                       # both patterns match anything
+            if len(data) < count or m.end() < len(data):
+                self.skip(m.end())
+                return m
+            count *= 4
+
+    def item(self, number: bool) -> str | None:
+        """INPUT #'s next number or string; None at the end of the file."""
+        m = self._take(_RE_ITEM[number])
+        if not m.group().strip(_BLANK) and self.at_end():
+            return None
+        return next((g for g in m.groups() if g is not None), b'').decode(self.encoding, 'replace')
+
+    def line(self) -> str | None:
+        """The next line without its end; None at the end of the file."""
+        if self.at_end():
+            return None
+        return self._take(_RE_LINE).group(1).decode(self.encoding, 'replace')
+
+    def read(self, count: int = sys.maxsize) -> str:
+        """The next `count` characters, fewer at the end."""
+        decoder, text = codecs.getincrementaldecoder(self.encoding)('replace'), ''
+        while len(text) < count:                       # a character takes a byte or more
+            data = self.ahead(count - len(text))
+            if not data:
+                break
+            self.skip(len(data))
+            text += decoder.decode(data)
+        return text
+
+    def at_end(self) -> bool:
+        return self.raw.tell() >= self.end
+
+    # ── position ────────────────────────────────────────────────────────
+
+    def tell(self) -> int:
+        return self.raw.tell()
+
+    def seek(self, position: int) -> None:
+        self.raw.seek(position)
+
+    def size(self) -> int:
+        self.raw.flush()
+        return os.fstat(self.raw.fileno()).st_size
+
+    def flush(self) -> None:
+        self.raw.flush()
+
+    def close(self) -> None:
+        self.raw.close()
+
+
+_RE_LINE = re.compile(rb'([^\r\n]*)(?:\r\n?|\n)?')
 
 
 @dataclass
 class FileState:
     """The numbered files a program has open and the printer: the handles and
-    their OPEN modes, record bookkeeping, PRINT # columns, values INPUT # read
-    and has not yet assigned, CHDIR's directory, and LPRINT's file and column."""
+    their OPEN modes, record bookkeeping, PRINT # columns, CHDIR's directory,
+    and LPRINT's file and column."""
 
-    handles: dict[int, Any] = field(default_factory=dict)         # open files by number
+    handles: dict[int, Any] = field(default_factory=dict)         # open files by number: TextFile, or raw with a record
     modes: dict[int, str] = field(default_factory=dict)           # OPEN mode by number (FILEATTR)
     records: dict[int, RecordFile] = field(default_factory=dict)  # RANDOM and BINARY bookkeeping
     cols: dict[int, int] = field(default_factory=dict)            # PRINT # cursor column by number
-    pending: dict[int, list[str]] = field(default_factory=dict)   # values read from a line, not yet assigned
     cwd: str = ''                                                 # CHDIR: relative to the working directory
     printer: str | None = None                                    # LPRINT's file (None: the screen)
     printer_col: int = 0                                          # printer column (LPOS)
 
 
+_RE_DEVICE = re.compile(r'(SCRN|CONS|KYBD|LPT[1-3]|COM[1-4]):.*$|(CON|PRN|NUL|LPT[1-3])$', re.IGNORECASE)
+
+
+class DeviceFile(TextFile):
+    """A device OPEN names as a file: what is written goes to `put`, and `ask`
+    gives the lines typed (None where there are none)."""
+
+    def __init__(self, name: str, mode: str, put: Callable[[str, bool], None], ask: Callable[[], str] | None) -> None:
+        self.name, self.mode, self.encoding = name, 'r' if mode == 'INPUT' else 'w', 'utf-8'
+        self.put, self.ask = put, ask
+        self.typed = b''
+
+    def write(self, text: str, newline: bool = False) -> None:
+        self.put(text, newline)
+
+    def ahead(self, count: int) -> bytes:
+        if not self.typed and self.ask is not None:
+            self.typed = self.ask().encode() + b'\n'
+        return self.typed[:count]
+
+    def skip(self, count: int) -> None:
+        self.typed = self.typed[count:]
+
+    def read(self, count: int = 1) -> str:
+        text = ''
+        while len(text) < count and (more := super().read(count - len(text))):
+            text += more
+        return text
+
+    def at_end(self) -> bool:
+        return self.ask is None
+
+    def tell(self) -> int:
+        return 0
+
+    def seek(self, position: int) -> None:
+        raise RuntimeError(f"BAD FILE MODE: {self.name} has no positions")
+
+    def size(self) -> int:
+        return 0
+
+    def flush(self) -> None:
+        """Everything is written at once."""
+
+    def close(self) -> None:
+        """A device stays as it is."""
+
+
 class FileIOMixin(LanguageHost):
-    """Numbered file handles, as QBASIC opens them."""
+    """Numbered file handles."""
 
     def _init_file_handles(self) -> None:
         self.files = FileState()
@@ -2008,9 +2379,9 @@ class FileIOMixin(LanguageHost):
         if any(ord(c) < 32 for c in name):
             raise RuntimeError("BAD FILE NAME: control characters")
         name = name.strip()
-        if os.path.isabs(name) or re.match(r'^[A-Za-z]:', name) or name.startswith(('//', '\\')):
+        if name.startswith('\\\\') or os.path.isabs(name) or re.match(r'^[A-Za-z]:', name) or name.startswith(('//', '\\')):
             raise RuntimeError(f"PERMISSION DENIED: {name} is an absolute path")
-        path = os.path.normpath(os.path.join(self.files.cwd or '.', name))
+        path = os.path.normpath(os.path.join(self.files.cwd or '.', name.replace('\\', '/')))
         if path == '..' or path.startswith('..' + os.sep):
             raise RuntimeError(f"PERMISSION DENIED: {name} is outside the working directory")
         if self.agent_mode:
@@ -2046,8 +2417,7 @@ class FileIOMixin(LanguageHost):
             mode = m.group('mode').upper()
             num = self._file_number(m.group('num'), run_vars)
             reclen = int(round(float(self._safe_eval(m.group('len'), extra_ns=run_vars)))) if m.group('len') else 128
-            enc = (m.group('enc') or 'utf-8').strip() or 'utf-8'
-            return name, mode, num, reclen, enc
+            return name, mode, num, reclen, (m.group('enc') or '').strip()
         m = _RE_OPEN_OLD.match(text)
         if m:
             letter = str(self._safe_eval(m.group('mode'), extra_ns=run_vars)).strip().upper()[:1]
@@ -2057,19 +2427,29 @@ class FileIOMixin(LanguageHost):
             num = self._file_number(parts[0], run_vars)
             name = self._file_name_value(parts[1], run_vars)
             reclen = int(round(float(self._safe_eval(parts[2], extra_ns=run_vars)))) if len(parts) == 3 else 128
-            return name, _OLD_MODES[letter], num, reclen, 'utf-8'
+            return name, _OLD_MODES[letter], num, reclen, ''
         raise ValueError('SYNTAX ERROR: OPEN "file" FOR INPUT|OUTPUT|APPEND|RANDOM|BINARY AS #n [LEN = n]')
 
     def _open_file(self, rest: str, run_vars: MutableMapping[str, Any] | None = None) -> tuple[int, str, str]:
         """Open `file FOR mode AS #n ...` (the text after OPEN); returns
-        (number, path, mode) or raises with the QBASIC error."""
+        (number, path, mode) or raises the error ON ERROR traps."""
         rv = self.variables if run_vars is None else run_vars
         name, mode, num, reclen, enc = self._parse_open('OPEN ' + rest, rv)
         if num in self.files.handles:
             raise RuntimeError(f"FILE ALREADY OPEN: #{num}")
+        device = _RE_DEVICE.match(name.strip())
+        if device:
+            self.files.handles[num] = self._device_file((device.group(1) or device.group(2)).upper(), mode)
+            self.files.modes[num] = mode
+            return num, name.strip(), mode
         path = self._basic_path(name, 'OPEN')
         if mode == 'INPUT' and not os.path.isfile(path):
             raise RuntimeError(f"FILE NOT FOUND: {name}")
+        folder = os.path.dirname(path)
+        if folder and not os.path.isdir(folder):
+            raise RuntimeError(f"PATH NOT FOUND: {name}")
+        if os.path.isdir(path):
+            raise RuntimeError(f"PATH/FILE ACCESS ERROR: {name} is a directory")
         if mode in ('RANDOM', 'BINARY'):
             if not 1 <= reclen <= 32767:
                 raise RuntimeError(f"BAD RECORD LENGTH: {reclen}")
@@ -2077,13 +2457,28 @@ class FileIOMixin(LanguageHost):
                 open(path, 'wb').close()
             self.files.handles[num] = open(path, 'r+b')
             self.files.records[num] = RecordFile(mode, reclen)
-        elif enc.lower() == 'binary':
-            self.files.handles[num] = open(path, {'INPUT': 'rb', 'OUTPUT': 'wb', 'APPEND': 'ab'}[mode])
         else:
-            self.files.handles[num] = open(path, {'INPUT': 'r', 'OUTPUT': 'w', 'APPEND': 'a'}[mode],
-                                           encoding=enc)
+            self.files.handles[num] = TextFile(path, mode, enc)
         self.files.modes[num] = mode
         return num, path, mode
+
+    def _device_file(self, device: str, mode: str) -> DeviceFile:
+        """SCRN:, CONS: and CON are the screen, KYBD: and CON (read) the
+        keyboard, LPTn: and PRN the printer, and NUL nothing at all."""
+        if device.startswith('COM'):
+            raise RuntimeError(f"DEVICE UNAVAILABLE: {device}:")
+        if mode in ('RANDOM', 'BINARY') or device == 'KYBD' and mode != 'INPUT' or mode == 'INPUT' and device not in (
+                'KYBD', 'CON', 'CONS', 'NUL'):
+            raise RuntimeError(f"BAD FILE MODE: {device} FOR {mode}")
+
+        def printed(text: str, newline: bool) -> None:
+            self._to_printer(text + ('\n' if newline else ''))
+
+        def shown(text: str, newline: bool) -> None:
+            if device != 'NUL':
+                self._emit_text(text, newline)
+        return DeviceFile(device, mode, printed if device.startswith(('LPT', 'PRN')) else shown,
+                          None if device == 'NUL' else lambda: self.io.read_line(''))
 
     def cmd_open(self, rest: str) -> None:
         """OPEN file FOR INPUT|OUTPUT|APPEND|RANDOM|BINARY AS #n [LEN = n] — open a file."""
@@ -2096,7 +2491,6 @@ class FileIOMixin(LanguageHost):
 
     def _close_file(self, handle: int) -> bool:
         f = self.files.handles.pop(handle, None)
-        self.files.pending.pop(handle, None)
         self.files.cols.pop(handle, None)
         self.files.records.pop(handle, None)
         self.files.modes.pop(handle, None)
@@ -2241,7 +2635,7 @@ class FileIOMixin(LanguageHost):
 
     # ── sequential files ────────────────────────────────────────────────
 
-    def _writable(self, handle: int) -> IO[Any]:
+    def _writable(self, handle: int) -> TextFile:
         """The open file for handle; BAD FILE NAME OR NUMBER (52) when it is
         not open and BAD FILE MODE (54) when it cannot be written."""
         if handle not in self.files.handles:
@@ -2249,18 +2643,14 @@ class FileIOMixin(LanguageHost):
         if handle in self.files.records:
             raise RuntimeError(f"BAD FILE MODE: #{handle} is a {self.files.records[handle].mode} file")
         f = self.files.handles[handle]
-        fmode = getattr(f, 'mode', '')
-        if fmode.startswith('r') and '+' not in fmode:
+        if f.mode == 'r':
             raise RuntimeError(f"BAD FILE MODE: #{handle} is open for input")
         return f
 
     def _write_to_handle(self, handle: int, text: str, newline: bool = True) -> bool:
         if getattr(self.io, 'replay', False):
             return True     # later live shots write nothing; the first shot did
-        f = self._writable(handle)
-        data = text + ('\n' if newline else '')
-        f.write(_bytes(data) if 'b' in getattr(f, 'mode', '') else data)
-        f.flush()
+        self._writable(handle).write(text, newline)
         return True
 
     def _split_handle(self, text: str) -> tuple[str, str] | None:
@@ -2292,26 +2682,29 @@ class FileIOMixin(LanguageHost):
         self.files.cols[handle] = 0 if newline else next_column(col, text)
         return self._write_to_handle(handle, text, newline)
 
-    def _readable(self, handle: int) -> IO[str]:
+    @contextmanager
+    def _reading(self, handle: int) -> Iterator[TextFile]:
+        """The open file to read text from: BAD FILE NAME OR NUMBER (52) when
+        it is not open, BAD FILE MODE (54) when it cannot be read. A BINARY
+        file is read from the position GET would read, and moves it on."""
         if handle not in self.files.handles:
             raise RuntimeError(f"BAD FILE NAME OR NUMBER: #{handle} is not open")
-        f = self.files.handles[handle]
-        fmode = getattr(f, 'mode', '')
-        if fmode.startswith(('w', 'a')) and '+' not in fmode:
+        f, info = self.files.handles[handle], self.files.records.get(handle)
+        if info is None and f.mode != 'r' or info is not None and info.mode == 'RANDOM':
             raise RuntimeError(f"BAD FILE MODE: #{handle} is not open for input")
-        return f
-
-    def _read_text_line(self, handle: int) -> str:
-        f = self._readable(handle)
-        line = f.readline()
-        if isinstance(line, bytes):
-            line = _latin(line)
-        return line
+        if info is None:
+            yield f
+            return
+        text = TextFile.over(f, info.next - 1)
+        try:
+            yield text
+        finally:
+            info.last = text.tell()
+            info.next = info.last + 1
 
     def _exec_input_file(self, stmt: str, run_vars: MutableMapping[str, Any]) -> bool:
         """INPUT #n, var[, var ...] — read comma- or line-separated values;
-        reading past the end of the file is an error, as in QBASIC (test
-        EOF(n) first)."""
+        reading past the end of the file is an error (test EOF(n) first)."""
         m = re.match(r'\s*INPUT\s*#\s*(.+)$', stmt, re.IGNORECASE)
         if not m:
             return False
@@ -2319,23 +2712,20 @@ class FileIOMixin(LanguageHost):
         if split is None:
             raise ValueError("SYNTAX ERROR: INPUT #n, variable")
         handle = self._file_number(split[0], run_vars)
-        pending = self.files.pending.setdefault(handle, [])
-        from qubasic_core.interpreter import _input_fields, _parse_input_number
+        from qubasic_core.interpreter import _parse_input_number
         for target in self._split_arg_list(split[1]):
             lv = self._lvalue(target, run_vars)
-            while not pending:
-                line = self._read_text_line(handle)
-                if not line:
-                    raise RuntimeError("INPUT PAST END OF FILE")
-                pending.extend(_input_fields(line.rstrip('\r\n')))
-            fld = pending.pop(0)
-            if is_string_kind(self._lvalue_kind(lv)):
-                value: Any = fld
-            else:
-                value = _parse_input_number(fld.strip()) if fld.strip() else 0
+            number = not is_string_kind(self._lvalue_kind(lv))
+            with self._reading(handle) as f:
+                item = f.item(number)
+            if item is None:
+                raise RuntimeError("INPUT PAST END OF FILE")
+            value: Any = item
+            if number:
+                value = _parse_input_number(item) if item else 0
                 if value is None:
                     from qubasic_core.expression import _val_fn
-                    value = _val_fn(fld)
+                    value = _val_fn(item)
             self._write_lvalue(lv, value, run_vars)
         return True
 
@@ -2348,11 +2738,11 @@ class FileIOMixin(LanguageHost):
         if split is None:
             raise ValueError("SYNTAX ERROR: LINE INPUT #n, variable$")
         handle = self._file_number(split[0], run_vars)
-        self.files.pending.pop(handle, None)
-        line = self._read_text_line(handle)
-        if not line:
+        with self._reading(handle) as f:
+            line = f.line()
+        if line is None:
             raise RuntimeError("INPUT PAST END OF FILE")
-        self._write_lvalue(self._lvalue(split[1], run_vars), line.rstrip('\r\n'), run_vars)
+        self._write_lvalue(self._lvalue(split[1], run_vars), line, run_vars)
         return True
 
     def _input_chars(self, n: Any, handle: Any = None) -> str:
@@ -2368,12 +2758,11 @@ class FileIOMixin(LanguageHost):
                 except EOFError:
                     break
             return text[:count]
-        h = int(handle)
-        f = self._readable(h)
-        data = f.read(count)
-        text = _latin(data) if isinstance(data, bytes) else data
-        if len(text) < count:
-            raise RuntimeError("INPUT PAST END OF FILE")
+        with self._reading(int(handle)) as f:
+            before = f.tell()
+            text = f.read(count)
+            if len(text) < count and f.tell() - before < count:       # LOF counts bytes, and asks for them all
+                raise RuntimeError("INPUT PAST END OF FILE")
         return text
 
     # ── RANDOM and BINARY files ─────────────────────────────────────────
@@ -2464,9 +2853,9 @@ class FileIOMixin(LanguageHost):
                 raise RuntimeError(f"OVERFLOW: {value} does not fit a {kind}") from None
         n = fixed_length(kind)
         if n:
-            return _bytes(str(value)[:n].ljust(n))
+            return bytes_of(str(value)[:n].ljust(n))
         if kind == 'STRING':
-            return _bytes(str(value))
+            return bytes_of(str(value))
         fields = self._type_fields(kind)
         if not isinstance(value, Record):
             raise ValueError(f"TYPE MISMATCH: {kind}")
@@ -2475,9 +2864,9 @@ class FileIOMixin(LanguageHost):
     def _unpack(self, kind: str, data: bytes, template: Any) -> Any:
         if kind in _NUM_FORMATS:
             v = struct.unpack(_NUM_FORMATS[kind], data)[0]
-            return float(v) if kind in ('SINGLE', 'DOUBLE') else int(v)
+            return Double(v) if kind == 'DOUBLE' else v
         if is_string_kind(kind):
-            return _latin(data)
+            return text_of(data)
         fields = self._type_fields(kind)
         rec = self._new_record(kind)
         pos = 0
@@ -2500,11 +2889,13 @@ class FileIOMixin(LanguageHost):
         return handle, rec, var
 
     def _stmt_get_put_file(self, stmt: str, run_vars: MutableMapping[str, Any]) -> bool:
-        """GET #n[, record][, variable] and PUT #n[, record][, variable]."""
-        m = re.match(r'\s*(GET|PUT)\s*(?=#|\d)(.*)$', stmt, re.IGNORECASE)
+        """GET [#]n[, record][, variable] and PUT [#]n[, record][, variable]."""
+        m = re.match(r'\s*(GET|PUT)\b\s*(.+)$', stmt, re.IGNORECASE)
         if not m:
             return False
         is_get = m.group(1).upper() == 'GET'
+        if is_get and not re.match(r'[#\d]', m.group(2)) and len(_top_split(m.group(2))) < 2:
+            return False                                # GET k$ reads a key
         handle, rec, var = self._record_args(m.group(2), run_vars)
         f, info = self._record_file(handle)
         position = info.next if rec is None else rec
@@ -2524,12 +2915,12 @@ class FileIOMixin(LanguageHost):
                 data = data.ljust(info.reclen, b'\x00')
                 pos = 0
                 for name, width in info.fields:
-                    text = _latin(data[pos:pos + width])
+                    text = text_of(data[pos:pos + width])
                     run_vars[name] = text
                     self.variables[name] = text
                     pos += width
             else:
-                buf = b''.join(_bytes(str(run_vars.get(name, '')))[:width].ljust(width)
+                buf = b''.join(bytes_of(str(run_vars.get(name, '')))[:width].ljust(width)
                                for name, width in info.fields)
                 f.seek(offset)
                 f.write(buf.ljust(info.reclen, b' '))
@@ -2576,8 +2967,8 @@ class FileIOMixin(LanguageHost):
         if handle in self.files.records:
             self.files.records[handle].next = pos
         else:
-            self._readable(handle).seek(pos - 1)
-            self.files.pending.pop(handle, None)
+            with self._reading(handle) as f:
+                f.seek(pos - 1)
         return True
 
     def _seek_fn(self, handle: Any) -> int:
@@ -2612,10 +3003,9 @@ class FileIOMixin(LanguageHost):
         if h not in self.files.handles:
             raise RuntimeError(f"BAD FILE NAME OR NUMBER: #{h} is not open")
         f = self.files.handles[h]
-        try:
-            f.flush()
-        except Exception:
-            pass
+        if isinstance(f, TextFile):
+            return f.size()
+        f.flush()
         return os.fstat(f.fileno()).st_size
 
     def _eof(self, handle: float) -> int:
@@ -2630,17 +3020,7 @@ class FileIOMixin(LanguageHost):
             if info.mode == 'RANDOM':
                 return -1 if info.past_end else 0
             return -1 if info.next - 1 >= self._lof(h) else 0
-        if self.files.pending.get(h):
-            return 0
-        pos = f.tell()
-        try:
-            ch = f.read(1)
-            if not ch:
-                return -1
-            f.seek(pos)
-        except Exception:
-            return -1
-        return 0
+        return -1 if f.mode != 'r' or f.at_end() else 0
 
     # ── LPRINT ──────────────────────────────────────────────────────────
 
@@ -2660,14 +3040,16 @@ class FileIOMixin(LanguageHost):
             text, newline = self._using_text(parsed.fmt, parsed.values, run_vars)
         else:
             text, newline = self._format_print(rest, run_vars, start=self.files.printer_col)
-        out = text + ('\n' if newline else '')
-        if self.files.printer:
-            with open(self.files.printer, 'a', encoding='utf-8') as f:
-                f.write(out)
-        else:
-            self.io.write(out)
+        self._to_printer(text + ('\n' if newline else ''))
         self.files.printer_col = 0 if newline else next_column(self.files.printer_col, text)
         return True
+
+    def _to_printer(self, text: str) -> None:
+        if self.files.printer:
+            with open(self.files.printer, 'a', encoding='utf-8') as f:
+                f.write(text)
+        else:
+            self.io.write(text)
 
     # ── the file system ─────────────────────────────────────────────────
 
