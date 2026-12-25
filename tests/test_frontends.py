@@ -995,6 +995,8 @@ class _FakeRuntime:
         backend = _FakeBackend()
         jobs = {}
         self.jobs_sent = jobs_sent = []                  # circuits in each job, in order
+        self.pubs_sent = pubs_sent = []                  # the circuits themselves
+        self.options_sent = options_sent = []            # (dynamical decoupling, twirling) of each job
 
         class Service:
             def backends(self):
@@ -1009,10 +1011,14 @@ class _FakeRuntime:
         class Sampler:
             def __init__(self, mode):
                 self.mode = mode
+                self.options = types.SimpleNamespace(dynamical_decoupling=types.SimpleNamespace(),
+                                                     twirling=types.SimpleNamespace())
 
             def run(self, pubs, shots):
                 from qiskit_aer.primitives import SamplerV2
                 jobs_sent.append(len(pubs))
+                pubs_sent.append(list(pubs))
+                options_sent.append((vars(self.options.dynamical_decoupling), vars(self.options.twirling)))
                 job = _FakeJob(SamplerV2(seed=7).run(pubs, shots=shots).result(), self.mode)
                 jobs[job.job_id()] = job
                 return job
@@ -1043,6 +1049,26 @@ class TestIBMHardware(unittest.TestCase):
         self.assertIn('theta=  1.5708', feed(t, 'QPU JOB job-123'))
         self.assertIn('SWEEP var start end', feed(t, 'QPU fake_five SWEEP theta 0'))
         self.assertIn('1 to 300 steps', feed(t, 'QPU fake_five SWEEP theta 0 1 301'))
+
+    def test_qpu_layout_options_and_readout_calibration_in_the_job(self):
+        t = term(2, seed=1)
+        feed(t, 'LAYOUT 3, 1', '10 X 0', '20 MEASURE')
+        out = feed(t, 'QPU fake_five SHOTS 200 DD TWIRL')
+        on_device = {self.runtime.pubs_sent[-1][0].find_bit(q).index
+                     for inst in self.runtime.pubs_sent[-1][0].data if inst.operation.name == 'x' for q in inst.qubits}
+        self.assertEqual(on_device, {3})                              # program qubit 0 on device qubit 3
+        dd, twirl = self.runtime.options_sent[-1]
+        self.assertTrue(dd['enable'] and twirl['enable_gates'] and twirl['enable_measure'])
+        self.assertEqual(t.last_counts, {'01': 200})
+        self.assertIn('?', feed(t, 'LAYOUT 3', 'QPU fake_five'))         # one device qubit for two program qubits
+        feed(t, 'LAYOUT 3, 1', 'MITIGATE READOUT ON')
+        out = feed(t, 'QPU fake_five SHOTS 200')
+        self.assertEqual(self.runtime.jobs_sent[-1], 3)               # the program and two calibrations, one job
+        self.assertIn('and 2 readout calibrations', out)
+        self.assertIn('readout-mitigated: |01> 1.0000', out)
+        out = feed(t, '10 RY theta, 0', 'QPU fake_five SHOTS 200 SWEEP theta 0 PI 2')
+        self.assertEqual(self.runtime.jobs_sent[-1], 4)
+        self.assertIn('readout-mitigated with the calibrations sent in the job', out)
 
     def test_qpu_lists_runs_and_collects(self):
         t = term(2, seed=1)

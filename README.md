@@ -212,7 +212,11 @@ the summary line names the method used.
 memory free at that moment, and one that cannot fit is refused with what it
 needs and what to change; `RAM` reports what fits. `QUBASIC_MEMORY_LIMIT=4GB`
 caps what QUBASIC treats as available. `COUPLING`, `BASIS` and `DEVICE`
-constrain transpilation to a hardware topology and native gates.
+constrain transpilation to a hardware topology and native gates, and `LAYOUT
+q0, q1, ...` puts program qubit i on device qubit q_i there. A `BASIS` keeps
+the instructions that are not gates (channels, saves, resets, delays), and a
+`SET_STATE` becomes gates wherever the method or the device cannot load a
+statevector directly.
 
 A live run holds a statevector per shot while one fits. Past that, or under
 `METHOD stabilizer`, each shot holds a stabilizer tableau (Aaronson and
@@ -222,8 +226,10 @@ about 50 ms a shot. Pauli noise channels, `NOISE depolarizing` and
 `phase_flip` among them, run on the tableau as sampled Paulis; `SAVE_EXPECT`
 and `SAVE_PROBS` read it exactly; `STATE` lists the stabilizer generators of
 the first shot and `BLOCH` reads one qubit from them. A non-Clifford gate,
-a non-Pauli channel or `SAVE_AMPS` stops such a run with the reason it holds
-a tableau.
+a non-Pauli channel, `SAVE_AMPS` or a `DELAY` that a device model or a defect
+acts on stops such a run with the reason it holds a tableau. On the
+statevector a `DELAY` relaxes the qubit under a device model and each shot
+draws its defects' switching, as a compiled run does.
 
 ## Noise and error mitigation
 
@@ -238,7 +244,8 @@ ZNE 1.0 ZZ 0 1 SCALES 1 3 5 FIT EXP                   zero-noise extrapolation
 ```
 
 `MITIGATE READOUT` calibrates each qubit's flip probabilities and shows every
-following histogram with them inverted. `ZNE` measures an observable with the
+following histogram with them inverted; on a `QPU` run the calibration
+circuits go in the same job. `ZNE` measures an observable with the
 gate noise amplified by folding and extrapolates to zero noise with a linear,
 quadratic, Richardson or exponential fit, printing the noiseless value beside
 it.
@@ -251,7 +258,8 @@ state from one `DELAY` to the next, so a Ramsey experiment beats and an echo
 undoes what the defect did unless it switched in between, which no Markov
 channel reproduces. Aer carries each defect as one extra qubit, applying the
 exact joint channel of the qubit and its defect over each `DELAY`; the defect
-follows its qubit through routing and composes with a device model.
+follows its qubit through routing and composes with a device model. The
+qubit's state is then mixed, and `STATE` shows its density matrix.
 
 ## IBM quantum hardware
 
@@ -261,6 +269,8 @@ QPU LIST                                              devices, queues and status
 DEVICE IBM ibm_fez                                    simulate that device as calibrated now
 QPU ibm_fez SHOTS 4000                                run the program on the device
 QPU ibm_fez SWEEP T 0 40 21                           the program at 21 values of T, in one job
+LAYOUT 127                                            program qubit 0 on device qubit 127
+QPU ibm_fez DD TWIRL                                  with dynamical decoupling and twirling
 QPU JOB <id>                                          collect a job after an interrupted wait
 ```
 
@@ -270,11 +280,15 @@ from the device's current calibration (gate and readout errors, and T1 and T2
 relaxation during gates and idle time) and routes every run onto its coupling
 map and native gates. `QPU` compiles the program the same way, runs it through
 the Sampler primitive and shows the histogram with the QPU time it spent.
-`QPU ... SWEEP` builds the program at each value of a variable, as `SWEEP`
-does on the simulator, and sends every point in one job (up to 300), since
-each job carries a fixed overhead beyond its shots. A program that reads
-measured bits as numbers runs shot by shot and stays on the simulator. `DELAY q, microseconds` leaves qubits idle: an ideal simulation
-ignores it, while a device model or a QPU run decoheres them.
+`LAYOUT` chooses the device qubits for both, so a program can study a
+particular qubit. `QPU ... SWEEP` builds the program at each value of a
+variable, as `SWEEP` does on the simulator, and sends every point in one job
+(up to 300), since each job carries a fixed overhead beyond its shots; under
+`MITIGATE READOUT` the job also carries the readout calibration for the
+qubits the program used. A program that reads measured bits as numbers runs
+shot by shot and stays on the simulator. `DELAY q, microseconds` leaves
+qubits idle: an ideal simulation ignores it, while a device model, a defect or
+a QPU run decoheres them.
 
 ## Algorithms
 
@@ -386,7 +400,12 @@ and lists it in the reference. A statement is a handler in its layer's table
 merges into `_STMT_KEYWORDS`, with its line in the catalog's `STATEMENTS`.
 `tests/test_project.py` checks the layering of imports and of calls, the
 hooks, the stubs, the docstrings, the catalog's coverage of every dispatched
-keyword and the generated reference.
+keyword and the generated reference, and `TestCombinations` in
+`tests/test_simulation.py` runs every kind of program (measured, measure-free,
+live, feed-forward, channels, resets, state preparation, delays) under every
+topology, noise and method setting, comparing each noiseless result with the
+plain one. Every Aer run passes through one function, `_compile` in
+`simulator.py`, which prepares the circuit for the backend and the device.
 Continuous integration runs the suite on Python 3.10 to 3.13 across Linux,
 Windows and macOS with coverage, the lint and type checks,
 `tools/generate.py --check`, and a build of the wheel that installs it and

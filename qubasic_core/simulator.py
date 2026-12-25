@@ -29,7 +29,7 @@ from qubasic_core.engine import (
     _RichTable,
 )
 from qubasic_core.host import SimulationHost
-from qubasic_core.noise import attach_defects, mark_defects
+from qubasic_core.noise import Defect, attach_defects, delay_us, mark_defects
 from qubasic_core.parser import (
     GATE_ALIASES,
 )
@@ -133,6 +133,13 @@ class RunStateMixin(SimulationHost):
                 return self.locc.n_total
             return 0  # split: no single qubit count
         return self.num_qubits
+
+    def _no_state(self) -> None:
+        """Say why there is no statevector to read."""
+        if self._last_density_qc is not None:
+            self.io.writeln("?the last run left a mixed state, which has no statevector: DENSITY shows it")
+        else:
+            self.io.writeln("?NO STATE — RUN first")
 
     def _bits(self, s: str) -> str:
         """A bitstring in the active display convention.
@@ -411,6 +418,19 @@ def _coupled_basis(backend: AerSimulator) -> list[str]:
             if name not in _UNROUTABLE and not name.startswith('mc')]
 
 
+# Instructions a BASIS leaves as they are: Aer's saves, state setters and
+# channels, and the non-gate operations, which no gate set can express.
+_NON_GATES = frozenset({'measure', 'reset', 'delay', 'barrier', 'kraus', 'superop', 'quantum_channel',
+                        'roerror', 'qerror_loc', 'store', 'if_else', 'while_loop', 'for_loop',
+                        'switch_case', 'break_loop', 'continue_loop'})
+
+
+def _with_non_gates(basis: Sequence[str], backend: AerSimulator) -> list[str]:
+    """A BASIS widened by the backend's instructions that are not gates."""
+    return list(basis) + [name for name in backend.operation_names
+                          if name in _NON_GATES or name.startswith(('save_', 'set_'))]
+
+
 def _expectation(val: Any) -> float:
     """An expectation value as a float, with rounding residue under 1e-12 read as 0."""
     v = float(np.real(val))
@@ -551,16 +571,26 @@ class RunPipelineMixin(SimulationHost):
         return 1
 
     def _transpile_kwargs(self) -> dict:
-        """coupling_map / basis_gates kwargs for transpile() (device model)."""
+        """The device model's transpile() kwargs: DEVICE IBM's target or the
+        coupling map and basis, and LAYOUT's placement on either."""
         kw: dict = {}
         if self._device_target is not None:
             kw['target'] = self._device_target            # DEVICE IBM: the real device's target
-            return kw
-        if self._coupling_map:
-            kw['coupling_map'] = self._coupling_map
-        if self._basis_gates:
-            kw['basis_gates'] = self._basis_gates
+        else:
+            if self._coupling_map:
+                kw['coupling_map'] = self._coupling_map
+            if self._basis_gates:
+                kw['basis_gates'] = self._basis_gates
+        if self._layout is not None and ('target' in kw or 'coupling_map' in kw):
+            kw['initial_layout'] = self._layout_for(self.num_qubits)
         return kw
+
+    def _layout_for(self, n: int) -> list[int]:
+        """LAYOUT for an n-qubit program, which must name one device qubit per program qubit."""
+        if self._layout is None or len(self._layout) != n:
+            have = len(self._layout) if self._layout else 0
+            raise QBasicRangeError(f"LAYOUT names {have} device qubit(s) for a {n}-qubit program")
+        return list(self._layout)
 
     def _transpile_routed(self, qc: QuantumCircuit, backend: AerSimulator, level: int | None = None) -> QuantumCircuit:
         """transpile() honoring the device model. Passing coupling_map or
@@ -568,10 +598,13 @@ class RunPipelineMixin(SimulationHost):
         model works, so qiskit's advisory warning about it is silenced, as is
         its note that a DELAY was rounded to the device's clock cycle. A
         coupling map without BASIS routes onto the backend's gates of at most
-        two qubits (_coupled_basis)."""
+        two qubits (_coupled_basis), and a BASIS keeps the instructions that
+        are not gates (_with_non_gates)."""
         import warnings
         kw = self._transpile_kwargs()
-        if 'coupling_map' in kw and 'basis_gates' not in kw:
+        if 'basis_gates' in kw:
+            kw['basis_gates'] = _with_non_gates(kw['basis_gates'], backend)
+        elif 'coupling_map' in kw:
             kw['basis_gates'] = _coupled_basis(backend)
         with warnings.catch_warnings():
             warnings.filterwarnings(
@@ -581,6 +614,41 @@ class RunPipelineMixin(SimulationHost):
                 qc, backend,
                 optimization_level=self._transpile_opt_level if level is None else level,
                 **kw)
+
+    def _compile(self, qc: QuantumCircuit, backend: AerSimulator, *, route: bool = False,
+                 level: int | None = None) -> QuantumCircuit:
+        """The circuit Aer runs, built here for every run path: SET_STATE
+        made runnable on the backend (_portable_prep), each DELAY of a
+        defect's qubit marked, transpiled (onto the device model and LAYOUT
+        when `route`), and the defects attached. A routed compile records
+        the transpiled circuit for the run summary."""
+        marked = self._mark_defects(self._portable_prep(qc, backend, route))
+        if route:
+            qc_t = self._transpile_routed(marked, backend, level)
+            self._last_transpiled = qc_t
+        else:
+            qc_t = transpile(marked, backend,
+                             optimization_level=self._transpile_opt_level if level is None else level)
+        return self._attach_defects(qc_t)
+
+    def _portable_prep(self, qc: QuantumCircuit, backend: AerSimulator, route: bool) -> QuantumCircuit:
+        """qc with SET_STATE as an Initialize the transpiler decomposes into
+        gates where Aer's set_statevector cannot run: methods without it
+        (density_matrix, matrix_product_state) and routing onto a coupling
+        map, basis or device."""
+        if not any(inst.operation.name == 'set_statevector' for inst in qc.data):
+            return qc
+        constrained = route and bool(self._coupling_map or self._basis_gates or self._device_target is not None)
+        if 'set_statevector' in backend.operation_names and not constrained:
+            return qc
+        from qiskit.circuit.library import Initialize
+        out = qc.copy_empty_like()
+        for inst in qc.data:
+            if inst.operation.name == 'set_statevector':
+                out.append(Initialize(np.asarray(inst.operation.params[0], dtype=complex)), inst.qubits)
+            else:
+                out.append(inst)
+        return out
 
     def _defects_idle(self, qc: QuantumCircuit) -> bool:
         """Whether a DELAY of the circuit idles a qubit that carries a NOISE DEFECT."""
@@ -688,9 +756,7 @@ class RunPipelineMixin(SimulationHost):
             kw: dict = {'shots': 1}
             if seed is not None:
                 kw['seed_simulator'] = seed
-            res = backend.run(transpile(q2, backend,
-                                        optimization_level=self._transpile_opt_level),
-                              **kw).result()
+            res = backend.run(self._compile(q2, backend), **kw).result()
             return np.asarray(res.data()['qb_state'].data)
         except Exception as e:
             self.io.writeln(f"  (statevector unavailable: {e})")
@@ -726,10 +792,7 @@ class RunPipelineMixin(SimulationHost):
             _kw = {}
             if self._seed is not None:
                 _kw['seed_simulator'] = self._seed
-            res = dm_backend.run(
-                self._attach_defects(transpile(self._mark_defects(q2), dm_backend,
-                                               optimization_level=self._transpile_opt_level)),
-                **_kw).result()
+            res = dm_backend.run(self._compile(q2, dm_backend), **_kw).result()
             data = res.data(0)
             dm = data.get('density_matrix') if hasattr(data, 'get') else None
             return np.array(dm) if dm is not None else None
@@ -799,9 +862,7 @@ class RunPipelineMixin(SimulationHost):
                 kw: dict = {'shots': 1}
                 if self._seed is not None:
                     kw['seed_simulator'] = self._seed
-                sv_result = sv_backend.run(
-                    transpile(q2, sv_backend, optimization_level=self._transpile_opt_level),
-                    **kw).result()
+                sv_result = sv_backend.run(self._compile(q2, sv_backend), **kw).result()
                 self.last_sv = np.asarray(sv_result.data()['qb_state'].data)
                 ensemble = self._ensemble_saves(qc_sv, prec)
                 self._extract_save_results(ensemble if ensemble is not None else sv_result)
@@ -847,9 +908,7 @@ class RunPipelineMixin(SimulationHost):
         if self._seed is not None:
             kw['seed_simulator'] = self._seed
         try:
-            return backend.run(self._attach_defects(transpile(self._mark_defects(qc), backend,
-                                                              optimization_level=self._transpile_opt_level)),
-                               **kw).result()
+            return backend.run(self._compile(qc, backend), **kw).result()
         except Exception:
             return None
 
@@ -909,6 +968,8 @@ class RunPipelineMixin(SimulationHost):
         _dev_key = (
             tuple(map(tuple, self._coupling_map)) if self._coupling_map else None,
             tuple(self._basis_gates) if self._basis_gates else None,
+            tuple(self._layout) if self._layout else None,
+            id(self._device_target) if self._device_target is not None else None,
         )
         cache_key = (
             _circuit_fingerprint(qc),
@@ -921,11 +982,9 @@ class RunPipelineMixin(SimulationHost):
             run_t, backend = self._circuit_cache
         else:
             backend = AerSimulator(**backend_opts)
-            qc_t = self._transpile_routed(self._mark_defects(qc), backend)
-            run_t = self._attach_defects(qc_t)
+            run_t = self._compile(qc, backend, route=True)
             self._circuit_cache_key = cache_key
             self._circuit_cache = (run_t, backend)
-            self._last_transpiled = qc_t
         try:
             return backend.run(run_t, **self._run_kwargs()).result()
         except KeyboardInterrupt:
@@ -940,8 +999,7 @@ class RunPipelineMixin(SimulationHost):
                 self._circuit_cache = None
                 backend_opts.pop('device', None)
                 backend = AerSimulator(**backend_opts)
-                run_t = self._attach_defects(self._transpile_routed(self._mark_defects(qc), backend))
-                return backend.run(run_t, **self._run_kwargs()).result()
+                return backend.run(self._compile(qc, backend, route=True), **self._run_kwargs()).result()
             elif 'stabilizer' in _err_msg or 'invalid parameters' in _err_msg:
                 self._circuit_cache_key = None
                 self._circuit_cache = None
@@ -949,8 +1007,7 @@ class RunPipelineMixin(SimulationHost):
                 sv_opts['method'] = 'statevector'
                 self.io.writeln("  (stabilizer failed — falling back to statevector)")
                 backend = AerSimulator(**sv_opts)
-                run_t = self._attach_defects(self._transpile_routed(self._mark_defects(qc), backend))
-                return backend.run(run_t, **self._run_kwargs()).result()
+                return backend.run(self._compile(qc, backend, route=True), **self._run_kwargs()).result()
             raise
 
     def _start_run(self) -> tuple[float, list[int]] | None:
@@ -1048,6 +1105,9 @@ class RunPipelineMixin(SimulationHost):
             result = self._run_with_fallback(run_qc, backend_opts, method, capture)
         except KeyboardInterrupt:
             return None
+        except QBasicRangeError as e:
+            self.io.writeln(f"?{e.message}")
+            return None
         except Exception as e:
             _err = str(e).lower()
             if 'gpu' in _err:
@@ -1090,8 +1150,7 @@ class RunPipelineMixin(SimulationHost):
                 sv_opts = {k: v for k, v in backend_opts.items() if k != 'method'}
                 sv_opts['method'] = 'statevector'
                 sv_backend = AerSimulator(**sv_opts)
-                sv_qc = transpile(qc, sv_backend, optimization_level=self._transpile_opt_level)
-                result = sv_backend.run(sv_qc, **self._run_kwargs()).result()
+                result = sv_backend.run(self._compile(qc, sv_backend, route=True), **self._run_kwargs()).result()
                 self.last_counts = dict(result.get_counts())
             # Dynamic-circuit runs carry extra mid-circuit MEAS registers, so
             # get_counts returns space-separated per-register keys. The final
@@ -1552,9 +1611,13 @@ class _Channel:
 class LiveNoise:
     """An Aer noise model as trajectory channels: per instruction name and
     qubits (qubit-specific errors override all-qubit ones, as in Aer), plus
-    single-qubit readout errors."""
+    single-qubit readout errors and, under a device model, thermal
+    relaxation over a DELAY. `layout` maps a program qubit to the device
+    qubit whose errors it takes (LAYOUT); `idle` holds each device qubit's
+    T1 and T2 in microseconds."""
 
-    def __init__(self, model: Any) -> None:
+    def __init__(self, model: Any, layout: Sequence[int] | None = None,
+                 idle: tuple[tuple[float, ...], tuple[float, ...]] | None = None) -> None:
         self._default = {name: _Channel(err) for name, err in
                          getattr(model, '_default_quantum_errors', {}).items()}
         self._local = {name: {tuple(q): _Channel(err) for q, err in per.items()}
@@ -1562,6 +1625,33 @@ class LiveNoise:
         self._ro_default = self._readout(getattr(model, '_default_readout_error', None))
         self._ro_local = {tuple(q): self._readout(e) for q, e in
                           getattr(model, '_local_readout_errors', {}).items()}
+        self._layout = list(layout) if layout else None
+        self._idle = idle
+        self._idle_channels: dict[tuple[int, float], _Channel | None] = {}
+
+    def _device(self, qubits: Sequence[int]) -> list[int]:
+        return [self._layout[q] for q in qubits] if self._layout else list(qubits)
+
+    def relaxes(self, qubit: int) -> bool:
+        """Whether a DELAY relaxes this qubit."""
+        return self._idle is not None and self._device([qubit])[0] < len(self._idle[0])
+
+    def idle_channel(self, qubit: int, us: float) -> _Channel | None:
+        """Thermal relaxation over `us` microseconds of idling, or None."""
+        if not self.relaxes(qubit) or us <= 0:
+            return None
+        assert self._idle is not None
+        q = self._device([qubit])[0]
+        key = (q, us)
+        if key not in self._idle_channels:
+            from qiskit_aer.noise import thermal_relaxation_error
+            t1, t2 = self._idle[0][q], self._idle[1][q]
+            if not (np.isfinite(t1) or np.isfinite(t2)):
+                self._idle_channels[key] = None
+            else:
+                t2 = min(t2, 2 * t1)
+                self._idle_channels[key] = _Channel(thermal_relaxation_error(t1, t2, us))
+        return self._idle_channels[key]
 
     @staticmethod
     def _readout(err: Any) -> np.ndarray | None:
@@ -1573,7 +1663,7 @@ class LiveNoise:
     def channel(self, name: str, qubits: list[int]) -> _Channel | None:
         local = self._local.get(name)
         if local:
-            ch = local.get(tuple(qubits))
+            ch = local.get(tuple(self._device(qubits)))
             if ch is not None:
                 return ch
         ch = self._default.get(name)
@@ -1582,7 +1672,7 @@ class LiveNoise:
         return None
 
     def readout(self, qubit: int) -> np.ndarray | None:
-        return self._ro_local.get((qubit,), self._ro_default)
+        return self._ro_local.get((self._device([qubit])[0],), self._ro_default)
 
 
 # ── The per-shot state ──────────────────────────────────────────────────
@@ -1601,12 +1691,44 @@ def _numeric(params: Sequence[Any]) -> bool:
 
 class _ShotState:
     """What the two live states share: the circuit fragment the executor
-    appends to, applied in order by flush()."""
+    appends to, applied in order by flush(), and the NOISE DEFECT
+    fluctuators, whose states each shot draws on first use and carries from
+    one DELAY to the next."""
 
     qc: Any
+    defects: tuple[Defect, ...] = ()
+    _defect_on: list[bool] | None = None
+    defects_acted = False
 
     def apply_operation(self, op: Any, qubits: list[int]) -> None:
         raise NotImplementedError
+
+    def _defect_phase(self, qubit: int, us: float) -> float:
+        """The phase the defects on `qubit` give it over `us` microseconds
+        of idling: 2 pi kHz times the time each spends excited, switching at
+        random from the state it was left in."""
+        if not any(d.qubit == qubit for d in self.defects):
+            return 0.0
+        if self._defect_on is None:
+            self._defect_on = [bool(np.random.random() < d.p) for d in self.defects]
+        self.defects_acted = True
+        phase = 0.0
+        for i, d in enumerate(self.defects):
+            if d.qubit != qubit:
+                continue
+            on, now, excited = self._defect_on[i], 0.0, 0.0
+            rate_up, rate_down = d.p / d.tau_us, (1 - d.p) / d.tau_us
+            while True:
+                wait = float(np.random.exponential(1.0 / (rate_down if on else rate_up)))
+                if now + wait >= us:
+                    excited += (us - now) if on else 0.0
+                    break
+                excited += wait if on else 0.0
+                now += wait
+                on = not on
+            self._defect_on[i] = on
+            phase += 2 * np.pi * d.khz * 1e-3 * excited
+        return phase
 
     def flush(self) -> None:
         """Apply the instructions queued in qc, in order, and clear it."""
@@ -1626,7 +1748,8 @@ class LiveState(_ShotState):
 
     engine = 'statevector'
 
-    def __init__(self, n: int, precision: str = 'double', noise: LiveNoise | None = None) -> None:
+    def __init__(self, n: int, precision: str = 'double', noise: LiveNoise | None = None,
+                 defects: Sequence[Defect] = ()) -> None:
         from qiskit import QuantumCircuit
         self.n = n
         self.dtype = np.complex64 if precision == 'single' else np.complex128
@@ -1634,6 +1757,7 @@ class LiveState(_ShotState):
         self._sv[0] = 1.0
         self.qc = QuantumCircuit(n)
         self.noise = noise
+        self.defects = tuple(defects)
         self.ops = 0
 
     def reset_state(self, init: Any = None) -> None:
@@ -1643,6 +1767,18 @@ class LiveState(_ShotState):
         else:
             np.copyto(self._sv, init)
         self.qc.clear()
+        self._defect_on = None
+
+    def idle(self, qubit: int, us: float) -> None:
+        """A DELAY: the qubit relaxes under a device model and takes the
+        phase of each defect on it."""
+        if self.noise is not None:
+            ch = self.noise.idle_channel(qubit, us)
+            if ch is not None:
+                self._apply_channel(ch, [qubit])
+        phase = self._defect_phase(qubit, us)
+        if phase:
+            _apply_gate_inplace(self._sv, np.diag([1.0, np.exp(1j * phase)]), [qubit], self.n)
 
     def snapshot(self) -> np.ndarray:
         return self.sv.copy()
@@ -1684,7 +1820,10 @@ class LiveState(_ShotState):
 
     def apply_operation(self, op: Any, qubits: list[int]) -> None:
         name = op.name
-        if name in ('barrier', 'delay'):
+        if name == 'barrier':
+            return
+        if name == 'delay':
+            self.idle(qubits[0], delay_us(op))
             return
         if name == 'measure':
             self.measure(qubits[0])
@@ -1807,12 +1946,13 @@ class TableauState(_ShotState):
 
     engine = 'stabilizer tableau'
 
-    def __init__(self, n: int, noise: LiveNoise | None, why: str) -> None:
+    def __init__(self, n: int, noise: LiveNoise | None, why: str, defects: Sequence[Defect] = ()) -> None:
         from qiskit import QuantumCircuit
         self.n = n
         self.tab = Tableau(n)
         self.qc = QuantumCircuit(n)
         self.noise = noise
+        self.defects = tuple(defects)
         self.ops = 0
         self.why = why
 
@@ -1865,7 +2005,12 @@ class TableauState(_ShotState):
 
     def apply_operation(self, op: Any, qubits: list[int]) -> None:
         name = op.name
-        if name in ('barrier', 'delay', 'id'):
+        if name in ('barrier', 'id'):
+            return
+        if name == 'delay':
+            q = qubits[0]
+            if (self.noise is not None and self.noise.relaxes(q)) or any(d.qubit == q for d in self.defects):
+                raise self._refuse("a DELAY under a device model or NOISE DEFECT needs the statevector")
             return
         if name == 'measure':
             self.measure(qubits[0])
@@ -2100,7 +2245,10 @@ class LiveMixin(SimulationHost):
         model = self.noise.model
         if model is None and self.noise.per_qubit:
             model = self._build_qubit_noise()
-        return LiveNoise(model) if model is not None else None
+        if model is None:
+            return None
+        on_device = self._device_target is not None or bool(self._coupling_map)
+        return LiveNoise(model, self._layout if on_device else None, self.noise.idle)
 
     def _live_prefix(self, sorted_lines: Any = None) -> int:
         """Number of leading statements that run the same in every shot:
@@ -2148,8 +2296,8 @@ class LiveMixin(SimulationHost):
         has_measure = self._program_has_measure(sorted_lines)
         shots = self.shots if has_measure else 1
         noise = self._live_noise()
-        state: LiveState | TableauState = (LiveState(n, prec, noise) if why is None
-                                           else TableauState(n, noise, why))
+        state: LiveState | TableauState = (LiveState(n, prec, noise, self.noise.defects) if why is None
+                                           else TableauState(n, noise, why, self.noise.defects))
         backend = LiveBackend(state, self._custom_gates)
         shot_io = ShotIO(self.io, carry.answers if carry else None, carry.shown if carry else 0)
         real_io = self.io
@@ -2246,6 +2394,8 @@ class LiveMixin(SimulationHost):
             tags.append("precision=single")
         if noise is not None:
             tags.append("noise=trajectories")
+        if state.defects_acted:
+            tags.append(f"defects={len(self.noise.defects)}")
         shot_word = f"{shots} shot{'s' if shots != 1 else ''}"
         self.io.writeln(f"\nRAN {len(self.program)} lines, {n} qubits, {shot_word} in {dt:.2f}s  "
                         f"[{first_ops} gates/shot, {', '.join(tags)}]")

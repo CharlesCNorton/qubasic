@@ -101,8 +101,9 @@ program lines, and most can be typed at the prompt as well.
 | VERSION | `VERSION` | Print build ID, simulator versions, and feature flags. |
 | COUPLING | `COUPLING linear\|ring\|heavyhex\|full\|OFF\|<edges>` | Constrain 2-qubit connectivity. |
 | BASIS | `BASIS <gate list>\|OFF` | Restrict transpilation to a native gate set. |
+| LAYOUT | `LAYOUT q0[, q1 ...] \| OFF` | Run program qubit i on device qubit q_i. |
 | DEVICE | `DEVICE <topology> [n] [T1us] [T2us] \| DEVICE IBM <device> \| DEVICE OFF` | Load a device model. |
-| QPU | `QPU LIST \| QPU <device> [SHOTS n] [SWEEP var start end [steps]] \| QPU JOB <id>` | Run the program on IBM quantum hardware. |
+| QPU | `QPU LIST \| QPU <device> [SHOTS n] [SWEEP var start end [steps]] [DD] [TWIRL] \| QPU JOB <id>` | Run the program on IBM quantum hardware. |
 | OPTIMIZE | `OPTIMIZE [level]` | Transpile the program and report the reduction. |
 | RAM | `RAM` | Memory now available, what the current configuration costs, and the widest statevector that fits at each precision. |
 | BENCH | `BENCH [n1 n2 ...]` | Time a statevector run (H, a CX chain and T on every qubit, 100 shots) at each qubit count with its memory; a count that does not fit in available memory is skipped. |
@@ -136,7 +137,7 @@ program lines, and most can be typed at the prompt as well.
 |---|---|---|
 | HIST | `HIST` | The last run's measurement histogram. |
 | PROBS | `PROBS` | The probability distribution of the current state. |
-| STATE | `STATE [reg]` | The statevector of the current state (one register in LOCC SPLIT mode), or the stabilizer generators after a live run on the stabilizer tableau. |
+| STATE | `STATE [reg]` | The statevector of the current state (one register in LOCC SPLIT mode), the stabilizer generators after a live run on the stabilizer tableau, or the density matrix when the last run left a mixed state. |
 | BLOCH | `BLOCH [qubit]` | ASCII Bloch sphere of one qubit, or of each qubit (up to 8); BLOCH <reg> [qubit] in LOCC mode. |
 | DRAW | `DRAW [qubit]` | Braille Bloch sphere; on a graphics SCREEN, DRAW "commands" runs QBASIC's DRAW macro language instead. |
 | CIRCUIT | `CIRCUIT` | Draw the last run's circuit as text. |

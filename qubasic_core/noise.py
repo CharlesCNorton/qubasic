@@ -192,6 +192,13 @@ class Defect:
     p: float = 0.5
 
 
+def delay_us(op: Any) -> float:
+    """A DELAY's length in microseconds."""
+    if op.unit not in _US:
+        raise ValueError(f"a DELAY in {op.unit} has no length in time here")
+    return float(op.duration) * _US[op.unit]
+
+
 def defect_kraus(d: Defect, us: float) -> list[np.ndarray]:
     """Kraus operators of the exact channel on [qubit, defect] over `us`
     microseconds of idling, the qubit the low bit."""
@@ -231,10 +238,7 @@ def mark_defects(qc: QuantumCircuit, qubits: set[int]) -> QuantumCircuit:
     for inst in qc.data:
         out.append(inst)
         if idles(inst):
-            op = inst.operation
-            if op.unit not in _US:
-                raise ValueError(f"a defect needs a DELAY in time units, not {op.unit}")
-            label = f"{DEFECT_MARK} {qc.find_bit(inst.qubits[0]).index} {float(op.duration) * _US[op.unit]!r}"
+            label = f"{DEFECT_MARK} {qc.find_bit(inst.qubits[0]).index} {delay_us(inst.operation)!r}"
             out.append(Barrier(1, label=label), [inst.qubits[0]])
     return out
 
@@ -314,6 +318,7 @@ class NoiseMixin(SimulationHost):
             self.noise.locc_param = 0.0
             self.noise.spec = None
             self.noise.defects = ()
+            self.noise.idle = None
             self._device_spec = None
             if self.locc is not None:
                 self.locc.noise_param = 0.0
@@ -361,6 +366,7 @@ class NoiseMixin(SimulationHost):
             nm.add_all_qubit_readout_error(ReadoutError(total), warnings=False)
         self.noise.model = nm
         self.noise.spec = '; '.join(components)
+        self.noise.idle = None
         self._device_spec = None
         self._circuit_cache_key = None
         self.noise.depol_p = next((float(p[0]) if p else 0.01
@@ -471,6 +477,40 @@ def correct_readout(counts: dict[str, int], errors: list[tuple[float, float]]) -
     return {format(i, f'0{n}b'): float(v) for i, v in enumerate(q_vec) if v > 1e-12}
 
 
+def readout_circuits(n: int) -> list[QuantumCircuit]:
+    """The two calibration circuits: every qubit measured from |0>, then from |1>."""
+    from qiskit import QuantumCircuit
+    out = []
+    for prep in (0, 1):
+        qc = QuantumCircuit(n)
+        if prep:
+            qc.x(range(n))
+        qc.measure_all()
+        out.append(qc)
+    return out
+
+
+def readout_errors(from0: dict[str, int], from1: dict[str, int], n: int) -> list[tuple[float, float]]:
+    """Each qubit's (P(1|0), P(0|1)) from the counts of readout_circuits(n)."""
+    marginals = []
+    for counts in (from0, from1):
+        shots = sum(counts.values())
+        ones = np.zeros(n)
+        for key, c in counts.items():
+            bits = key.replace(' ', '')
+            for q in range(n):
+                if bits[n - 1 - q] == '1':
+                    ones[q] += c
+        marginals.append(ones / shots)
+    errors = []
+    for q in range(n):
+        e0, e1 = float(marginals[0][q]), float(1 - marginals[1][q])
+        if e0 + e1 >= 1:
+            raise ValueError(f"qubit {q}'s readout carries no information")
+        errors.append((e0, e1))
+    return errors
+
+
 def fold_circuit(qc: QuantumCircuit, scale: int) -> QuantumCircuit:
     """qc with every gate g replaced by g (g^dagger g)^((scale - 1) / 2)."""
     if scale < 1 or scale % 2 == 0:
@@ -530,6 +570,9 @@ class NoiseState:
     # 2 amplitude damping, 3 phase flip.
     per_qubit: dict[int, tuple[int, float]] = field(default_factory=dict)
     defects: tuple[Defect, ...] = ()
+    # A device model's T1 and T2 per device qubit, in microseconds: how a
+    # live run relaxes a qubit over a DELAY (Aer's runs use the model's pass).
+    idle: tuple[tuple[float, ...], tuple[float, ...]] | None = None
     readout: list[tuple[float, float]] | None = None                       # MITIGATE READOUT's calibration
 
 
@@ -572,32 +615,12 @@ class MitigationMixin(SimulationHost):
         self.io.writeln(f"MITIGATE READOUT ON: P(1|0)/P(0|1) {flips}{more}")
 
     def _calibrate_readout(self, n: int, shots: int = 4000) -> list[tuple[float, float]]:
-        from qiskit import QuantumCircuit, transpile
+        from qiskit import transpile
         from qiskit_aer import AerSimulator
         backend = AerSimulator(noise_model=self.noise.model) if self.noise.model else AerSimulator()
-        errors = []
-        marginals = []
-        for prep in (0, 1):
-            qc = QuantumCircuit(n)
-            if prep:
-                qc.x(range(n))
-            qc.measure_all()
-            counts = backend.run(transpile(qc, backend), shots=shots,
-                                 seed_simulator=self._seed).result().get_counts()
-            ones = np.zeros(n)
-            for key, c in counts.items():
-                bits = key.replace(' ', '')
-                for q in range(n):
-                    if bits[n - 1 - q] == '1':
-                        ones[q] += c
-            marginals.append(ones / shots)
-        for q in range(n):
-            e0 = float(marginals[0][q])            # read 1 having prepared 0
-            e1 = float(1 - marginals[1][q])        # read 0 having prepared 1
-            if e0 + e1 >= 1:
-                raise ValueError(f"qubit {q}'s readout carries no information")
-            errors.append((e0, e1))
-        return errors
+        from0, from1 = (backend.run(transpile(qc, backend), shots=shots, seed_simulator=self._seed)
+                        .result().get_counts() for qc in readout_circuits(n))
+        return readout_errors(from0, from1, n)
 
     def _mitigate_after_run(self) -> None:
         """Show the readout-corrected histogram of the run just finished."""
@@ -609,10 +632,13 @@ class MitigationMixin(SimulationHost):
             self.io.writeln("  (readout mitigation skipped: recalibrate with MITIGATE READOUT ON "
                             "after changing QUBITS)")
             return
-        self.last_mitigated = correct_readout(self.last_counts, errors)
-        top = sorted(self.last_mitigated.items(), key=lambda kv: -kv[1])[:8]
-        self.io.writeln("  readout-mitigated: " + '  '.join(
-            f"|{self._bits(k)}> {v:.4f}" for k, v in top))
+        self._show_mitigated(correct_readout(self.last_counts, errors))
+
+    def _show_mitigated(self, dist: dict[str, float]) -> None:
+        """Keep a readout-corrected distribution and print its top states."""
+        self.last_mitigated = dist
+        top = sorted(dist.items(), key=lambda kv: -kv[1])[:8]
+        self.io.writeln("  readout-mitigated: " + '  '.join(f"|{self._bits(k)}> {v:.4f}" for k, v in top))
 
     # ── zero-noise extrapolation ─────────────────────────────────────────
 

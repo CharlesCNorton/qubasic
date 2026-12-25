@@ -1737,7 +1737,7 @@ COMMAND_TOPICS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ('Definitions and variables', ('LET', 'VARS', 'CLEAR', 'RESTORE', 'DEF', 'DEFS', 'TYPE', 'REG', 'REGS',
                                    'CIRCUIT_DEF', 'APPLY_CIRCUIT', 'SET_STATE', 'SET_DENSITY')),
     ('Configuration', ('QUBITS', 'SHOTS', 'METHOD', 'PRECISION', 'STATUS', 'VERSION', 'COUPLING', 'BASIS',
-                       'DEVICE', 'QPU', 'OPTIMIZE', 'RAM', 'BENCH')),
+                       'LAYOUT', 'DEVICE', 'QPU', 'OPTIMIZE', 'RAM', 'BENCH')),
     ('Noise and mitigation', ('NOISE', 'MITIGATE', 'ZNE')),
     ('Screen and sound', ('SCREEN', 'DISPLAY', 'SHOW', 'CLS', 'COLOR', 'LOCATE', 'PLAY', 'AUDIO', 'PROMPT', 'THEME')),
     ('Results and state', ('HIST', 'PROBS', 'STATE', 'BLOCH', 'DRAW', 'CIRCUIT', 'DECOMPOSE', 'DENSITY',

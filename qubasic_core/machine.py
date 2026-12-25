@@ -267,6 +267,35 @@ class ConfigMixin(SimulationHost):
         self._basis_gates = [g.strip().lower() for g in arg.replace(',', ' ').split() if g.strip()]
         self.io.writeln(f"BASIS = {self._basis_gates}")
 
+    def cmd_layout(self, rest: str) -> None:
+        """LAYOUT q0[, q1 ...] | OFF — run program qubit i on device qubit q_i.
+
+        Applies where a run is routed onto a device model (DEVICE IBM, DEVICE
+        <topology>, COUPLING), a live run taking those device qubits' noise,
+        and to QPU runs, so a program can use the device qubits it chooses:
+        one device qubit per program qubit. LAYOUT OFF lets the transpiler
+        choose."""
+        arg = rest.strip()
+        self._circuit_cache_key = None
+        if not arg:
+            chosen = ', '.join(map(str, self._layout)) if self._layout else 'chosen by the transpiler'
+            self.io.writeln(f"LAYOUT = {chosen}")
+            return
+        if arg.upper() in ('OFF', 'NONE'):
+            self._layout = None
+            self.io.writeln("LAYOUT OFF (the transpiler chooses)")
+            return
+        try:
+            layout = [int(tok) for tok in arg.replace(',', ' ').split()]
+        except ValueError:
+            self.io.writeln("?USAGE: LAYOUT q0[, q1 ...] | OFF")
+            return
+        if min(layout) < 0 or len(set(layout)) != len(layout):
+            self.io.writeln("?LAYOUT needs distinct device qubits, none negative")
+            return
+        self._layout = layout
+        self.io.writeln(f"LAYOUT = {', '.join(map(str, layout))} (program qubit i on device qubit q_i)")
+
     def _status_dict(self) -> dict:
         """Snapshot every active mode that silently changes how a line behaves.
 
@@ -294,6 +323,8 @@ class ConfigMixin(SimulationHost):
             'noise_spec': self.noise.spec,
             'coupling_map': ([list(e) for e in cmap] if cmap else None),
             'basis_gates': getattr(self, '_basis_gates', None),
+            'layout': self._layout,
+            'defects': [vars(d) for d in self.noise.defects],
             'pending_set_state': getattr(self, '_pending_set_state', None) is not None,
             'pending_set_density': getattr(self, '_pending_set_density', None) is not None,
             'screen_mode': getattr(self, '_screen_mode', 0),
@@ -333,6 +364,11 @@ class ConfigMixin(SimulationHost):
             w(f"    coupling     {d['coupling_map']}")
         if d['basis_gates']:
             w(f"    basis gates  {d['basis_gates']}")
+        if d['layout']:
+            w(f"    layout       {d['layout']}")
+        for defect in d['defects']:
+            w(f"    defect       qubit {defect['qubit']}: {defect['khz']:g} kHz, "
+              f"{defect['tau_us']:g} us, excited {defect['p']:g}")
         if d['pending_set_state']:
             w("    pending      SET_STATE applies on next RUN")
         if d['pending_set_density']:

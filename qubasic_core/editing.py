@@ -930,6 +930,8 @@ class PersistenceMixin(LanguageHost):
                 lines.append(f"NOISE {spec}")
             if edges:
                 lines.append(f"COUPLING {edges}")
+        if self._layout:
+            lines.append("LAYOUT " + ', '.join(map(str, self._layout)))
         if self.noise.defects:
             lines.append("NOISE DEFECT OFF")
             lines += [f"NOISE DEFECT {d.qubit} {d.khz:.10g} {d.tau_us:.10g} {d.p:.10g}"

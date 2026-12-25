@@ -869,11 +869,116 @@ class TestDefects(unittest.TestCase):
             finally:
                 os.chdir(cwd)
 
+    def test_a_live_run_idles_like_a_compiled_one(self):
+        for setup in (['NOISE DEFECT 0 50 10 0.3'], ['DEVICE linear 2 60 40']):
+            for T in (6.25, 30):
+                compiled = term(2, seed=4, shots=3000)
+                feed(compiled, *setup, '10 H 0', f'20 DELAY 0, {T}', '30 H 0', '40 MEASURE', 'RUN')
+                live = term(2, seed=4, shots=3000)
+                out = feed(live, *setup, '10 H 0', f'20 DELAY 0, {T}', '30 H 0', '35 MEAS 1 -> m', '36 PRINT m;',
+                           '40 MEASURE', 'RUN')
+                self.assertIn('method=live', out)
+                self.assertAlmostEqual(p_zero(live), p_zero(compiled), delta=0.04, msg=f'{setup} {T}')
+        t = term(3, seed=1, shots=20)                                 # the tableau holds no phase
+        out = feed(t, 'METHOD stabilizer', 'NOISE DEFECT 0 50 10', '10 H 0', '20 DELAY 0, 5', '30 MEAS 0 -> m',
+                   '40 PRINT m;', '50 MEASURE', 'RUN')
+        self.assertIn('needs the statevector', out)
+
     def test_a_measure_free_channel_program_saves_its_ensemble_values(self):
         t = term(1, seed=3)
         feed(t, 'CHANNEL AD = [[1, 0], [0, 0.6]] ; [[0, 0.8], [0, 0]]', '10 X 0', '20 APPLYCHANNEL AD 0',
              '30 SAVE_EXPECT Z 0 -> z', 'RUN')
         self.assertAlmostEqual(t.variables['z'], 1 - 2 * 0.36, places=9)
+
+
+class TestLayout(unittest.TestCase):
+    """LAYOUT: program qubit i on device qubit q_i under a device model."""
+
+    def test_layout_places_the_program(self):
+        t = term(2, seed=1, shots=200)
+        out = feed(t, 'DEVICE linear 5', 'LAYOUT 3, 4', '10 H 0', '20 CX 0, 1', '30 MEASURE', 'RUN')
+        self.assertIn('routed onto device', out)
+        used = {t._last_transpiled.find_bit(q).index for inst in t._last_transpiled.data
+                if inst.operation.name not in ('barrier', 'measure') for q in inst.qubits}
+        self.assertEqual(used, {3, 4})
+        self.assertEqual(set(t.last_counts), {'00', '11'})
+        self.assertIn('LAYOUT names 1 device qubit(s) for a 2-qubit program', feed(t, 'LAYOUT 3', 'RUN'))
+        self.assertIn('layout       [2, 0]', feed(t, 'LAYOUT 2, 0', 'STATUS'))
+        for bad in ('LAYOUT 1, 1', 'LAYOUT -1', 'LAYOUT a'):
+            self.assertIn('?', feed(t, bad), bad)
+        self.assertIn('chosen by the transpiler', feed(t, 'LAYOUT OFF', 'LAYOUT'))
+
+    def test_save_and_load_keep_the_layout(self):
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as d:
+            os.chdir(d)
+            try:
+                t = term(2)
+                feed(t, 'DEVICE linear 5', 'LAYOUT 4, 2', '10 H 1', 'SAVE prog.qb')
+                t2 = term(2)
+                feed(t2, 'LOAD prog.qb')
+                self.assertEqual(t2._layout, [4, 2])
+            finally:
+                os.chdir(cwd)
+
+    def test_save_probs_takes_spaces_like_save_expect(self):
+        t = term(2, seed=1)
+        feed(t, '10 X 1', '20 SAVE_PROBS 0 1 -> pp', 'RUN')
+        np.testing.assert_allclose(t.arrays['pp'], [0, 0, 1, 0], atol=1e-12)
+
+
+class TestCombinations(unittest.TestCase):
+    """Every kind of program under every topology, noise and method setting
+    runs, keeps its invariants, and, noiseless, gives the plain result."""
+
+    PROGRAMS = {
+        'clifford': ['10 H 0', '20 CX 0, 2', '30 S 1', '40 MEASURE'],
+        'nonclifford': ['10 H 0', '20 T 0', '30 CCX 0, 1, 2', '40 RY 0.3, 1', '50 MEASURE'],
+        'saves': ['10 H 0', '20 CX 0, 1', '30 SAVE_EXPECT ZZ 0 1 -> zz', '40 SAVE_PROBS 0 1 -> pp', '50 MEASURE'],
+        'measure-free': ['10 H 0', '20 CX 0, 1', '30 SAVE_EXPECT ZZ 0 1 -> zz'],
+        'delay': ['10 H 0', '20 DELAY 0, 5', '30 H 0', '40 MEASURE'],
+        'live': ['10 H 0', '20 MEAS 0 -> m', '30 IF m = 1 THEN X 1', '40 MEASURE'],
+        'feedforward': ['10 H 0', '20 MEAS 0 -> b', '30 IF b THEN X 1', '40 MEASURE'],
+        'channel': ['CHANNEL AD = [[1, 0], [0, 0.6]] ; [[0, 0.8], [0, 0]]', '10 X 0', '20 APPLYCHANNEL AD 0',
+                    '30 MEASURE'],
+        'reset': ['10 X 0', '20 RESET 0', '30 H 1', '40 MEASURE'],
+        'set_state': ['10 SET_STATE [0, 0.6, 0, 0, 0, 0, 0, 0.8]', '20 MEASURE'],
+        'subset': ['10 X 2', '20 H 0', '30 MEASURE 2, 0'],
+        'unitary': ['UNITARY SQX = [[0.5+0.5j, 0.5-0.5j], [0.5-0.5j, 0.5+0.5j]]', '10 SQX 0', '20 SQX 0',
+                    '30 MEASURE'],
+    }
+    TOPOLOGIES = {'plain': [], 'coupling': ['COUPLING linear'],
+                  'coupling+basis': ['COUPLING linear', 'BASIS rz, sx, x, cx'],
+                  'device': ['DEVICE linear 3'], 'device+layout': ['DEVICE linear 5', 'LAYOUT 4, 2, 0']}
+    NOISES = {'none': [], 'depolarizing': ['NOISE depolarizing 0.01'], 'defect': ['NOISE DEFECT 0 50 20']}
+
+    def test_every_combination(self):
+        shots = 600
+        reference = {}
+        for pname, program in self.PROGRAMS.items():
+            for topo, tlines in self.TOPOLOGIES.items():
+                for noise, nlines in self.NOISES.items():
+                    for method in ('automatic', 'density_matrix'):
+                        with self.subTest(program=pname, topology=topo, noise=noise, method=method):
+                            t = term(3, seed=11, shots=shots)
+                            out = feed(t, *tlines, *nlines, f'METHOD {method}', *program, 'RUN')
+                            if pname != 'live':
+                                out += feed(t, 'STATE', 'DENSITY')
+                            errors = [ln for ln in out.splitlines() if ln.lstrip().startswith('?')]
+                            self.assertEqual(errors, [])
+                            exact = noise == 'none' and not topo.startswith('device')
+                            if 'zz' in program[-1] or pname == 'saves':
+                                self.assertIn('zz', t.variables)
+                                if exact:
+                                    self.assertAlmostEqual(t.variables['zz'], 1.0, places=6)
+                            if pname == 'measure-free':
+                                continue
+                            self.assertEqual(sum(t.last_counts.values()), shots)
+                            if exact and pname != 'channel':
+                                ref = reference.setdefault(pname, t.last_counts)
+                                tvd = 0.5 * sum(abs(ref.get(k, 0) - t.last_counts.get(k, 0))
+                                                for k in set(ref) | set(t.last_counts)) / shots
+                                self.assertLess(tvd, 0.12)
 
 
 class TestInputAcrossShots(unittest.TestCase):

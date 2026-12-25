@@ -373,7 +373,7 @@ class BenchmarkingMixin(ApplicationsHost):
         0 for a product state, 1 for a maximally entangled (Bell) pair."""
         sv = self._active_sv
         if sv is None:
-            self.io.writeln("?NO STATE — RUN first")
+            self._no_state()
             return
         n = self._active_nqubits
         parts = rest.replace(',', ' ').split()
@@ -395,7 +395,7 @@ class BenchmarkingMixin(ApplicationsHost):
         returns N = (||rho^{T_A}||_1 - 1) / 2. 0.5 for a Bell pair."""
         sv = self._active_sv
         if sv is None:
-            self.io.writeln("?NO STATE — RUN first")
+            self._no_state()
             return
         n = self._active_nqubits
         A = [int(x) for x in rest.replace(',', ' ').split()] if rest.strip() else [0]
@@ -560,6 +560,7 @@ class ResourceMixin(ApplicationsHost):
         if parts[0].upper() in ('OFF', 'NONE'):
             self.noise.model = None
             self.noise.spec = None
+            self.noise.idle = None
             self._device_spec = None
             self._coupling_map = None
             self._device_target = None
@@ -574,6 +575,12 @@ class ResourceMixin(ApplicationsHost):
                 backend = self._ibm_service().backend(parts[1])
                 self.noise.model = NoiseModel.from_backend(backend)
                 self.noise.spec = None
+                props = backend.target.qubit_properties or []
+
+                def us(value: Any) -> float:
+                    return float(value) * 1e6 if value else float('inf')
+                self.noise.idle = (tuple(us(p.t1 if p else None) for p in props),
+                                   tuple(us(p.t2 if p else None) for p in props))
                 self._device_target = backend.target
                 self._coupling_map = None
                 self._basis_gates = None
@@ -633,6 +640,7 @@ class ResourceMixin(ApplicationsHost):
             width = max(n, self.num_qubits)
             nm._custom_noise_passes.append(RelaxationNoisePass([t1] * width, [t2] * width, op_types=Delay))
             self.noise.model = nm
+            self.noise.idle = ((t1 * 1e6,) * width, (t2 * 1e6,) * width)
             self._device_target = None
             self._coupling_map = edges if topo not in ('all', 'full') else None
             self.noise.spec = None
@@ -678,6 +686,7 @@ class ResourceMixin(ApplicationsHost):
 #   QPU LIST                    the devices the saved account reaches, with queues
 #   QPU <device> [SHOTS n]      run the program there and show the histogram
 #   QPU <device> SWEEP v a b n  the program at n values of v, every point in one job
+#   QPU <device> DD TWIRL       with IBM's dynamical decoupling and twirling
 #   QPU JOB <id>                collect a job whose wait was interrupted
 #   DEVICE IBM <device>         simulate that device: Aer's noise model from its
 #                               current calibration, routed on its coupling map
@@ -686,8 +695,10 @@ class ResourceMixin(ApplicationsHost):
 # run transpiles the program for the device's native gates and qubits and runs
 # it through SamplerV2; it spends the account's QPU time, which the report
 # gives. A job costs a fixed overhead beyond its shots, so a SWEEP sends all
-# its points together, up to the 300 circuits a job holds. Programs that read
-# measured bits as numbers run live, shot by shot, and stay on the simulator.
+# its points together, up to the 300 circuits a job holds, and MITIGATE
+# READOUT's two calibration circuits travel in the same job, on the device
+# qubits the program landed on. Programs that read measured bits as numbers
+# run live, shot by shot, and stay on the simulator.
 # ---------------------------------------------------------------------------
 
 QPU_MAX_CIRCUITS = 300
@@ -708,7 +719,9 @@ class HardwareMixin(ApplicationsHost):
     def _init_hardware(self) -> None:
         self._ibm: Any = None                       # the QiskitRuntimeService, made on first use
         self._ibm_jobs: list[tuple[str, str]] = []  # (job id, device) of each QPU run
-        self._ibm_sweeps: dict[str, tuple[str, list[float]]] = {}   # job id -> (variable, values)
+        # job id -> (the SWEEP's variable and values, or None; the program qubits
+        # behind each result bit when the job ends with readout calibrations, or None)
+        self._ibm_runs: dict[str, tuple[tuple[str, list[float]] | None, list[int] | None]] = {}
 
     def _ibm_service(self) -> Any:
         if self._ibm is None:
@@ -716,19 +729,24 @@ class HardwareMixin(ApplicationsHost):
         return self._ibm
 
     def cmd_qpu(self, rest: str) -> None:
-        """QPU LIST | QPU <device> [SHOTS n] [SWEEP var start end [steps]] | QPU JOB <id> — run the program on IBM quantum hardware.
+        """QPU LIST | QPU <device> [SHOTS n] [SWEEP var start end [steps]] [DD] [TWIRL] | QPU JOB <id> — run the program on IBM quantum hardware.
 
         QPU LIST shows the devices the saved Qiskit Runtime account reaches
         and their queues. QPU <device> transpiles the program for the device,
-        runs it through SamplerV2 and shows the histogram. With SWEEP it
-        builds the program at each value of the variable, as SWEEP does, and
-        sends every point in one job, which spends far less QPU time than a
-        job per point. Ctrl-C stops the wait, the job keeps its place, and
-        QPU JOB <id> collects it later. Each run spends the account's QPU
-        time, which the report gives."""
+        on LAYOUT's qubits when it is set, runs it through SamplerV2 and
+        shows the histogram. With SWEEP it builds the program at each value
+        of the variable, as SWEEP does, and sends every point in one job,
+        which spends far less QPU time than a job per point. Under MITIGATE
+        READOUT the same job measures the program's qubits prepared in 0 and
+        in 1, and the results are shown with that readout error inverted. DD
+        adds IBM's dynamical decoupling and TWIRL its gate and measurement
+        twirling. Ctrl-C stops the wait, the job keeps its place, and QPU JOB
+        <id> collects it later. Each run spends the account's QPU time, which
+        the report gives."""
         parts = rest.split()
         if not parts:
-            self.io.writeln("?USAGE: QPU LIST | QPU <device> [SHOTS n] [SWEEP var start end [steps]] | QPU JOB <id>")
+            self.io.writeln("?USAGE: QPU LIST | QPU <device> [SHOTS n] [SWEEP var start end [steps]] [DD] [TWIRL]"
+                            " | QPU JOB <id>")
             return
         try:
             word = parts[0].upper()
@@ -739,8 +757,8 @@ class HardwareMixin(ApplicationsHost):
                     raise ValueError("QPU JOB needs a job id (QPU runs list theirs)")
                 self._qpu_collect(self._ibm_service().job(parts[1]))
             else:
-                shots, sweep = self._qpu_options(parts[1:])
-                self._qpu_run(parts[0], shots, sweep)
+                shots, sweep, flags = self._qpu_options(parts[1:])
+                self._qpu_run(parts[0], shots, sweep, flags)
         except KeyboardInterrupt:
             self.io.writeln("\n?STOPPED WAITING: the job keeps its place; QPU JOB <id> collects it")
         except Exception as e:
@@ -753,26 +771,31 @@ class HardwareMixin(ApplicationsHost):
             state = 'online' if st.operational else 'offline'
             self.io.writeln(f"  {b.name:<16}  {b.num_qubits:6d}  {st.pending_jobs:5d}  {state}")
 
-    def _qpu_options(self, words: list[str]) -> tuple[int, tuple[str, float, float, int] | None]:
-        """The shots and the sweep (variable, start, end, steps) of a QPU run."""
+    def _qpu_options(self, words: list[str]) -> tuple[int, tuple[str, float, float, int] | None, set[str]]:
+        """The shots, the sweep (variable, start, end, steps) and the DD and
+        TWIRL flags of a QPU run."""
         shots: int = self.shots
         sweep = None
+        flags: set[str] = set()
         i = 0
         while i < len(words):
             word = words[i].upper()
             if word == 'SHOTS' and i + 1 < len(words):
                 shots = int(words[i + 1])
                 i += 2
+            elif word in ('DD', 'TWIRL'):
+                flags.add(word)
+                i += 1
             elif word == 'SWEEP' and i + 3 < len(words):
                 j, steps = i + 4, 10
-                if j < len(words) and words[j].upper() != 'SHOTS':
+                if j < len(words) and words[j].isdigit():
                     steps = int(words[j])
                     j += 1
                 sweep = (words[i + 1], float(self.eval_expr(words[i + 2])), float(self.eval_expr(words[i + 3])), steps)
                 i = j
             else:
-                raise ValueError("QPU <device> [SHOTS n] [SWEEP var start end [steps]]")
-        return shots, sweep
+                raise ValueError("QPU <device> [SHOTS n] [SWEEP var start end [steps]] [DD] [TWIRL]")
+        return shots, sweep, flags
 
     def _qpu_circuits(self, sweep: tuple[str, float, float, int] | None) -> tuple[list[QuantumCircuit], list[float] | None]:
         """The program's measured circuit, or one for each SWEEP value with
@@ -804,35 +827,57 @@ class HardwareMixin(ApplicationsHost):
                     self.variables.pop(var, None)
         return circuits, values
 
-    def _qpu_run(self, name: str, shots: int, sweep: tuple[str, float, float, int] | None = None) -> None:
+    def _qpu_run(self, name: str, shots: int, sweep: tuple[str, float, float, int] | None = None,
+                 flags: set[str] | frozenset[str] = frozenset()) -> None:
         if not self.program:
             raise ValueError("NOTHING TO RUN")
         if self._needs_live(sorted(self.program)):
             raise ValueError("this program reads measured bits as numbers and runs shot by shot, "
                              "which a device cannot")
         circuits, values = self._qpu_circuits(sweep)
+        n = circuits[0].num_qubits
         backend = self._ibm_service().backend(name)
         import warnings
 
         from qiskit.transpiler import generate_preset_pass_manager
+
+        from qubasic_core.noise import readout_circuits
+        layout = self._layout_for(n) if self._layout else None
+        measured = None
         with warnings.catch_warnings():                 # a DELAY rounded to the device's clock cycle
             warnings.filterwarnings('ignore', message=r'Duration is rounded', category=UserWarning)
-            isa = generate_preset_pass_manager(backend=backend, optimization_level=1).run(circuits)
-        job = _runtime().SamplerV2(mode=backend).run(isa, shots=shots)
+            isa = generate_preset_pass_manager(backend=backend, optimization_level=1,
+                                               initial_layout=layout).run(circuits)
+            if self.noise.readout is not None:          # calibrate the qubits the program landed on
+                placed = layout or (list(isa[0].layout.initial_index_layout(filter_ancillas=True))
+                                    if isa[0].layout is not None else None)
+                isa += generate_preset_pass_manager(backend=backend, optimization_level=1,
+                                                    initial_layout=placed).run(readout_circuits(n))
+                measured = list(self._measure_subset or range(n))
+        sampler = _runtime().SamplerV2(mode=backend)
+        if 'DD' in flags:
+            sampler.options.dynamical_decoupling.enable = True
+            sampler.options.dynamical_decoupling.sequence_type = 'XpXm'
+        if 'TWIRL' in flags:
+            sampler.options.twirling.enable_gates = True
+            sampler.options.twirling.enable_measure = True
+        job = sampler.run(isa, shots=shots)
         self._ibm_jobs.append((job.job_id(), name))
-        if sweep is None or values is None:
+        self._ibm_runs[job.job_id()] = ((sweep[0], values) if sweep and values else None, measured)
+        calib = " and 2 readout calibrations" if measured is not None else ""
+        if values is None:
             two = sum(1 for inst in isa[0].data if inst.operation.num_qubits == 2)
-            self.io.writeln(f"QPU {name}: job {job.job_id()} queued, {shots} shots, depth {isa[0].depth()}, "
+            self.io.writeln(f"QPU {name}: job {job.job_id()} queued, {shots} shots{calib}, depth {isa[0].depth()}, "
                             f"{two} two-qubit gates on the device")
         else:
-            self._ibm_sweeps[job.job_id()] = (sweep[0], values)
-            self.io.writeln(f"QPU {name}: job {job.job_id()} queued, {len(isa)} points of {shots} shots in one "
-                            f"job, depth up to {max(c.depth() for c in isa)} on the device")
+            self.io.writeln(f"QPU {name}: job {job.job_id()} queued, {len(values)} points of {shots} shots{calib} "
+                            f"in one job, depth up to {max(c.depth() for c in isa[:len(values)])} on the device")
         self._qpu_collect(job)
 
     def _qpu_collect(self, job: Any) -> None:
         """Wait for a job, then keep and show its histogram, or for a sweep
-        a row per point and the chart, and the QPU time it spent."""
+        a row per point and the chart, readout-corrected when the job ends
+        with calibrations, and the QPU time it spent."""
         result = job.result()
         counts = []
         for k in range(len(result)):
@@ -840,6 +885,17 @@ class HardwareMixin(ApplicationsHost):
             registers = list(data.keys())
             name = next((r for r in ('sub', 'meas') if r in registers), registers[0])
             counts.append(dict(getattr(data, name).get_counts()))
+        sweep, measured = self._ibm_runs.get(job.job_id(), (None, None))
+        mitigated = None
+        if measured is not None and len(counts) >= 3:
+            from qubasic_core.noise import correct_readout, readout_errors
+            from0, from1 = counts[-2], counts[-1]
+            counts = counts[:-2]
+            try:
+                full = readout_errors(from0, from1, len(next(iter(from0)).replace(' ', '')))
+                mitigated = [correct_readout(c, [full[q] for q in measured]) for c in counts]
+            except ValueError as e:
+                self.io.writeln(f"  (readout not corrected: {e})")
         self.last_counts = counts[-1]
         seconds = None
         try:
@@ -852,12 +908,18 @@ class HardwareMixin(ApplicationsHost):
         spent = f", {seconds:.1f} s of QPU time" if seconds is not None else ""
         device = job.backend().name if callable(getattr(job, 'backend', None)) else '?'
         shots = sum(counts[-1].values())
-        sweep = self._ibm_sweeps.get(job.job_id())
         if sweep is None and len(counts) == 1:
             self.io.writeln(f"\nQPU job {job.job_id()} on {device}: {shots} shots{spent}")
             self.print_histogram(counts[0])
+            if mitigated:
+                self._show_mitigated(mitigated[0])
             return
         var, values = sweep or ('point', [float(k + 1) for k in range(len(counts))])
         self.io.writeln(f"\nQPU job {job.job_id()} on {device}: {len(counts)} points of {shots} shots{spent}")
-        tops = [self._sweep_row(var, val, c) for val, c in zip(values, counts)]
+        shown = counts
+        if mitigated:
+            self.io.writeln("  (readout-mitigated with the calibrations sent in the job)")
+            self.last_mitigated = mitigated[-1]
+            shown = [{k: round(v * shots) for k, v in m.items() if round(v * shots)} for m in mitigated]
+        tops = [self._sweep_row(var, val, c) for val, c in zip(values, shown)]
         self._sweep_chart(var, values, tops)

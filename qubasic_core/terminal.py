@@ -126,6 +126,7 @@ class Engine(HostState):
         self.noise = NoiseState()
         self._device_spec: str | None = None
         self._device_target: Any = None                   # DEVICE IBM: the real device's target
+        self._layout: list[int] | None = None             # LAYOUT: the device qubit of each program qubit
         self._seed: int | None = None
         self._max_iterations: int = MAX_LOOP_ITERATIONS
 
@@ -448,7 +449,7 @@ class QBasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMixi
         'MINIMIZE': 'cmd_minimize', 'GRADIENT': 'cmd_gradient',
         'PRECISION': 'cmd_precision',
         'FIDELITY': 'cmd_fidelity', 'TOMOGRAPHY': 'cmd_tomography', 'RB': 'cmd_rb',
-        'COUPLING': 'cmd_coupling', 'BASIS': 'cmd_basis',
+        'COUPLING': 'cmd_coupling', 'BASIS': 'cmd_basis', 'LAYOUT': 'cmd_layout',
         'LOADQASM': 'cmd_loadqasm', 'SAVEPNG': 'cmd_savepng',
         'HAMILTONIAN': 'cmd_hamiltonian', 'LINDBLAD': 'cmd_lindblad',
         'CHANNEL': 'cmd_channel',

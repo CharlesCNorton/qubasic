@@ -303,15 +303,20 @@ class StateDisplayMixin(PresentationHost):
 
     def cmd_state(self, rest: str = '') -> None:
         """STATE [reg] — the statevector of the current state (one register in LOCC SPLIT mode),
-        or the stabilizer generators after a live run on the stabilizer tableau."""
+        the stabilizer generators after a live run on the stabilizer tableau, or the density
+        matrix when the last run left a mixed state."""
         if self.locc_mode:
             return self._locc_state(rest)
         sv = self._active_sv
         if sv is None and self._last_tableau is not None:
             self._print_stabilizers(self._last_tableau)
             return
+        if sv is None and self._last_density_qc is not None:
+            self.io.writeln("  The state is mixed (a channel or a defect acted), so it has a density matrix:")
+            self.cmd_density('')
+            return
         if sv is None:
-            self.io.writeln("?NO STATE — RUN first")
+            self._no_state()
             return
         self._print_statevector(sv, self._active_nqubits)
 
@@ -341,7 +346,7 @@ class StateDisplayMixin(PresentationHost):
                             "STATE lists its stabilizers")
             return
         if sv is None:
-            self.io.writeln("?NO STATE — RUN first")
+            self._no_state()
             return
         self._print_probs(sv, self._active_nqubits)
 
@@ -358,7 +363,7 @@ class StateDisplayMixin(PresentationHost):
                 self._print_bloch_single(None, q, vector=tab.bloch(q))
             return
         if sv is None:
-            self.io.writeln("?NO STATE — RUN first")
+            self._no_state()
             return
         n = self._active_nqubits
         if rest:
@@ -595,7 +600,7 @@ class VisualizeMixin(PresentationHost):
             return
         sv = self._active_sv
         if sv is None:
-            self.io.writeln("?NO STATE -- RUN first")
+            self._no_state()
             return
         n = self._active_nqubits
         if rest.strip():
@@ -622,7 +627,7 @@ class VisualizeMixin(PresentationHost):
         entanglement only; a GHZ pair reads 0, a Bell pair 1)."""
         sv = self._active_sv
         if sv is None:
-            self.io.writeln("?NO STATE -- RUN first")
+            self._no_state()
             return
         from qubasic_core import simtools as st
         mode = 'concurrence' if rest.strip().upper().startswith('CONC') else 'mi'

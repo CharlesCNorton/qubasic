@@ -1070,7 +1070,8 @@ class QuantumStatementMixin(SimulationHost):
 
     def _try_exec_delay(self, stmt: str, qc: QuantumCircuit, run_vars: MutableMapping[str, Any]) -> bool:
         """DELAY q[, q ...], microseconds: leave qubits idle. An ideal run is
-        unchanged; DEVICE IBM's noise model and a QPU run decohere them."""
+        unchanged; a device model, a NOISE DEFECT and a QPU run decohere
+        them, in a live run as in a circuit."""
         m = re.match(r'DELAY\s+(.+)$', stmt, re.IGNORECASE)
         if not m:
             return False
@@ -1080,9 +1081,8 @@ class QuantumStatementMixin(SimulationHost):
         us = float(self._eval_with_vars(parts[-1], run_vars))
         if us < 0:
             raise ValueError(f"DELAY of {us:g} us is negative")
-        qubits = [self._resolve_qubit(p) for p in parts[:-1]]
-        if self._live is None:
-            for q in qubits:
+        for q in (self._resolve_qubit(p) for p in parts[:-1]):
+            if us > 0:
                 qc.delay(us, q, unit='us')
         return True
 
@@ -1150,7 +1150,7 @@ class QuantumStatementMixin(SimulationHost):
         m = RE_SAVE_PROBS.match(stmt)
         if not m:
             return False
-        qubits = [int(q.strip()) for q in m.group(1).split(',') if q.strip()]
+        qubits = [int(q) for q in m.group(1).replace(',', ' ').split()]
         var = m.group(2)
         try:
             if self._live is not None:
@@ -1174,7 +1174,7 @@ class QuantumStatementMixin(SimulationHost):
         m = RE_SAVE_AMPS.match(stmt)
         if not m:
             return False
-        indices = [int(q.strip()) for q in m.group(1).split(',') if q.strip()]
+        indices = [int(q) for q in m.group(1).replace(',', ' ').split()]
         var = m.group(2)
         try:
             if self._live is not None:

@@ -48,7 +48,7 @@ class AnalysisMixin(PresentationHost):
             if self.locc_mode and self.locc and not self.locc.joint:
                 self.io.writeln("?SPLIT mode: prefix a register, e.g. EXPECT A Z 0")
             else:
-                self.io.writeln("?NO STATE — RUN first")
+                self._no_state()
             return
         parts = rest.split()
         if not parts:
@@ -92,7 +92,7 @@ class AnalysisMixin(PresentationHost):
             if self.locc_mode and self.locc and not self.locc.joint:
                 self.io.writeln("?SPLIT mode: prefix a register, e.g. ENTROPY A 0")
             else:
-                self.io.writeln("?NO STATE — RUN first")
+                self._no_state()
             return
         if rest.strip():
             partition_a = [int(q) for q in rest.replace(',', ' ').split() if q.strip()]
@@ -146,7 +146,7 @@ class AnalysisMixin(PresentationHost):
             if self.locc_mode and self.locc and not self.locc.joint:
                 self.io.writeln("?SPLIT mode: prefix a register, e.g. DENSITY A")
             else:
-                self.io.writeln("?NO STATE — RUN first")
+                self._no_state()
             return
         sv = np.ascontiguousarray(sv).ravel()
         dim = 2**n
@@ -214,7 +214,7 @@ class AnalysisMixin(PresentationHost):
         distribution. Memory stays at the state plus one scratch block."""
         sv = self._active_sv
         if sv is None:
-            self.io.writeln("?NO STATE — RUN first")
+            self._no_state()
             return
         from qubasic_core import simtools as st
         n = self._active_nqubits
@@ -319,7 +319,7 @@ class AnalysisMixin(PresentationHost):
         """
         sv = self._active_sv
         if sv is None:
-            self.io.writeln("?NO STATE — RUN first")
+            self._no_state()
             return
         n = self._active_nqubits
         target = rest.strip()
@@ -362,7 +362,7 @@ class AnalysisMixin(PresentationHost):
         <= 3 qubits (3^n Pauli settings)."""
         sv = self._active_sv
         if sv is None:
-            self.io.writeln("?NO STATE — RUN first")
+            self._no_state()
             return
         n = self._active_nqubits
         if n > 3:
@@ -762,7 +762,7 @@ class ExportMixin(PresentationHost):
             elif what == 'bloch':
                 sv = self._active_sv
                 if sv is None:
-                    self.io.writeln("?NO STATE — RUN first")
+                    self._no_state()
                     return
                 from qiskit.visualization import plot_bloch_multivector
                 fig = plot_bloch_multivector(np.ascontiguousarray(sv).ravel())
