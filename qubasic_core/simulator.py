@@ -181,6 +181,7 @@ class RunStateMixin(SimulationHost):
         self.last_circuit = None
         self._circuit_cache_key = None
         self._circuit_cache = None
+        self._restart_prompt()
 
     @property
     def _active_sv(self) -> 'np.ndarray | None':
@@ -1194,8 +1195,6 @@ class RunPipelineMixin(SimulationHost):
             return None
         if peak is not None and peak > 1e9:
             self.io.writeln(f"  (computing the {n}-qubit state, ~{cap.fmt_gb(peak)})")
-        if self._ensemble(qc_sv, precision) is not None:
-            self.io.writeln("  (the state differs from shot to shot: this is one shot's)")
         try:
             q2 = qc_sv.copy()
             q2.save_statevector(label='qb_state')
@@ -1271,6 +1270,7 @@ class RunPipelineMixin(SimulationHost):
         n = self.num_qubits
         peak = cap.aer_peak_bytes(n, 'statevector', prec, 'end')
         fits = cap.fits(peak)
+        self._one_shot = self._ensemble(qc_sv, prec) is not None
         if self._mixes(qc_sv):
             # A mixed state has no statevector: its density matrix is solved
             # on demand from the measure-free circuit, and the SAVE_* values
@@ -1415,6 +1415,7 @@ class RunPipelineMixin(SimulationHost):
         """Keep the final state of a measured run: from the run itself when it
         saved one, otherwise as a deferred extraction from the measure-free
         circuit (computed on first use)."""
+        self._one_shot = self._ensemble(qc_sv, precision) is not None
         if method in ('unitary', 'superop'):
             self.last_sv = None
             return
@@ -1461,6 +1462,10 @@ class RunPipelineMixin(SimulationHost):
             run_t = self._compile(qc, backend, route=True)
             self._circuit_cache_key = cache_key
             self._circuit_cache = (run_t, backend, self._last_transpiled)
+        size = (len(run_t.data) << min(run_t.num_qubits, 60)) * (self.shots if self._last_mixes_shots(run_t) else 1)
+        if size > 5e9 and method in ('automatic', 'statevector', 'density_matrix') and self._on_terminal():
+            self.io.writeln(f"  (a long simulation: {run_t.num_qubits} qubits, {len(run_t.data)} operations; "
+                            "Ctrl-C acts once the simulator is done)")
         try:
             return backend.run(run_t, **self._run_kwargs()).result()
         except KeyboardInterrupt:
@@ -1485,6 +1490,15 @@ class RunPipelineMixin(SimulationHost):
                 backend = AerSimulator(**sv_opts)
                 return backend.run(self._compile(qc, backend, route=True), **self._run_kwargs()).result()
             raise
+
+    def _last_mixes_shots(self, qc: QuantumCircuit) -> bool:
+        """Whether the simulator goes through qc once for each shot."""
+        seen = False
+        for inst in qc.data:
+            seen = seen or inst.operation.name in _OUTCOMES
+            if seen and inst.operation.name not in ('measure', 'barrier'):
+                return True
+        return self._noisy_gates()
 
     def _start_run(self) -> tuple[float, list[int]] | None:
         """Open a RUN of the stored program: (start time, sorted line
@@ -3009,6 +3023,13 @@ class LiveMixin(SimulationHost):
         self._last_tableau: Tableau | None = None
         # The device qubit behind each bit of the last histogram (MITIGATE).
         self._measured_wires: list[int] = []
+        self._restart_prompt()
+        # What the last state came from: 'run', 'live' (a run shot by shot) or
+        # 'prompt'; whether it is one shot's, others ending in other states;
+        # and the program as the last RUN ran it.
+        self._state_from = ''
+        self._one_shot = False
+        self._ran = None
         # The last histogram RUN showed, with the qubits its MEASURE named (HIST).
         self._hist_of: tuple[dict[str, int] | None, list[int] | None] = (None, None)
         self._saw_measure_before = False           # a MEASURE before the STOP that CONT goes on from
@@ -3265,6 +3286,7 @@ class LiveMixin(SimulationHost):
         self._last_tableau = first_tab
         self.last_counts = counts if has_measure else None
         self.last_circuit = None
+        self._state_from, self._one_shot = 'live', shots > 1
         dt = time.time() - t0
         self._update_status(gate_count=first_ops, circuit_depth=0, run_time_ms=dt * 1000)
         self.variables['_TIME'] = dt

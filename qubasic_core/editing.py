@@ -9,6 +9,7 @@ import hashlib
 import os
 import re
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -79,7 +80,7 @@ class EditingMixin(LanguageHost):
     """Program editing and definition commands for the terminal."""
 
     def cmd_list(self, rest: str = '') -> None:
-        """LIST [SUBS | VARS | ARRAYS] — show the program, or its procedures, variables or arrays."""
+        """LIST [n | a-b | SUBS | VARS | ARRAYS] — show the program, some of its lines, or its procedures, variables or arrays."""
         arg = rest.strip().upper()
         if arg == 'SUBS':
             return self.cmd_list_subs()
@@ -90,9 +91,19 @@ class EditingMixin(LanguageHost):
         if not self.program:
             self.io.writeln("EMPTY PROGRAM")
             return
+        span = re.fullmatch(r'(\d*)\s*(-?)\s*(\d*)', arg)
+        if span is None:
+            self.io.writeln("?USAGE: LIST, LIST 20, LIST 10-50, LIST SUBS, LIST VARS or LIST ARRAYS")
+            return
+        low = int(span[1] or 0)
+        high = int(span[3]) if span[3] else low if span[1] and not span[2] else max(self.program)
+        numbers = [num for num in sorted(self.program) if low <= num <= high]
+        if not numbers:
+            self.io.writeln(f"?NO LINES IN {arg}")
+            return
         if self._theme_name != 'none' and sys.stdout.isatty():
-            return self.cmd_list_colored()
-        for num in sorted(self.program.keys()):
+            return self.cmd_list_colored(numbers)
+        for num in numbers:
             self.io.writeln(f"  {num:5d}  {self.program[num]}")
 
     def cmd_new(self, *, silent: bool = False) -> None:
@@ -323,7 +334,7 @@ class EditingMixin(LanguageHost):
         """UNDO — undo the last program edit, showing what changes."""
         return self.cmd_undo_preview()
 
-    def cmd_list_colored(self) -> None:
+    def cmd_list_colored(self, numbers: Sequence[int] | None = None) -> None:
         """LIST with syntax highlighting."""
         if not self.program:
             self.io.writeln("EMPTY PROGRAM")
@@ -334,7 +345,7 @@ class EditingMixin(LanguageHost):
         flow_kw = {'FOR', 'NEXT', 'WHILE', 'WEND', 'IF', 'THEN', 'ELSE',
                     'GOTO', 'GOSUB', 'RETURN', 'END', 'DO', 'LOOP', 'EXIT',
                     'SUB', 'FUNCTION', 'CALL', 'SELECT', 'CASE'}
-        for num in sorted(self.program.keys()):
+        for num in sorted(self.program) if numbers is None else numbers:
             raw = self.program[num]
             upper = raw.strip().upper()
             if upper.startswith('REM') or upper.startswith("'"):

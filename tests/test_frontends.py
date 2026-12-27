@@ -558,9 +558,9 @@ class TestAssist(unittest.TestCase):
         t2 = term()
         feed(t2, 'LOCC 1 1', '10 @A H 0', '20 SEND A 0 -> m', 'LOCC JOINT 1 1', '30 SHARE A 0, B 0')
         out = feed(t2, 'EXPLAIN')
-        self.assertIn('@A: H 0', out)
-        self.assertIn('measure and send classical bit', out)
-        self.assertIn('create shared entanglement', out)
+        self.assertIn('in register A: put qubit 0 in superposition', out)
+        self.assertIn('send the bit', out)
+        self.assertIn('entangle a qubit of each register', out)
         self.assertIn('EMPTY PROGRAM', feed(term(), 'LIST'))
         t._theme = {'comment': '<c>', 'gate': '<g>', 'flow': '<f>', 'string': '<s>', 'reset': '</>'}
         t.cmd_list_colored()

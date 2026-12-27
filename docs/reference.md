@@ -16,7 +16,7 @@ program lines, and most can be typed at the prompt as well.
 
 | Command | Syntax | Description |
 |---|---|---|
-| LIST | `LIST [SUBS \| VARS \| ARRAYS]` | Show the program, or its procedures, variables or arrays. |
+| LIST | `LIST [n \| a-b \| SUBS \| VARS \| ARRAYS]` | Show the program, some of its lines, or its procedures, variables or arrays. |
 | EDIT | `EDIT <line>` | Edit a specific line. |
 | DELETE | `DELETE line \| start-end` | Remove program lines. |
 | RENUM | `RENUM [start] [step]` | Renumber lines and every line-number reference (GOTO, GOSUB, ON ... GOTO/GOSUB lists, ON ERROR GOTO, RESUME, RETURN, RESTORE, and IF ... THEN/ELSE <line>); string literals and comments keep their text. |
@@ -261,7 +261,7 @@ program lines, and most can be typed at the prompt as well.
 
 | Command | Syntax | Description |
 |---|---|---|
-| HELP | `HELP [command \| statement \| function \| gate \| STATUS]` | The command reference, one entry, or the implementation status of every command. |
+| HELP | `HELP [ALL \| command \| statement \| function \| gate \| word \| STATUS]` | How to start, everything by subject, one entry, whatever has to do with a word, or the implementation status of every command. |
 | DEMO | `DEMO <name> \| DEMO LIST` | Load, list and run a built-in demo circuit, checking its result. |
 | QUIZ | `QUIZ` | Quantum computing quiz. |
 | PROBE | `PROBE` | Exercise CPU, noise, LOCC, and conditional control end to end. |
@@ -598,7 +598,7 @@ Parameters come first, then qubits: `RX theta, q`, `CRZ theta, c, t`, `U theta, 
 | `CZ c, t` | flips the sign when both qubits are 1 |  |
 | `DCX a, b` | CX a, b and then CX b, a |  |
 | `ECR a, b` | the echoed cross-resonance gate some IBM devices are built on; a CX up to one-qubit gates |  |
-| `H q` | turns 0 into an equal mix of 0 and 1, and back (Hadamard) |  |
+| `H q` | puts a qubit that is 0 into an equal superposition of 0 and 1, and back (Hadamard) |  |
 | `ID q` | leaves the qubit as it is |  |
 | `ISWAP a, b` | exchanges two qubits and turns the phase by PI/2 where they differ |  |
 | `P theta, q` | turns the phase of the 1 part by theta radians |  |

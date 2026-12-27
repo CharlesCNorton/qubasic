@@ -26,7 +26,9 @@ import warnings as _warnings
 # qiskit's transitive imports emit, so it doesn't precede the banner.
 _warnings.filterwarnings('ignore', message=r".*match a supported version.*")
 
+import re
 import sys
+import textwrap
 import threading
 import time
 from collections import OrderedDict
@@ -53,6 +55,7 @@ from qubasic_core.circuits import ExecutorMixin, QuantumStatementMixin
 from qubasic_core.devices import FileIOMixin, GraphicsMixin, ScreenMixin, SoundMixin
 from qubasic_core.display import (
     BANNER_ART,
+    HELP_START,
     HELP_TEXT,
     DisplayMixin,
     RunCommandMixin,
@@ -213,6 +216,9 @@ class Engine(HostState):
         self.last_counts = None
         self.last_sv = None
         self.last_circuit = None
+        self._restart_prompt()
+        self._state_from = ''
+        self._ran = None
         self._circuit_cache_key = None
         self._circuit_cache = None
         self._pending_set_state = None
@@ -573,8 +579,9 @@ class QubasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMix
             except Exception as e:
                 message = explain(e)
                 if message.startswith('UNKNOWN GATE'):
+                    message, _, near = message.partition(' (did you mean ')
                     self.io.writeln(f"?SYNTAX ERROR: {message}")
-                    self._suggest_command(cmd)
+                    self._suggest_command(cmd, near.rstrip('?)'))
                 else:
                     self.io.writeln(f"?{message}")
 
@@ -591,8 +598,25 @@ class QubasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMix
         'PROBE',
     })
 
+    def _help_about(self, word: str) -> list[tuple[str, str]]:
+        """(name, description) of each demo, gate, statement, function and
+        command whose name or description has a word that begins as `word`
+        does, those named after it first."""
+        from qubasic_core.machine import DEMOS
+        from qubasic_core.parser import FUNCTIONS, STATEMENTS
+        stem = re.sub(r'(ING|ION|MENT|ED|ES|S)$', '', word) if len(word) > 5 else word
+        has = re.compile(rf'\b{re.escape(stem)}', re.IGNORECASE)
+        entries = [(f'DEMO {name}', doc) for name, (_, doc) in DEMOS.items()]
+        entries += [(name, f'{does} (gate)') for name, (_, does) in GATE_HELP.items()]
+        entries += [(name, text) for _, name, _, text in (*STATEMENTS, *FUNCTIONS)]
+        for name, method in {**self._CMD_NO_ARG, **self._CMD_WITH_ARG}.items():
+            doc = (getattr(getattr(type(self), method, None), '__doc__', '') or '').strip().split('\n\n')[0]
+            entries.append((name, ' '.join(doc.partition(' — ')[2].split())))
+        found = dict(e for e in reversed(entries) if has.search(e[0]) or has.search(e[1]))
+        return sorted(found.items(), key=lambda e: (not has.search(e[0]), not e[0].startswith('DEMO')))
+
     def cmd_help(self, rest: str = '') -> None:
-        """HELP [command | statement | function | gate | STATUS] — the command reference, one entry, or the implementation status of every command."""
+        """HELP [ALL | command | statement | function | gate | word | STATUS] — how to start, everything by subject, one entry, whatever has to do with a word, or the implementation status of every command."""
         arg = rest.strip().upper()
         if arg == 'STATUS':
             self.io.writeln("\n  Command Implementation Status:")
@@ -606,7 +630,7 @@ class QubasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMix
             self.io.writeln(f"\n  {len(all_cmds)} commands registered")
             return
         # HELP <command> / HELP <gate> — show one entry's description.
-        if arg:
+        if arg and arg != 'ALL':
             method_name = self._CMD_WITH_ARG.get(arg) or self._CMD_NO_ARG.get(arg)
             if method_name:
                 method = getattr(type(self), method_name, None)
@@ -628,14 +652,29 @@ class QubasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMix
                 example = ', '.join([*('PI/2', 'PI/4', '0')[:n_params], *map(str, range(n_qubits))])
                 self.io.writeln(f"\n  {arg} {operands}\n      {does} (gate)\n      for example  {arg} {example}\n")
                 return
-            self.io.writeln(f"  No help entry for '{arg}'. Type HELP for the full reference.")
+            found = self._help_about(arg)
+            if found:
+                self.io.writeln(f"\n  About {arg.lower()}:")
+                for name, text in found[:12]:
+                    self.io.writeln(textwrap.fill(f"{name:<18}  {text}", 78, initial_indent='    ', subsequent_indent=' ' * 24,
+                                                  break_long_words=False, break_on_hyphens=False))
+                if len(found) > 12:
+                    self.io.writeln(f"    ... and {len(found) - 12} more")
+                self.io.writeln('')
+                return
+            self.io.writeln(f"  No help entry for '{arg}'. HELP shows how to start, and HELP ALL everything.")
             self._suggest_command(arg)
+            return
+        if not arg:
+            self.io.writeln(HELP_START)
             return
         self.io.writeln(HELP_TEXT)
         all_cmds = sorted(set(self._CMD_NO_ARG.keys()) | set(self._CMD_WITH_ARG.keys()))
         all_gates = sorted(g for g in GATE_TABLE if g not in GATE_ALIASES)
-        self.io.writeln(f"        ALL COMMANDS: {', '.join(all_cmds)}")
-        self.io.writeln(f"        ALL GATES: {', '.join(all_gates)}")
+        for title, names in (('ALL COMMANDS', all_cmds), ('ALL GATES', all_gates)):
+            self.io.writeln(title)
+            self.io.writeln(textwrap.fill(', '.join(names), 78, initial_indent='  ', subsequent_indent='  ',
+                                          break_long_words=False, break_on_hyphens=False) + '\n')
 
     def cmd_probe(self, rest: str = '') -> None:
         """PROBE — exercise CPU, noise, LOCC, and conditional control end to end."""

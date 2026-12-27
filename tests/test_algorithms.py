@@ -551,7 +551,7 @@ class TestEstimation(unittest.TestCase):
         self.assertAlmostEqual(t.arrays['p'][1], 1.0, places=6)    # the same text names |01> internally
         self.assertIn('must be 2 bits', feed(t, '30 AMPLIFY 1', 'RUN'))
         feed(t, 'LOCC 1 1')
-        self.assertIn('requires @A/@B prefix', feed(t, '10 AMPLIFY 1', '20', '40', 'RUN'))
+        self.assertIn('it has no statement AMPLIFY 1', feed(t, '10 AMPLIFY 1', '20', '40', 'RUN'))
 
 
 class TestDecoderPieces(unittest.TestCase):

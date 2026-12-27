@@ -1276,8 +1276,8 @@ class TestOperands(unittest.TestCase):
 
     def test_what_does_not_fit_is_an_error(self):
         for lines, message in [
-                (['10 X 0, 1, 2'], 'X needs 0 param(s) and 1 qubit(s), got 3 arg(s)'),
-                (['10 H 0 1'], 'H needs 0 param(s) and 1 qubit(s), got 2 arg(s)'),
+                (['10 X 0, 1, 2'], 'X takes 1 qubit, and this has 3 operands; for several qubits, X 0 : X 1 : X 2'),
+                (['10 H 0 1'], 'H takes 1 qubit, and this has 2 operands'),
                 (['10 MEASURE 7'], 'QUBIT 7 OUT OF RANGE'),
                 (['10 RESET nope[0]'], 'UNKNOWN REGISTER: nope'),
                 (['DEF FLIP = X 0', '10 FLIP 2'], 'ARGUMENT-COUNT MISMATCH: FLIP takes 0 argument(s), got 1'),
@@ -1645,7 +1645,7 @@ class TestMacros(unittest.TestCase):
         cases = {
             'DEF LOOPY = LOOPY': 'RECURSION',
             'DEF BAD = FROB 0': 'UNKNOWN GATE: FROB',
-            'DEF SHORT = CX 0': 'needs 0 param(s) and 2 qubit(s)',
+            'DEF SHORT = CX 0': 'CX takes 2 qubits',
             'DEF DUP = CX 1, 1': 'duplicate qubit',
             'DEF CTL = CTRL X 0': 'needs 0 parameter(s), 1 or more controls and 1 target',
             'DEF CTLDUP = CTRL X 1, 1': 'duplicate qubit arguments in CTRL X',
@@ -1674,7 +1674,7 @@ class TestImmediateMode(unittest.TestCase):
 
     def test_gates_at_the_prompt(self):
         t = term()
-        out = feed(t, 'H 0', 'H 0 : CX 0, 1')                  # each typed line starts from |00>
+        out = feed(t, 'H 0', 'CX 0, 1')
         self.assertIn('|ψ⟩ = +0.707|00⟩ +0.707|01⟩', out)
         self.assertIn('+0.707|11⟩', out)
         self.assertEqual(feed(t, 'PRINT 1').strip(), '1')
@@ -1737,13 +1737,13 @@ class TestRegisterStatements(unittest.TestCase):
         self.assertAlmostEqual(abs(b[0]), 1.0)                      # H then INV H
         out = feed(t, '@A FROB 0', '@A CX 0', '@A H 5')
         self.assertIn('UNKNOWN GATE: FROB', out)
-        self.assertIn('CX needs 0 param(s) and 2 qubit(s), got 1 arg(s)', out)
+        self.assertIn('CX takes 2 qubits, and this has 1 operand, as in CX 0, 1', out)
         self.assertIn('OUT OF RANGE', out)
 
     def test_lines_need_a_register(self):
         t = term(4)
         feed(t, 'LOCC 1 1', '10 H 0', '20 MEASURE')
-        self.assertIn('requires @A/@B prefix', feed(t, 'RUN'))
+        self.assertIn('a gate names its register, as in @A H 0', feed(t, 'RUN'))
 
 
 # ---------------------------------------------------------------------------

@@ -46,7 +46,7 @@ GATE_ALIASES = {
 
 # What HELP and the reference say of each gate: its operands and what it does.
 GATE_HELP: dict[str, tuple[str, str]] = {
-    'H': ('q', 'turns 0 into an equal mix of 0 and 1, and back (Hadamard)'),
+    'H': ('q', 'puts a qubit that is 0 into an equal superposition of 0 and 1, and back (Hadamard)'),
     'X': ('q', 'flips the qubit: 0 becomes 1 and 1 becomes 0'),
     'Y': ('q', 'flips the qubit and its phase'),
     'Z': ('q', 'flips the sign of the 1 part'),

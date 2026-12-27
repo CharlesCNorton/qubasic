@@ -1028,6 +1028,9 @@ class PhaseMixin(ApplicationsHost):
         text, opts = _options(rest, ('BITS', 'STATE', 'SHOTS'))
         name = text.upper()
         if name not in getattr(self, '_hamiltonians', {}):
+            if re.fullmatch(r'[A-Za-z_]\w*', text):
+                self.io.writeln(f"?QPE: no Hamiltonian is called {name}; HAMILTONIAN {name} = 1.0 ZZ + 0.5 XI defines one")
+                return
             if text:
                 self.run_immediate('QPE ' + rest)
                 return
@@ -1172,6 +1175,7 @@ class OracleMixin(ApplicationsHost):
         marked = [t for t in text.replace(',', ' ').split() if t]
         if not marked or any(set(t) - {'0', '1'} for t in marked):
             self.io.writeln("?USAGE: GROVER <bits> [<bits> ...] [ITERS k] [SHOTS n] [PROGRAM]")
+            self.io.writeln("  for example, GROVER 101 searches the 8 states of 3 qubits for |101>")
             return
         n = len(marked[0])
         if any(len(t) != n for t in marked):

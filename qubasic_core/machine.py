@@ -47,6 +47,7 @@ class ConfigMixin(SimulationHost):
 
         if n != self.num_qubits:
             self._invalidate_run_state()
+        self._restart_prompt()
         self.num_qubits = n
         self.registers.clear()
         self._report_width(n)
@@ -93,7 +94,10 @@ class ConfigMixin(SimulationHost):
         if not rest:
             self.io.writeln(f"SHOTS = {self.shots}")
             return
-        self.shots = max(1, int(rest))
+        shots = int(rest)
+        if shots < 1:
+            raise ValueError(f"SHOTS takes a whole number from 1 up, not {shots}")
+        self.shots = shots
         self.io.writeln(f"SHOTS = {self.shots}")
 
     def cmd_method(self, rest: str) -> None:
@@ -1197,37 +1201,39 @@ class ProfilerMixin(SimulationHost):
 # QUBASIC built-in demo circuits with self-verification.
 # ---------------------------------------------------------------------------
 
+# DEMO's programs: the method that enters each, and what it shows.
+DEMOS = {
+    'BELL': ('_demo_bell', 'two qubits in entanglement: always the same outcome'),
+    'GHZ': ('_demo_ghz', 'entanglement of several qubits'),
+    'TELEPORT': ('_demo_teleport', 'quantum teleportation: a state moved with two classical bits'),
+    'GROVER': ('_demo_grover', 'Grover search for a marked state'),
+    'QFT': ('_demo_qft', 'the quantum Fourier transform'),
+    'DEUTSCH': ('_demo_deutsch', 'the Deutsch algorithm: one question where two were needed'),
+    'BERNSTEIN': ('_demo_bernstein', 'the Bernstein-Vazirani algorithm: a hidden string in one query'),
+    'SUPERDENSE': ('_demo_superdense', 'superdense coding: two bits sent with one qubit'),
+    'RANDOM': ('_demo_random', 'random bits from superposition'),
+    'STRESS': ('_demo_stress', 'a wide, deep circuit'),
+    'LOCC-TELEPORT': ('_demo_locc_teleport', 'teleportation between separate registers (LOCC)'),
+    'LOCC-COORD': ('_demo_locc_coord', 'two registers coordinated by a sent bit (LOCC)'),
+}
+
+
 class DemoMixin(SimulationHost):
     """Built-in quantum computing demos."""
 
     def cmd_demo(self, name: str) -> None:
         """DEMO <name> | DEMO LIST — load, list and run a built-in demo circuit, checking its result."""
-        demos = {
-            'BELL':        self._demo_bell,
-            'GHZ':         self._demo_ghz,
-            'TELEPORT':    self._demo_teleport,
-            'GROVER':      self._demo_grover,
-            'QFT':         self._demo_qft,
-            'DEUTSCH':     self._demo_deutsch,
-            'BERNSTEIN':   self._demo_bernstein,
-            'SUPERDENSE':  self._demo_superdense,
-            'RANDOM':      self._demo_random,
-            'STRESS':      self._demo_stress,
-            'LOCC-TELEPORT': self._demo_locc_teleport,
-            'LOCC-COORD':    self._demo_locc_coord,
-        }
         name = name.upper().strip()
         if not name or name == 'LIST':
             self.io.writeln("  Available demos:")
-            for d in demos:
-                prefix = "  (LOCC)" if d.startswith('LOCC') else ""
-                self.io.writeln(f"    DEMO {d}{prefix}")
+            for d, (_, about) in DEMOS.items():
+                self.io.writeln(f"    DEMO {d:<14} {about}")
             return
-        if name not in demos:
+        if name not in DEMOS:
             self.io.writeln(f"?UNKNOWN DEMO: {name}")
             self.io.writeln("  Try: DEMO LIST")
             return
-        demos[name]()
+        getattr(self, DEMOS[name][0])()
 
     def _verify_demo(self, expected_states: list[str], min_frac: float = 0.85,
                      label: str = '') -> bool:

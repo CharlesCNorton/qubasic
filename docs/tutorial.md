@@ -52,14 +52,18 @@ LIST
 30  MEASURE
 ```
 
-A gate typed without a line number runs at once, on a fresh |0…0⟩, and shows
-the state it makes; a colon joins several gates into one such line.
+A gate typed without a line number runs at once and shows the state it makes,
+and the next one goes on from there; a colon joins several gates into one such
+line. The first gate after a `RUN` or after `QUBITS n` acts on |0…0⟩.
 
 ```qubasic
-H 0 : CX 0, 1
+QUBITS 2
+H 0
+CX 0, 1
 ```
 
 ```output
+|ψ⟩ = +0.707|00⟩ +0.707|01⟩
 |ψ⟩ = +0.707|00⟩ +0.707|11⟩
 ```
 

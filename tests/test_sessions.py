@@ -279,3 +279,129 @@ class TestAnswersThatMeanWhatTheySay(unittest.TestCase):
                 t = term()
                 feed(t, 'DEMO SUPERDENSE', *gates, 'RUN')
                 self.assertEqual(set(t.last_counts), {bits})
+
+
+class TestGatesAtThePrompt(unittest.TestCase):
+
+    def test_they_build_on_each_other(self):
+        t = term(2)
+        feed(t, 'H 0', 'CX 0, 1')
+        np.testing.assert_allclose(np.abs(t.last_sv) ** 2, [0.5, 0, 0, 0.5], atol=1e-9)
+        self.assertIn('+1.000|00', feed(t, 'CX 0, 1', 'H 0'))
+        self.assertEqual(t.last_circuit.size(), 4)
+        for again in ('QUBITS 2', 'NEW'):
+            feed(t, 'X 0', again)
+            self.assertIn('+1.000|10', feed(t, 'X 1'))
+        self.assertIn('+1.000|01', feed(t, '10 X 1', 'RUN', 'X 0'))
+
+    def test_a_measured_bit_is_known_to_what_follows(self):
+        for seed in range(4):
+            t = term(1, seed=seed)
+            out = feed(t, 'H 0 : MEAS 0 -> b : PRINT "b is"; b', 'MEAS 0 -> c', 'IF b THEN X 0', 'MEAS 0 -> d')
+            self.assertIn(f"b is {t.variables['b']:g}", out)
+            self.assertEqual((t.variables['c'], t.variables['d']), (t.variables['b'], 0))
+
+    def test_measure_shows_a_histogram_and_leaves_the_state(self):
+        t = term(3, shots=500)
+        self.assertIn('?NOTHING TO MEASURE YET', feed(t, 'MEASURE'))
+        out = feed(t, 'X 2', 'MEASURE 2, 0', 'HIST')
+        self.assertEqual(t.last_counts, {'01': 500})
+        self.assertEqual(out.count('bit order  q0 q2'), 2)
+        self.assertIn('+1.000|101', feed(t, 'X 0'))
+
+    def test_set_state_and_states_too_large_or_mixed(self):
+        self.assertIn('+1.000|11', feed(term(2), 'SET_STATE |10>', 'CX 1, 0'))
+        self.assertIn('so it is not shown', feed(term(40), 'H 0'))
+        t = term(1, shots=4000)
+        out = feed(t, 'CHANNEL FLIP = [[0.8660254, 0], [0, 0.8660254]] ; [[0, 0.5], [0.5, 0]]', 'APPLYCHANNEL FLIP 0',
+                   'X 0', 'MEASURE')
+        self.assertEqual(out.count('the state is mixed'), 2)
+        self.assertAlmostEqual(shares(t)['1'], 0.75, delta=0.04)
+
+    def test_a_line_that_fails_leaves_the_state(self):
+        self.assertIn('+1.000|11', feed(term(2), 'X 0', 'H 5', 'X 1'))
+
+    def test_the_same_gates_in_a_program_make_the_same_state(self):
+        rng = np.random.default_rng(3)
+        for _ in range(6):
+            gates = [f'{rng.choice(["H", "T", "SX", "Y"])} {rng.integers(3)}' if rng.random() < 0.6 else
+                     'CRY 0.7, {}, {}'.format(*rng.permutation(3)[:2]) for _ in range(12)]
+            typed, stored = term(3), term(3)
+            feed(typed, *gates)
+            feed(stored, *(f'{10 * k + 10} {gate}' for k, gate in enumerate(gates)), 'RUN')
+            self.assertAlmostEqual(abs(np.vdot(typed.last_sv, stored.last_sv)), 1, places=9)
+
+    def test_a_jump_belongs_to_a_program(self):
+        self.assertIn('GOTO works inside a program', feed(term(), '10 PRINT 1', 'GOTO 10'))
+
+
+class TestSayingWhatIsShown(unittest.TestCase):
+
+    def test_results_of_an_older_program_say_so(self):
+        t = term(1)
+        feed(t, '10 X 0', '20 MEASURE', 'RUN')
+        said = 'the program has changed since'
+        for command in ('STATE', 'PROBS', 'BLOCH', 'HIST', 'CIRCUIT'):
+            with self.subTest(command=command):
+                self.assertNotIn(said, feed(t, command))
+        feed(t, '10 H 0')
+        for command in ('STATE', 'PROBS', 'BLOCH', 'HIST', 'CIRCUIT'):
+            with self.subTest(command=command, edited=True):
+                self.assertIn(said, feed(t, command))
+
+    def test_a_run_shot_by_shot(self):
+        t = term(1)
+        feed(t, '10 H 0', '20 MEAS 0 -> a', '30 WHILE a = 1', '40 X 0', '50 MEAS 0 -> a', '60 WEND', '70 MEASURE', 'RUN')
+        self.assertIn("this is one shot's", feed(t, 'STATE'))
+        self.assertIn('each shot chose its own gates', feed(t, 'CIRCUIT'))
+
+    def test_a_state_that_is_one_shots(self):
+        said = "this is one shot's"
+        t = term(2)
+        feed(t, '10 H 0', '20 MEAS 0 -> a', '30 IF a THEN X 1', '40 MEASURE', 'RUN')
+        for command in ('STATE', 'PROBS', 'BLOCH 0', 'EXPECT Z 0', 'ENTROPY 0', 'FIDELITY |BELL>', 'STATE'):
+            with self.subTest(command=command):
+                self.assertEqual(feed(t, command).count(said), 1)
+        self.assertNotIn(said, feed(t, 'HIST', 'H 0', 'STATE'))
+        self.assertNotIn(said, feed(term(2), '10 H 0', '20 CX 0, 1', '30 MEASURE', 'RUN', 'STATE'))
+
+    def test_noise_alone_reports(self):
+        t = term(1)
+        self.assertIn('NOISE OFF', feed(t, 'NOISE'))
+        self.assertIn('NOISE depolarizing 0.1 ', feed(t, 'NOISE depolarizing 0.1', 'NOISE'))
+        self.assertIsNotNone(t.noise.model)
+
+    def test_list_takes_lines(self):
+        t = term(1)
+        feed(t, '10 H 0', '20 X 0', '30 Z 0')
+        for arg, lines in (('20', [20]), ('20-', [20, 30]), ('-20', [10, 20]), ('15-25', [20]), ('', [10, 20, 30])):
+            with self.subTest(arg=arg):
+                self.assertEqual([int(line.split()[0]) for line in feed(t, 'LIST ' + arg).splitlines()], lines)
+        self.assertIn('?NO LINES IN 99', feed(t, 'LIST 99'))
+        self.assertIn('?USAGE: LIST', feed(t, 'LIST foo'))
+
+    def test_mistakes_say_what_to_write(self):
+        for line, said in (('10 HH 0', 'did you mean H?'), ('10 PRNT "x"', 'did you mean PRINT?'),
+                           ('10 H 0, 1', 'for several qubits, H 0 : H 1'), ('10 CX 0', 'CX takes 2 qubits'),
+                           ('10 RY 0, PI/3', 'an angle comes before the qubits'), ('10 RY 0', 'as in RY PI/2, 0'),
+                           ('10 MEASURE 0 -> b', 'MEAS 0 -> b puts one into a variable')):
+            with self.subTest(line=line):
+                self.assertIn(said, feed(term(), line, 'RUN'))
+        for line, said in (('SHOTS 0', 'a whole number from 1 up'), ('QPE H', 'no Hamiltonian is called H'),
+                           ('GROVER', 'GROVER 101 searches'), ('HH 0', 'Did you mean: H or')):
+            with self.subTest(line=line):
+                self.assertIn(said, feed(term(), line))
+        self.assertIn('LOCC OFF leaves the mode', feed(term(), 'LOCC 1 1', '10 H 0', 'RUN'))
+
+    def test_help(self):
+        out = feed(term(), 'HELP')
+        self.assertLess(len(out.splitlines()), 25)
+        self.assertIn('DEMO TELEPORT', feed(term(), 'HELP teleportation'))
+        self.assertIn('H  ', feed(term(), 'HELP superposition'))
+        self.assertIn("No help entry for 'QWERTZ'", feed(term(), 'HELP qwertz'))
+        self.assertTrue(all(len(line) < 100 for line in feed(term(), 'HELP ALL').splitlines()))
+
+    def test_explain(self):
+        out = feed(term(), '10 MEASURE 0', '20 MEAS 1 -> b', '30 IF b THEN X 0', '40 PRINT "a: b"', 'EXPLAIN')
+        for said in ('measure qubit 0 into the histogram', 'measure qubit 1 into the variable b', 'when b: flip qubit 0'):
+            self.assertIn(said, out)

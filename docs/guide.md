@@ -61,8 +61,10 @@ no numbered line is numbered first, as `LOAD` numbers a `.bas` file.
 
 ## The language
 
-Numbered lines form the program; anything else runs at once (gates typed at the
-prompt act on a fresh |0…0⟩ and show the state they make). `LIST`, `EDIT`,
+Numbered lines form the program; anything else runs at once. Gates typed at the
+prompt build on each other from |0…0⟩ and show the state they make, `MEAS q -> b`
+there measures it, and `MEASURE` shows a histogram of it; `QUBITS n`, `NEW` or a
+`RUN` starts again. `LIST` (or `LIST 20`, `LIST 10-50`), `EDIT`,
 `DELETE`, `RENUM` (which rewrites every line reference), `UNDO`, `SAVE` and
 `LOAD` manage it, and `LOAD` reads `.bas` files as BASIC source: unnumbered
 lines are numbered around the numbered ones, and where a source's own numbers

@@ -1205,7 +1205,9 @@ class TestMisc(unittest.TestCase):
     def test_info_commands(self):
         _, out = capture(self.t.cmd_dir, '.'); self.assertTrue(len(out) > 0)
         _, out = capture(self.t.cmd_help)
-        self.assertIn('QUBASIC', out); self.assertIn('LOCC', out)
+        self.assertIn('QUBASIC', out)
+        _, out = capture(self.t.cmd_help, 'ALL')
+        self.assertIn('LOCC', out)
         self.t.variables['x'] = 42
         _, out = capture(self.t.cmd_vars); self.assertIn('x = 42', out)
         capture(self.t.cmd_def, 'BELL = H 0 : CX 0,1')

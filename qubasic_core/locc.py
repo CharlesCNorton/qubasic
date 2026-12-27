@@ -15,7 +15,7 @@ import numpy as np
 from qubasic_core.engine import RAM_BUDGET_FRACTION, ExecResult, QubasicRangeError, explain
 from qubasic_core.expression import Bit, Scope, snapshot
 from qubasic_core.host import SimulationHost
-from qubasic_core.parser import RE_CTRL, RE_INV, RE_SEND, RE_SHARE
+from qubasic_core.parser import GATE_ALIASES, GATE_TABLE, RE_CTRL, RE_INV, RE_SEND, RE_SHARE
 from qubasic_core.simtools import (
     _apply_gate_inplace,
     _marginal_p1,
@@ -950,7 +950,11 @@ class LOCCExecutionMixin(SimulationHost):
         if (word in self._LANGUAGE_STATEMENTS or word in ('POKE', 'WAIT')) and self._try_stmt_handlers(
                 stmt, None, run_vars):
             return ExecResult.ADVANCE
-        raise ValueError(f"LOCC mode requires @A/@B prefix, SEND, SHARE, or IF: {stmt}")
+        head = re.match(r'\s*(\w+)', stmt)
+        if head and GATE_ALIASES.get(head[1].upper(), head[1].upper()) in GATE_TABLE:
+            raise ValueError(f"LOCC mode is on, so a gate names its register, as in @A {stmt.strip()}; LOCC OFF leaves the mode")
+        raise ValueError(f"LOCC mode is on, and it has no statement {stmt.strip()}: gates and measurements name a register "
+                         "(@A H 0), SEND and SHARE join registers, and LOCC OFF leaves the mode")
 
     def _locc_try_special(self, reg: str, stmt: str, run_vars: MutableMapping[str, Any]) -> bool:
         """Handle MEAS/RESET/MEASURE_X/Y/Z/SYNDROME in LOCC mode."""

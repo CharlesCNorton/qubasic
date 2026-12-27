@@ -8,6 +8,7 @@ from __future__ import annotations
 import difflib
 import os
 import random
+import re
 import sys
 import time
 from collections.abc import Sequence
@@ -21,7 +22,7 @@ from qiskit_aer import AerSimulator
 from qubasic_core.engine import RAM_BUDGET_FRACTION, explain
 from qubasic_core.host import PresentationHost
 from qubasic_core.noise import delay_us
-from qubasic_core.parser import GATE_ALIASES, GATE_TABLE, parse_stmt
+from qubasic_core.parser import GATE_ALIASES, GATE_TABLE, _split_colon_stmts, parse_stmt
 from qubasic_core.simtools import written_out
 
 # ---------------------------------------------------------------------------
@@ -43,7 +44,9 @@ class AnalysisMixin(PresentationHost):
             if cand in self.locc.names:
                 sv, n = self._active_sv_for_reg(cand)
                 return sv, n, ' '.join(parts[1:])
-        return self._active_state, self._active_nqubits, rest
+        state = self._active_state
+        self._state_notes()
+        return state, self._active_nqubits, rest
 
     def cmd_expect(self, rest: str) -> None:
         """EXPECT [reg] pauli [qubits] — expectation value of a Pauli string such as ZZ 0 1 (reg: a LOCC SPLIT register)."""
@@ -132,6 +135,7 @@ class AnalysisMixin(PresentationHost):
         """DENSITY [reg] — the density matrix of the current state (a summary for large registers)."""
         from qubasic_core.simtools import is_mixed
         dm = self._active_state
+        self._state_notes()
         if dm is not None and is_mixed(dm) and not rest.strip():
             rho = np.ascontiguousarray(dm)
             dim = rho.shape[0]
@@ -342,6 +346,7 @@ class AnalysisMixin(PresentationHost):
         if sv is None:
             self._no_state()
             return
+        self._state_notes()
         n = self._active_nqubits
         target = rest.strip()
         if not target:
@@ -997,7 +1002,7 @@ _TIPS = [
     "BANK 1 switches to a second program slot (auto-saves current).",
     "SCREEN 3 auto-displays Bloch spheres after every RUN.",
     "CONSISTENCY cross-checks statevector, density, Bloch, and histogram.",
-    "FOR I = 0 TO 7 / H I / NEXT I applies H to 8 qubits in a loop.",
+    "10 FOR I = 0 TO 7 : H I : NEXT I puts 8 qubits in superposition.",
     "FIND \"CX\" searches your program for a string.",
     "CHECKSUM gives an MD5 hash for program verification.",
     "10 H 0 : CX 0,1 : RZ PI/4, 0 puts three gates on one line.",
@@ -1076,11 +1081,11 @@ class AssistMixin(PresentationHost):
         self._theme: dict[str, str] = THEMES['default']
         self._theme_name: str = 'default'
 
-    def _suggest_command(self, word: str) -> None:
-        """Print a suggestion if the word is close to a known command."""
-        suggestion = did_you_mean(word)
-        if suggestion:
-            self.io.writeln(f"  Did you mean: {suggestion}?")
+    def _suggest_command(self, word: str, gate: str = '') -> None:
+        """Print a suggestion if the word is close to a known command, or `gate` when the caller has one."""
+        near = list(dict.fromkeys(x for x in (gate, did_you_mean(word)) if x))
+        if near:
+            self.io.writeln(f"  Did you mean: {' or '.join(near)}?")
 
     def _status_prompt(self) -> str:
         """Build a prompt showing current config."""
@@ -1195,7 +1200,7 @@ class AssistMixin(PresentationHost):
         if not self.program:
             self.io.writeln("EMPTY PROGRAM")
             return
-        from qubasic_core.parser import GATE_ALIASES, GATE_TABLE
+        from qubasic_core.parser import GATE_ALIASES, GATE_TABLE, statements_for
         gate_desc = {
             'H': 'put qubit {q} in superposition',
             'X': 'flip qubit {q} (NOT)',
@@ -1234,7 +1239,7 @@ class AssistMixin(PresentationHost):
             'WHILE': 'loop while condition holds', 'WEND': 'end of WHILE loop',
             'IF': 'conditional branch', 'GOTO': 'jump to line',
             'GOSUB': 'call subroutine', 'RETURN': 'return from subroutine',
-            'END': 'stop execution', 'MEASURE': 'measure all qubits',
+            'END': 'stop execution',
             'BARRIER': 'optimization barrier', 'PRINT': 'output text or value',
             'LET': 'set variable', 'DIM': 'create array',
             'DO': 'begin DO loop', 'LOOP': 'end of DO loop',
@@ -1244,6 +1249,38 @@ class AssistMixin(PresentationHost):
             'DATA': 'inline data', 'READ': 'read from DATA',
             'RESTORE': 'reset DATA pointer',
         }
+        def describe(part: str) -> str:
+            when = re.match(r'IF\s+(.+?)\s+THEN\s+(\D.*)$', part, re.IGNORECASE)
+            if when:
+                return f"when {when[1]}: {describe(when[2])}"
+            word, _, args = part.partition(' ')
+            word, args = word.upper(), args.strip()
+            canonical = GATE_ALIASES.get(word, word)
+            if canonical in gate_desc:
+                n_params = GATE_TABLE[canonical][0] if canonical in GATE_TABLE else 0
+                operands = [a.strip() for a in args.split(',')]
+                params, qubits = operands[:n_params], operands[n_params:]
+                text = gate_desc[canonical].replace('{q}', ', '.join(qubits) or '?').replace('{p}', ', '.join(params) or '?')
+                for i, q in enumerate(qubits):
+                    text = text.replace(f'{{q{i}}}', q)
+                return text
+            if word == 'MEASURE':
+                which = 'all qubits' if not args else f"qubit{'s' * (',' in args)} {args}"
+                return f"measure {which} into the histogram"
+            if word == 'MEAS' and '->' in args:
+                qubit, _, name = args.partition('->')
+                return f"measure qubit {qubit.strip()} into the variable {name.strip()}"
+            if word in flow_desc:
+                return flow_desc[word]
+            if word.startswith('@'):
+                return f"in register {word[1:]}: {describe(args)}"
+            if word == 'SEND':
+                return "measure a register's qubit and send the bit to the others"
+            if word == 'SHARE':
+                return "entangle a qubit of each register"
+            about = statements_for(word)
+            return about[0][3] if about else part
+
         for num in sorted(self.program.keys()):
             raw = self.program[num].strip()
             upper = raw.upper()
@@ -1251,36 +1288,7 @@ class AssistMixin(PresentationHost):
                 self.io.writeln(f"  {num:5d}  (comment)")
                 continue
             # Split on colons and explain each part
-            parts = [s.strip() for s in raw.split(':') if s.strip()]
-            descs = []
-            for part in parts:
-                word = part.split()[0].upper() if part.split() else ''
-                canonical = GATE_ALIASES.get(word, word)
-                if canonical in gate_desc:
-                    info = GATE_TABLE.get(canonical)
-                    args = part.split(None, 1)[1].strip() if ' ' in part else ''
-                    arg_list = [a.strip() for a in args.split(',')]
-                    n_params = info[0] if info else 0
-                    params = arg_list[:n_params]
-                    qubits = arg_list[n_params:]
-                    fmt = gate_desc[canonical]
-                    fmt = fmt.replace('{q}', ', '.join(qubits) if qubits else '?')
-                    fmt = fmt.replace('{p}', ', '.join(params) if params else '?')
-                    for i, q in enumerate(qubits):
-                        fmt = fmt.replace(f'{{q{i}}}', q)
-                    descs.append(fmt)
-                elif word in flow_desc:
-                    descs.append(flow_desc[word])
-                elif word.startswith('@'):
-                    reg = word[1:]
-                    inner = part.split(None, 1)[1].strip() if ' ' in part else ''
-                    descs.append(f"@{reg}: {inner}")
-                elif word == 'SEND':
-                    descs.append("measure and send classical bit")
-                elif word == 'SHARE':
-                    descs.append("create shared entanglement")
-                else:
-                    descs.append(part)
+            descs = [describe(s.strip()) for s in _split_colon_stmts(raw) if s.strip()]
             self.io.writeln(f"  {num:5d}  {'; '.join(descs)}")
 
     def cmd_clip(self, rest: str = '') -> None:

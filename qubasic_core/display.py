@@ -31,19 +31,43 @@ if TYPE_CHECKING:
 # QUBASIC help text and banner art.
 # ---------------------------------------------------------------------------
 
+HELP_START = """\
+
+QUBASIC — Quantum BASIC
+
+  10 H 0              A line with a number goes into the program.
+  20 CX 0, 1
+  30 MEASURE
+  RUN                 Runs it, and counts how often each outcome came up.
+  LIST, EDIT 20, DELETE 20, NEW, UNDO, SAVE name, LOAD name
+
+  H 0                 A gate without a number acts at once and shows the state.
+                      The next one goes on from there; QUBITS 4 starts again.
+  STATE, PROBS, HIST, BLOCH, CIRCUIT        Look at the last result.
+  QUBITS n, SHOTS n, SEED n, NOISE depolarizing 0.01        Settings.
+
+  MEAS 0 -> b         Measures into a variable, for IF b THEN X 1 to act on.
+  FOR, IF, PRINT, INPUT, SUB ...        The rest is BASIC.
+  DEMO LIST           Programs to run and read, such as DEMO BELL.
+
+  HELP CX             One command, statement, function or gate.
+  HELP entanglement   Whatever has to do with a word.
+  HELP ALL            Everything, by subject.
+  The tutorial and the full reference: https://github.com/CharlesCNorton/qubasic
+"""
+
 HELP_TEXT = """\
 
 QUBASIC — Quantum BASIC Terminal
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  HELP <name> describes one command, statement, function or gate;
-  docs/reference.md lists them all and docs/tutorial.md walks through them.
+  HELP <name> describes one command, statement, function or gate.
 
 PROGRAMS
   10 H 0              Enter a line (a line number alone deletes it)
   LIST, EDIT n, DELETE a-b, RENUM, UNDO, NEW, FIND, REPLACE
   RUN, STEP           Run the program, or step through it line by line
   SAVE f, LOAD f      .qb sessions; LOAD and SAVE also take .bas source
-  H 0 : CX 0, 1       Typed without a number: runs at once on |0...0>
+  H 0 : CX 0, 1       Typed without a number: runs at once, on from the last one
 
 THE BASIC LANGUAGE
   x% = 2: s$ = "hi"   Typed names (% & ! # $), DEFINT A-Z, DIM v AS DOUBLE
@@ -266,6 +290,8 @@ class RunCommandMixin(PresentationHost):
         d.seen, d.stopped_ip = 0, None
         if not d.resuming or d.replay is None:
             d.passed = 0
+        self._restart_prompt()
+        self._state_from, self._one_shot = 'run', False
         self._run_from = start
         self._gfx_begin_run()
         self.screen.col = 0
@@ -280,6 +306,7 @@ class RunCommandMixin(PresentationHost):
                 for handle in list(self.files.handles):
                     self._close_file(handle)
             self._close_program()
+            self._ran = dict(self.program)
             if d.stopped_ip is not None:
                 d.stopped_vars = dict(self.variables)
             for note in d.notes:
@@ -341,6 +368,7 @@ class StateDisplayMixin(PresentationHost):
         if state is None:
             self._no_state()
             return
+        self._state_notes()
         if is_mixed(state):
             self.io.writeln("  The state is mixed (noise, a channel, a defect or RESET acted), so it has a density matrix:")
             self.cmd_density('')
@@ -358,12 +386,22 @@ class StateDisplayMixin(PresentationHost):
             self.io.writeln(f"    ... and {len(gens) - MAX_STABILIZERS_SHOWN} more")
         self.io.writeln('')
 
+    def _state_notes(self, shot: bool = True) -> None:
+        """Say when what is about to be shown is not the program's as it reads
+        now, or, with `shot`, is the state of a single shot."""
+        if self._state_from in ('run', 'live') and self._ran is not None and self.program != self._ran:
+            self.io.writeln("  (from the last RUN; the program has changed since)")
+        if shot and self._one_shot and self.last_sv is not None:
+            self.io.writeln("  (the state differs from shot to shot: this is one shot's)")
+
     def cmd_hist(self) -> None:
         """HIST — the last run's measurement histogram."""
         if self.last_counts is None:
             self.io.writeln("?NO RESULTS — RUN first")
             return
         counts, qubits = self._hist_of
+        if counts is self.last_counts:
+            self._state_notes(shot=False)
         self.print_histogram(self.last_counts, qubits if counts is self.last_counts else None)
 
     def cmd_probs(self) -> None:
@@ -376,6 +414,7 @@ class StateDisplayMixin(PresentationHost):
         if sv is None:
             self._no_state()
             return
+        self._state_notes()
         self._print_probs(sv, self._active_nqubits)
 
     def cmd_bloch(self, rest: str) -> None:
@@ -393,6 +432,7 @@ class StateDisplayMixin(PresentationHost):
         if sv is None:
             self._no_state()
             return
+        self._state_notes()
         n = self._active_nqubits
         if rest:
             q = int(rest)
@@ -406,8 +446,10 @@ class StateDisplayMixin(PresentationHost):
     def cmd_circuit(self) -> None:
         """CIRCUIT — draw the last run's circuit as text."""
         if self.last_circuit is None:
-            self.io.writeln("?NO CIRCUIT — RUN first")
+            self.io.writeln("?NO CIRCUIT: the last run went shot by shot, and each shot chose its own gates"
+                            if self._state_from == 'live' else "?NO CIRCUIT — RUN first")
             return
+        self._state_notes(shot=False)
         try:
             self.io.writeln(self.last_circuit.draw(output='text'))
         except Exception:
@@ -661,6 +703,7 @@ class VisualizeMixin(PresentationHost):
         if sv is None:
             self._no_state()
             return
+        self._state_notes()
         from qubasic_core import simtools as st
         mode = 'concurrence' if rest.strip().upper().startswith('CONC') else 'mi'
         n = self._active_nqubits

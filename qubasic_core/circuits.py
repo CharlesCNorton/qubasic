@@ -12,6 +12,7 @@ import re
 from collections.abc import MutableMapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from difflib import get_close_matches
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -32,6 +33,7 @@ from qubasic_core.host import SimulationHost
 from qubasic_core.parser import (
     BASIC_STATEMENTS,
     GATE_ALIASES,
+    GATE_HELP,
     GATE_TABLE,
     RE_AT_REG_LINE,
     RE_CTRL,
@@ -727,7 +729,10 @@ class ExecutorMixin(SimulationHost):
             word = re.match(r'\s*([A-Za-z]+)', stmt)
             if word and word.group(1).upper() in BASIC_STATEMENTS:
                 raise ValueError(f"SYNTAX ERROR: {stmt.strip()}")
-            raise ValueError(f"UNKNOWN GATE: {name}")
+            if name in self.subroutines:
+                raise ValueError(f"{name} is a DEF, which is used by its name alone: CTRL and INV take a gate")
+            near = get_close_matches(name, [*GATE_TABLE, *BASIC_STATEMENTS, *self.subroutines], n=1, cutoff=0.6)
+            raise ValueError(f"UNKNOWN GATE: {name}" + (f" (did you mean {near[0]}?)" if near else ''))
         return name, *self._gate_operands(name, split_operands(head.group(3), sum(info)), limit=limit)
 
     def _gate_operands(self, name: str, args: Sequence[str], *, limit: int | None = None,
@@ -738,8 +743,13 @@ class ExecutorMixin(SimulationHost):
         assert info is not None                     # the caller looked the gate up
         n_params, n_qubits = info
         if len(args) != n_params + n_qubits:
-            raise ValueError(f"{name} needs {n_params} param(s) and {n_qubits} qubit(s), "
-                             f"got {len(args)} arg(s)")
+            count = ' and '.join(f"{k} {what}{'s' * (k > 1)}" for k, what in ((n_params, 'angle'), (n_qubits, 'qubit')) if k)
+            hint = ''
+            if n_params + n_qubits == 1 and len(args) > 1:
+                hint = f"; for several qubits, {' : '.join(f'{name} {a}' for a in args[:3])}"
+            elif name in GATE_HELP:
+                hint = f", as in {name} {', '.join([*('PI/2', 'PI/4', '0')[:n_params], *map(str, range(n_qubits))])}"
+            raise ValueError(f"{name} takes {count}, and this has {len(args)} operand{'s' * (len(args) != 1)}{hint}")
         return ([self._eval_operand(a, run_vars) for a in args[:n_params]],
                 [self._resolve_qubit(a, n_qubits=limit) for a in args[n_params:]])
 
@@ -798,7 +808,11 @@ class ExecutorMixin(SimulationHost):
         try:
             m = _RE_ELEMENT.match(arg.strip())
             if m is None:
-                q = round_half_even(self._eval_operand(arg))
+                value = self._eval_operand(arg)
+                q = round_half_even(value)
+                if abs(value - q) > 1e-6:
+                    raise QubasicRangeError(f"QUBIT {arg.strip()} IS {value:.6g}, not a whole number "
+                                            "(an angle comes before the qubits: RY PI/3, 0)")
             else:
                 name = m.group(1).lower()
                 if name not in self.registers:
@@ -823,6 +837,10 @@ class ExecutorMixin(SimulationHost):
         a qubit (_resolve_qubit), a whole register, or a range, lo-hi between
         two numbers or a TO b between two expressions, either end first."""
         n = limit if limit is not None else self.num_qubits
+        if '->' in text:
+            qubit, _, name = text.partition('->')
+            raise ValueError(f"MEASURE counts qubits into the histogram; MEAS {qubit.strip()} -> {name.strip()} "
+                             "puts one into a variable")
         items = [part.strip() for part in split_operands(text, 1)]
         if len(items) > 1 and ',' not in text and _RE_QUBIT_RANGE.match(text.strip()):
             items = [text.strip()]
@@ -886,53 +904,78 @@ class ExecutorMixin(SimulationHost):
             self.io.writeln("?@register syntax requires LOCC mode (try: LOCC <n1> <n2>)")
             return
         # Compile the line as a one-line program and run it through the same
-        # statement pipeline as RUN.
+        # statement pipeline as RUN, on from where the prompt's last gate left off.
         from qubasic_core.engine import ExecContext
         from qubasic_core.parser import compile_program
-        qc = QuantumCircuit(self.num_qubits)
+        first = line.split(None, 1)[0].upper()
+        if first in ('GOTO', 'GOSUB'):
+            raise ValueError(f"{first} works inside a program; RUN n starts the program at line n")
+        qc = self._prompt_qc.copy() if self._prompt_qc is not None else QuantumCircuit(self.num_qubits)
+        before = done = len(qc.data)
         prog = compile_program({0: line})
         self._forget_bits()
         ctx = ExecContext(sorted_lines=prog, ip=0, run_vars=Scope(self.variables), qc=qc)
+        measured: list[str] = []
         while ctx.ip < len(prog):
             ctx.iteration_count += 1
             if ctx.iteration_count > self._loop_limit():
                 raise RuntimeError(f"LOOP LIMIT ({self._max_iterations}) — possible infinite loop")
+            parsed = prog.stmts[ctx.ip]
+            if isinstance(parsed, MeasureStmt):
+                measured.append(parsed.qubits)
             try:
-                result = self._exec_line(prog.texts[ctx.ip], parsed=prog.stmts[ctx.ip], ctx=ctx)
+                result = self._exec_line(prog.texts[ctx.ip], parsed=parsed, ctx=ctx)
             except ProgramEnd:
                 break
+            if self._bit_targets:                  # what follows a MEAS on the line reads its outcome
+                self._run_prompt(qc, done)
+                done = len(qc.data)
             if result is ExecResult.END:
                 break
             self._advance(ctx, result)
-        # A classical statement typed at the prompt (PRINT, MEASURE, an IF whose
-        # clause printed, ...) adds no circuit operations and has already emitted
-        # its own output via _exec_line. Simulating an empty circuit just to print
-        # an unchanged |psi> would be spurious, so skip the statevector dump.
-        if qc.size() == 0:
-            return
-        self._show_immediate(qc)
+        if len(qc.data) > done:
+            self._run_prompt(qc, done)
+        # A classical statement typed at the prompt (PRINT, an IF whose clause
+        # printed, ...) adds no operation and has written its own output.
+        if any(inst.operation.name != 'barrier' for inst in qc.data[before:]):
+            self._show_prompt()
+        for qubits in measured:
+            self._measure_now(qubits)
 
-    def _show_immediate(self, qc: QuantumCircuit) -> None:
-        """Run what the prompt built, from |0...0>, and show the state it
-        leaves; a bit it measured keeps the outcome of that run."""
+    def _restart_prompt(self) -> None:
+        """The next gate typed at the prompt acts on |0...0>."""
+        self._prompt_qc = None
+        self._prompt_from = None
+        self._prompt_steps = []
+
+    def _run_prompt(self, qc: QuantumCircuit, start: int) -> None:
+        """Take the prompt's state through the operations of qc from `start`
+        on, the ones before having acted; a bit they measure keeps the
+        outcome, and the state goes on from it. _prompt_from is the last
+        state known (|0...0> when None) and _prompt_steps what has acted
+        since: nothing, unless the state is mixed or too large to hold."""
+        from qiskit.quantum_info import Statevector
+        from qiskit_aer.library import SetStatevector
+
         from qubasic_core import simtools as cap
         from qubasic_core.simulator import _has_channel
-        self.last_circuit = qc
-        if _has_channel(qc) or self._defects_idle(qc):
-            self.last_sv = None
-            self._last_density = None
-            self._last_density_qc = qc
-            self.io.writeln("  (the state is mixed: DENSITY shows it)")
+        run = qc.copy_empty_like()
+        if self._prompt_from is not None:
+            run.append(SetStatevector(Statevector(self._prompt_from)), list(range(qc.num_qubits)))
+        steps = [*self._prompt_steps, *qc.data[start:]]
+        for inst in steps:
+            run.append(inst)
+        self._prompt_qc, self._prompt_steps = qc, steps
+        self.last_circuit, self._state_from, self._one_shot = qc, 'prompt', False
+        self.last_sv = self._last_density = self._last_density_qc = self._last_tableau = None
+        if _has_channel(run) or self._defects_idle(run):
+            self._last_density_qc = run
             return
-        peak = cap.aer_peak_bytes(self.num_qubits, 'statevector', self.sim_precision, 'end')
-        if not cap.fits(peak):
-            self.io.writeln(f"  (applied; a {self.num_qubits}-qubit state needs "
-                            f"~{cap.fmt_gb(peak)}, so it is not shown)")
+        if not cap.fits(cap.aer_peak_bytes(self.num_qubits, 'statevector', self.sim_precision, 'end')):
             return
-        kept = qc.copy()
-        kept.save_statevector(label='qb_state')
+        run.save_statevector(label='qb_state')
         backend = self._make_backend('statevector')
-        result = backend.run(self._compile(kept, backend), **{**self._run_kwargs(), 'shots': 1}).result()
+        result = backend.run(self._compile(run, backend), **{**self._run_kwargs(), 'shots': 1}).result()
         if self._bit_targets:
             outcome = int(next(iter(result.data()['counts'])), 16)
             targets = self._bit_targets
@@ -940,7 +983,38 @@ class ExecutorMixin(SimulationHost):
             for target, creg in targets:
                 self._write_lvalue(target, Bit(outcome >> qc.find_bit(creg[0]).index & 1))
         self.last_sv = np.asarray(result.data()['qb_state'].data)
-        self._print_sv_compact(self.last_sv)
+        state = self.last_sv.astype(complex)
+        self._prompt_from, self._prompt_steps = state / np.linalg.norm(state), []
+
+    def _show_prompt(self) -> None:
+        """Show the state the prompt's gates have made."""
+        from qubasic_core import simtools as cap
+        if self.last_sv is not None:
+            self._print_sv_compact(self.last_sv)
+        elif self._last_density_qc is not None:
+            self.io.writeln("  (the state is mixed: DENSITY shows it)")
+        else:
+            peak = cap.aer_peak_bytes(self.num_qubits, 'statevector', self.sim_precision, 'end')
+            self.io.writeln(f"  (applied; a {self.num_qubits}-qubit state needs "
+                            f"~{cap.fmt_gb(peak)}, so it is not shown)")
+
+    def _measure_now(self, text: str) -> None:
+        """MEASURE at the prompt: a histogram of SHOTS measurements of the
+        current state, which stays as it is."""
+        from qubasic_core.simtools import _sample_counts, is_mixed, populations
+        state = self._active_state
+        if state is None:
+            self.io.writeln("?NOTHING TO MEASURE YET: type a gate first, or give MEASURE a line number and RUN the program")
+            return
+        qubits = list(dict.fromkeys(self._qubit_list(text))) if text else None
+        n = self.num_qubits
+        counts: dict[str, int] = {}
+        for key, count in _sample_counts(np.sqrt(populations(state)) if is_mixed(state) else state, n, self.shots).items():
+            key = ''.join(key[n - 1 - q] for q in reversed(qubits)) if qubits else key
+            counts[key] = counts.get(key, 0) + count
+        self.last_counts = counts
+        self._hist_of = (counts, qubits)
+        self.print_histogram(counts, qubits)
 
     def _gate_info(self, name: str) -> tuple[int, int] | None:
         """Look up (n_params, n_qubits) for a gate name.
@@ -1341,7 +1415,9 @@ class QuantumStatementMixin(SimulationHost):
             self.last_sv = sv
             # Persist so the next RUN starts from this state (prepended at build).
             self._pending_set_state = sv
-            self.io.writeln(f"STATE SET ({self.num_qubits} qubits) — applied on next RUN")
+            self._restart_prompt()
+            self._prompt_from, self._state_from, self._one_shot = sv, 'prompt', False
+            self.io.writeln(f"STATE SET ({self.num_qubits} qubits): RUN and the gates typed here start from it")
         except Exception as e:
             self.io.writeln(f"?SET_STATE ERROR: {explain(e)}")
 

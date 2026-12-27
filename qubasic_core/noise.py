@@ -403,10 +403,13 @@ class NoiseMixin(SimulationHost):
         The single-qubit channels act on every qubit a multi-qubit gate touches;
         times take any one unit. Channels joined by ';' compose."""
         arg = rest.strip()
-        if arg.upper() == 'INFO':
+        if not arg and self.noise.spec:
+            self.io.writeln(f"NOISE {self.noise.spec}  (NOISE INFO says more, NOISE OFF removes it)")
+            return
+        if arg.upper() in ('', 'INFO'):
             self._noise_info()
             return
-        if not arg or arg.upper() == 'OFF':
+        if arg.upper() == 'OFF':
             self.noise.defects = ()
             self.noise.per_qubit.clear()
             self._device_spec = None
