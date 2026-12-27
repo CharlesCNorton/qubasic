@@ -8,16 +8,19 @@ import re
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
+from qiskit_aer.noise import NoiseModel
 
+from qubasic_core.engine import explain
 from qubasic_core.host import SimulationHost
 
 if TYPE_CHECKING:
     from qiskit import QuantumCircuit
     from qiskit.quantum_info import SparsePauliOp
-    from qiskit_aer.noise import NoiseModel, QuantumError
+    from qiskit_aer.noise import QuantumError
 
 
 # ---------------------------------------------------------------------------
@@ -27,8 +30,9 @@ if TYPE_CHECKING:
 #
 #     NOISE depolarizing 0.001 0.01; readout 0.02 0.03
 #
-# Gate channels follow every gate they name: depolarizing has its own
-# two-qubit rate (an n-qubit gate takes the n-qubit depolarizing channel), and
+# Gate channels follow every gate of up to three qubits, once each, UNITARY
+# matrices among them, and every gate a larger one (MCX, QFT) is made of.
+# Depolarizing has its own two-qubit rate (an n-qubit gate takes the n-qubit depolarizing channel), and
 # the single-qubit channels (amplitude damping, dephasing, thermal relaxation,
 # Pauli, reset) act on each qubit a multi-qubit gate touches. Channels on the
 # same gate compose in the order given, and readout errors compose as
@@ -36,13 +40,22 @@ if TYPE_CHECKING:
 # writes the whole model back as one NOISE line.
 # ---------------------------------------------------------------------------
 
-_1Q = ['h', 'x', 'y', 'z', 's', 't', 'sdg', 'tdg', 'sx', 'sxdg', 'rx', 'ry', 'rz', 'p', 'u', 'id']
+_1Q = ['h', 'x', 'y', 'z', 's', 't', 'sdg', 'tdg', 'sx', 'sxdg', 'rx', 'ry', 'rz', 'p', 'u', 'id', 'unitary1']
 _2Q = ['cx', 'cy', 'cz', 'ch', 'swap', 'dcx', 'iswap', 'ecr', 'cs', 'csdg', 'csx', 'crx',
-       'cry', 'crz', 'cp', 'rxx', 'ryy', 'rzz', 'rzx']
-_3Q = ['ccx', 'cswap', 'ccz']
+       'cry', 'crz', 'cp', 'rxx', 'ryy', 'rzz', 'rzx', 'unitary2']
+_3Q = ['ccx', 'cswap', 'ccz', 'unitary3']
+# The gates the noise channels name, each of which takes one error.
+NOISY_GATES = frozenset(_1Q + _2Q + _3Q)
 
 NOISE_TYPES = ('depolarizing', 'amplitude_damping', 'phase_flip', 'thermal', 'readout',
                'combined', 'pauli', 'lindblad', 'reset', 'crosstalk')
+
+
+def noise_name(gate: str, n_qubits: int) -> str:
+    """The name a gate's error goes by: the inverse of a gate takes that
+    gate's, and a matrix (UNITARY) the error of any gate of its width."""
+    return f'unitary{n_qubits}' if gate == 'unitary' else gate.removesuffix('_dg')
+
 
 # Channels the numpy LOCC engine reproduces (one channel, its first parameter).
 _LOCC_TYPES = frozenset({'depolarizing', 'amplitude_damping', 'phase_flip'})
@@ -105,6 +118,8 @@ def add_channel(nm: NoiseModel, ntype: str, params: list[str], readout: list) ->
         p0, p1 = _floats(params, (0.05, float('nan')))
         if p1 != p1:
             p1 = p0
+        if not (0 <= p0 <= 1 and 0 <= p1 <= 1):
+            raise ValueError("readout probabilities lie between 0 and 1")
         readout.append(np.array([[1 - p0, p0], [p1, 1 - p1]]))
         return f"readout p(0->1)={p0:g} p(1->0)={p1:g}"
     if ntype == 'combined':
@@ -219,10 +234,52 @@ def on_clock(qc: QuantumCircuit, target: Any) -> QuantumCircuit:
     return out
 
 
+class DeviceNoise(NoiseModel):
+    """Aer's noise model of a device (NoiseModel.from_backend) that works out
+    a qubit's errors when a run first uses it: a large device has thousands
+    of gate errors, and a program needs those of the few qubits it is on.
+    Reading a table of errors from this object itself makes them all."""
+
+    _TABLES = frozenset({'_local_quantum_errors', '_local_readout_errors', '_noise_instructions', '_noise_qubits',
+                         '_custom_noise_passes'})
+
+    def __init__(self, backend: Any) -> None:
+        super().__init__(basis_gates=backend.operation_names)
+        self._backend = backend
+        self._made: dict[frozenset[int], NoiseModel] = {}
+        for name in self._TABLES:
+            self.__dict__.pop(name, None)
+
+    def __getattr__(self, name: str) -> Any:
+        if name not in DeviceNoise._TABLES:
+            raise AttributeError(name)
+        full = NoiseModel.from_backend(self._backend)
+        for table in self._TABLES:
+            setattr(self, table, getattr(full, table))
+        return getattr(self, name)
+
+    def of(self, used: set[int]) -> NoiseModel:
+        """The model with the errors of these qubits alone."""
+        key = frozenset(used)
+        if key not in self._made:
+            from qiskit.transpiler import Target
+            whole = self._backend.target
+            part = Target(num_qubits=whole.num_qubits, dt=whole.dt, qubit_properties=whole.qubit_properties)
+            for name in whole.operation_names:
+                props = {q: p for q, p in (whole[name] or {}).items() if q is not None and key.issuperset(q)}
+                if props:
+                    part.add_instruction(whole.operation_from_name(name), props, name=name)
+            self._made[key] = NoiseModel.from_backend(SimpleNamespace(
+                version=2, target=part, dt=whole.dt, operation_names=self._backend.operation_names))
+        return self._made[key]
+
+
 def for_qubits(model: NoiseModel, used: set[int]) -> NoiseModel:
     """The model with the errors of these qubits alone, for a run that uses no
     other: a device's model holds every qubit's, and Aer prepares all it is
     given for each run."""
+    if isinstance(model, DeviceNoise):
+        return model.of(used)
     small = copy.copy(model)
     small._local_quantum_errors = {name: {q: err for q, err in per.items() if used.issuperset(q)}
                                    for name, per in model._local_quantum_errors.items()}
@@ -354,7 +411,7 @@ class NoiseMixin(SimulationHost):
             try:
                 self._noise_defect(m.group(1).strip())
             except ValueError as e:
-                self.io.writeln(f"?NOISE ERROR: {e}")
+                self.io.writeln(f"?NOISE ERROR: {explain(e)}")
             return
         m = re.match(r'ADD\s+(.+)$', arg, re.IGNORECASE)
         if m:
@@ -378,7 +435,7 @@ class NoiseMixin(SimulationHost):
                 lines.append(add_channel(nm, kind, parts[1:], readout))
                 kinds.append((kind, parts[1:]))
         except ValueError as e:
-            msg = str(e)
+            msg = explain(e)
             self.io.writeln(f"?{msg}" if msg.startswith('UNKNOWN') else f"?NOISE ERROR: {msg}")
             if msg.startswith('UNKNOWN'):
                 self.io.writeln(f"  Types: {', '.join(NOISE_TYPES)}")
@@ -450,8 +507,11 @@ class NoiseMixin(SimulationHost):
         elif getattr(self, '_device_spec', None):
             self.io.writeln(f"    DEVICE {self._device_spec}")
         self.io.writeln(f"    depol_p = {self.noise.depol_p}")
-        for line in str(self.noise.model).split('\n'):
-            self.io.writeln(f"    {line}")
+        if isinstance(self.noise.model, DeviceNoise):
+            self.io.writeln("    each qubit's own gate, readout and idling errors")
+        else:
+            for line in str(self.noise.model).split('\n'):
+                self.io.writeln(f"    {line}")
         if self.locc is not None and self.locc.noise_param > 0:
             self.io.writeln(f"    LOCC engine: {self.locc.noise_type} p={self.locc.noise_param}")
         if self.noise.defects:
@@ -701,7 +761,7 @@ class MitigationMixin(SimulationHost):
             errors = self._readout_of(self._live_wires())
         except Exception as e:
             self.noise.readout = None
-            self.io.writeln(f"?MITIGATE ERROR: {e}")
+            self.io.writeln(f"?MITIGATE ERROR: {explain(e)}")
             return
         flips = ', '.join(f"q{q} {e0:.3f}/{e1:.3f}" for q, (e0, e1) in enumerate(errors[:6]))
         more = ' ...' if n > 6 else ''
@@ -789,7 +849,7 @@ class MitigationMixin(SimulationHost):
             self.variables['_ZNE_NOISY'] = noisy[0]
             self.variables['_ZNE_IDEAL'] = ideal
         except Exception as e:
-            self.io.writeln(f"?ZNE ERROR: {e}")
+            self.io.writeln(f"?ZNE ERROR: {explain(e)}")
 
 
 def _identity(n: int) -> SparsePauliOp:

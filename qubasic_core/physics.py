@@ -5,8 +5,10 @@ modes.
 
 from __future__ import annotations
 
+import functools
+import itertools
 import re
-from collections.abc import MutableMapping, Sequence
+from collections.abc import MutableMapping
 from dataclasses import dataclass, field
 from math import cos, pi, sin, sqrt
 from typing import TYPE_CHECKING, Any, Callable
@@ -14,7 +16,9 @@ from typing import TYPE_CHECKING, Any, Callable
 import numpy as np
 from qiskit import QuantumCircuit
 
+from qubasic_core.engine import explain
 from qubasic_core.host import SimulationHost
+from qubasic_core.simtools import written_out
 
 if TYPE_CHECKING:
     import scipy.sparse as sp
@@ -228,7 +232,7 @@ class DynamicsMixin(SimulationHost):
             self.io.writeln(f"CHANNEL {name}: {len(ops)} Kraus operator(s), "
                             f"{int(np.log2(dim))}-qubit")
         except Exception as e:
-            self.io.writeln(f"?CHANNEL ERROR: {e}")
+            self.io.writeln(f"?CHANNEL ERROR: {explain(e)}")
 
     def _try_exec_applychannel(self, stmt: str, qc: QuantumCircuit, run_vars: MutableMapping[str, Any], *, backend: CircuitBackend | None = None) -> bool:
         m = re.match(r'APPLYCHANNEL\s+(\w+)\s+(.+)$', stmt, re.IGNORECASE)
@@ -282,7 +286,7 @@ class DynamicsMixin(SimulationHost):
             self.io.writeln(f"  Hartree-Fock {mol.hf_energy:.6f} Ha{exact}")
             self.variables['_HF_ENERGY'] = mol.hf_energy
         except Exception as e:
-            self.io.writeln(f"?HAMILTONIAN ERROR: {e}")
+            self.io.writeln(f"?HAMILTONIAN ERROR: {explain(e)}")
 
     # ── Trotterized unitary evolution ────────────────────────────────────
 
@@ -423,7 +427,7 @@ class DynamicsMixin(SimulationHost):
             for i in range(dim):
                 self.variables[f'_RHO{i}'] = float(pops[i])
         except Exception as e:
-            self.io.writeln(f"?LINDBLAD ERROR: {e}")
+            self.io.writeln(f"?LINDBLAD ERROR: {explain(e)}")
 
     def _lindblad_traj(self, parts: list[str], ntraj: int) -> None:
         """Monte Carlo wavefunction (quantum-trajectory) Lindblad evolution.
@@ -520,7 +524,7 @@ class DynamicsMixin(SimulationHost):
                 for i in range(dim):
                     self.variables[f'_RHO{i}'] = float(pops[i])
         except Exception as e:
-            self.io.writeln(f"?LINDBLAD ERROR: {e}")
+            self.io.writeln(f"?LINDBLAD ERROR: {explain(e)}")
 
 
 # ---------------------------------------------------------------------------
@@ -1008,38 +1012,26 @@ _P1 = {
 }
 
 
+@functools.lru_cache(maxsize=None)
+def _local_paulis(k: int) -> tuple[list[str], np.ndarray]:
+    """Every Pauli string on k qubits with its matrix, the first letter on the
+    least significant qubit as in Qiskit's gate matrices."""
+    labels = [''.join(letters) for letters in itertools.product('IXYZ', repeat=k)]
+    return labels, np.array([functools.reduce(np.kron, [_P1[c] for c in reversed(s)]) for s in labels])
+
+
+def _pauli_images(G: np.ndarray) -> dict[str, list[tuple[str, complex]]]:
+    """What a gate turns each Pauli string P on its qubits into: G^dag P G as
+    a sum of Pauli strings."""
+    labels, paulis = _local_paulis(G.shape[0].bit_length() - 1)
+    images = (G.conj().T @ paulis @ G).reshape(len(labels), -1)
+    table = images @ paulis.conj().reshape(len(labels), -1).T / G.shape[0]
+    return {p: [(labels[j], complex(row[j])) for j in np.flatnonzero(np.abs(row) >= 1e-12)]
+            for p, row in zip(labels, table)}
+
+
 class PauliPropMixin(SimulationHost):
     """Sparse Pauli-dynamics observable estimator for the terminal."""
-
-    @staticmethod
-    def _local_pauli_matrix(chars: Sequence[str]) -> np.ndarray:
-        """Kron of single-qubit Paulis with the LAST char as most significant,
-        matching Qiskit's little-endian gate-matrix convention (first qubit = LSB)."""
-        mat = np.array([[1]], dtype=complex)
-        for c in reversed(chars):
-            mat = np.kron(mat, _P1[c])
-        return mat
-
-    def _conjugate_term(self, pauli: list, coeff: complex, qubits: list, Gdag_x_G: Callable[[np.ndarray], np.ndarray]) -> list[tuple[list[str], complex]]:
-        """Conjugate one Pauli term on the given gate qubits, returning new terms.
-
-        Gdag_x_G(localPauliMatrix) -> the matrix G^dag P G; we decompose it back
-        into local Paulis via traces and distribute over the gate's qubits."""
-        k = len(qubits)
-        local = [pauli[q] for q in qubits]
-        M = Gdag_x_G(self._local_pauli_matrix(local))
-        out = []
-        import itertools
-        for combo in itertools.product('IXYZ', repeat=k):
-            basis = self._local_pauli_matrix(combo)
-            c = np.trace(basis.conj().T @ M) / (2 ** k)
-            if abs(c) < 1e-12:
-                continue
-            new = list(pauli)
-            for q, ch in zip(qubits, combo):
-                new[q] = ch
-            out.append((new, coeff * c))
-        return out
 
     def cmd_pauliprop(self, rest: str) -> None:
         """PAULIPROP <pauli> [qubits] [threshold] — expectation value by Heisenberg-picture Pauli propagation, truncated below threshold.
@@ -1082,28 +1074,26 @@ class PauliPropMixin(SimulationHost):
                     self.io.writeln(f"?PAULIPROP: '{op.name}' is not unitary; Heisenberg "
                                     f"propagation needs a measure-free, reset-free program")
                     return
-            for inst in reversed(qc.data):
-                op = inst.operation
-                nm = op.name.lower()
-                if nm == 'barrier':
+            # A gate of many qubits goes through its definition, gate by gate.
+            gates = list(written_out(qc, lambda op: op.name == 'barrier' or op.name == 'unitary'
+                                     or op.num_qubits <= 3 and hasattr(op, '__array__')))
+            known: dict[bytes, dict[str, list[tuple[str, complex]]]] = {}
+            for op, on, _, _ in reversed(gates):
+                if op is None or op.name == 'barrier':
                     continue
-                try:
-                    G = np.asarray(op.to_matrix(), dtype=complex)
-                except Exception:
-                    self.io.writeln(f"?PAULIPROP: gate '{nm}' has no matrix; unsupported")
-                    return
-                gq = [qc.find_bit(q).index for q in inst.qubits]
-                Gd = G.conj().T
-
-                def conj(P: np.ndarray, _G: np.ndarray = G, _Gd: np.ndarray = Gd) -> np.ndarray:
-                    return _Gd @ P @ _G
-
+                G = np.asarray(op.to_matrix(), dtype=complex)
+                images = known.get(G.tobytes())
+                if images is None:
+                    images = known[G.tobytes()] = _pauli_images(G)
+                gq = [qc.find_bit(q).index for q in on]
                 new_terms: dict = {}
                 for ps, coeff in terms.items():
-                    plist = list(ps)
-                    for newp, c in self._conjugate_term(plist, coeff, gq, conj):
-                        key = ''.join(newp)
-                        new_terms[key] = new_terms.get(key, 0j) + c
+                    letters = list(ps)
+                    for local, c in images[''.join([ps[q] for q in gq])]:
+                        for q, letter in zip(gq, local):
+                            letters[q] = letter
+                        key = ''.join(letters)
+                        new_terms[key] = new_terms.get(key, 0j) + coeff * c
                 # Prune.
                 terms = {k: v for k, v in new_terms.items() if abs(v) >= threshold}
                 max_terms = max(max_terms, len(terms))
@@ -1116,7 +1106,7 @@ class PauliPropMixin(SimulationHost):
                             f"(Pauli propagation, peak {max_terms} terms, threshold {threshold:g})")
             self.variables['_PAULIPROP'] = float(val)
         except Exception as e:
-            self.io.writeln(f"?PAULIPROP ERROR: {e}")
+            self.io.writeln(f"?PAULIPROP ERROR: {explain(e)}")
 
 
 # ---------------------------------------------------------------------------
@@ -1206,7 +1196,7 @@ class QuditMixin(SimulationHost):
                 X[(j + k) % d, j] = 1.0
             self._qudit_apply(X, [q])
         except Exception as e:
-            self.io.writeln(f"?QX ERROR: {e}")
+            self.io.writeln(f"?QX ERROR: {explain(e)}")
 
     def cmd_qz(self, rest: str) -> None:
         """QZ <qudit> [k] — generalized clock Z^k."""
@@ -1220,7 +1210,7 @@ class QuditMixin(SimulationHost):
             Z = np.diag([w ** ((k * j) % d) for j in range(d)]).astype(complex)
             self._qudit_apply(Z, [q])
         except Exception as e:
-            self.io.writeln(f"?QZ ERROR: {e}")
+            self.io.writeln(f"?QZ ERROR: {explain(e)}")
 
     def cmd_qf(self, rest: str) -> None:
         """QF <qudit> — qudit Fourier transform (generalized Hadamard)."""
@@ -1233,7 +1223,7 @@ class QuditMixin(SimulationHost):
                          dtype=complex) / np.sqrt(d)
             self._qudit_apply(F, [q])
         except Exception as e:
-            self.io.writeln(f"?QF ERROR: {e}")
+            self.io.writeln(f"?QF ERROR: {explain(e)}")
 
     def cmd_qsum(self, rest: str) -> None:
         """QSUM <control> <target> — |a,b> -> |a, (b+a) mod d> (qudit CNOT)."""
@@ -1249,7 +1239,7 @@ class QuditMixin(SimulationHost):
                     SUM[a * d + ((b + a) % d), a * d + b] = 1.0
             self._qudit_apply(SUM, [c, t])
         except Exception as e:
-            self.io.writeln(f"?QSUM ERROR: {e}")
+            self.io.writeln(f"?QSUM ERROR: {explain(e)}")
 
     def cmd_qstate(self, rest: str = '') -> None:
         """QSTATE — show non-zero amplitudes of the qudit statevector."""
@@ -1374,7 +1364,7 @@ class BosonicMixin(SimulationHost):
             self._bos_apply(_expm_anti(alpha * a.conj().T - np.conj(alpha) * a), [mode])
             self._report_n(mode)
         except Exception as e:
-            self.io.writeln(f"?DISPLACE ERROR: {e}")
+            self.io.writeln(f"?DISPLACE ERROR: {explain(e)}")
 
     def cmd_squeeze(self, rest: str) -> None:
         """SQUEEZE <mode> <r> — single-mode squeezing S(r) = exp(r/2 (a^2 - a^dag^2))."""
@@ -1387,7 +1377,7 @@ class BosonicMixin(SimulationHost):
             self._bos_apply(_expm_anti(0.5 * r * (a @ a - a.conj().T @ a.conj().T)), [mode])
             self._report_n(mode)
         except Exception as e:
-            self.io.writeln(f"?SQUEEZE ERROR: {e}")
+            self.io.writeln(f"?SQUEEZE ERROR: {explain(e)}")
 
     def cmd_bs(self, rest: str) -> None:
         """BS <m1> <m2> <theta> — beamsplitter exp(theta (a^dag b - a b^dag))."""
@@ -1406,7 +1396,7 @@ class BosonicMixin(SimulationHost):
             self._bos_apply(_expm_anti(G), [m1, m2])
             self.io.writeln(f"  beamsplitter theta={theta} on modes {m1},{m2}")
         except Exception as e:
-            self.io.writeln(f"?BS ERROR: {e}")
+            self.io.writeln(f"?BS ERROR: {explain(e)}")
 
     def cmd_cat(self, rest: str) -> None:
         """CAT <mode> <re> [im] — put a mode in an even cat state (|alpha> + |-alpha>)/N, keeping the other modes; a mode entangled with them is refused."""
@@ -1428,7 +1418,7 @@ class BosonicMixin(SimulationHost):
             self.io.writeln(f"  cat state |alpha>+|-alpha>, alpha={alpha} on mode {mode}")
             self._report_n(mode)
         except Exception as e:
-            self.io.writeln(f"?CAT ERROR: {e}")
+            self.io.writeln(f"?CAT ERROR: {explain(e)}")
 
     def _replace_mode(self, mode: int, state: np.ndarray) -> None:
         """Put one mode in `state`, keeping the other modes' state; a mode

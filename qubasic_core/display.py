@@ -18,6 +18,7 @@ from qubasic_core.engine import (
     MAX_BLOCH_DISPLAY,
     MAX_HISTOGRAM_STATES,
     MAX_STABILIZERS_SHOWN,
+    explain,
 )
 from qubasic_core.host import PresentationHost
 
@@ -251,7 +252,7 @@ class RunCommandMixin(PresentationHost):
             try:
                 self._replace_program(path, keep)
             except (OSError, ValueError) as e:
-                self.io.writeln(f"?CHAIN ERROR: {e}")
+                self.io.writeln(f"?CHAIN ERROR: {explain(e)}")
                 return
             self._run_program()
 

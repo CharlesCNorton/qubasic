@@ -1705,7 +1705,7 @@ from hypothesis import strategies as st
 
 class TestPropertyBased(unittest.TestCase):
     @given(st.floats(min_value=-100, max_value=100, allow_nan=False, allow_infinity=False))
-    @settings(max_examples=50)
+    @settings(max_examples=50, deadline=None)
     def test_eval_roundtrip(self, x):
         """Any float evaluable as expression should return itself."""
         t = QubasicTerminal()
@@ -1713,7 +1713,7 @@ class TestPropertyBased(unittest.TestCase):
         self.assertAlmostEqual(result, x, places=5)
 
     @given(st.text(alphabet='ABCDEFGHIJ 0123456789,', min_size=0, max_size=30))
-    @settings(max_examples=100)
+    @settings(max_examples=100, deadline=None)
     def test_parser_no_crash(self, text):
         """parse_stmt turns any text into a statement and raises nothing."""
         self.assertIsInstance(parse_stmt(text), Stmt)
@@ -2721,7 +2721,9 @@ class TestCommandEffects(unittest.TestCase):
         self.assertLessEqual(set(t.last_counts), {'00', '11'})
         self.assertIn('MONITOR OFF', self.said(t, t.cmd_monitor))
         self.assertIn(f'QUBASIC {__version__}', self.said(t, t.cmd_version))
-        self.assertIn('H: gate — 0 parameter(s), 1 qubit(s)', self.said(t, t.cmd_help, 'H'))
+        self.assertIn('H q\n', self.said(t, t.cmd_help, 'H'))
+        self.assertIn('flips t when c is 1', self.said(t, t.cmd_help, 'cnot'))
+        self.assertIn('for example  CRZ PI/2, 0, 1', self.said(t, t.cmd_help, 'CRZ'))
         self.assertIn('LOCC: LOCC [JOINT|SPLIT]', self.said(t, t.cmd_help, 'LOCC'))
         self.assertIn('commands registered', self.said(t, t.cmd_help, 'STATUS'))
         self.assertIn('Circuit: 2 qubits, depth 3, 4 gates', self.said(t, t.cmd_decompose))

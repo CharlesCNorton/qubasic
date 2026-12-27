@@ -2,6 +2,7 @@
 pipeline, live runs, the circuit builder, LOCC mode, the memory map, the
 configuration commands and the qudit engine."""
 
+import functools
 import json
 import math
 import os
@@ -19,7 +20,7 @@ from qiskit.quantum_info import DensityMatrix, Operator, Pauli, Statevector, Sup
 from qubasic_core import simtools
 from qubasic_core.api import CaptureIO
 from qubasic_core.locc import LOCCEngine
-from qubasic_core.noise import Defect, correct_readout, extrapolate, fold_circuit
+from qubasic_core.noise import Defect, DeviceNoise, correct_readout, extrapolate, fold_circuit, for_qubits
 from qubasic_core.simtools import (
     _apply_gate_inplace,
     _apply_gate_np,
@@ -780,6 +781,200 @@ class TestAerGatesAndNoise(unittest.TestCase):
         self.assertAlmostEqual(t3.last_counts.get('0', 0) / 1500, flip, delta=0.03)
         for bad in ('NOISE lindblad X', 'NOISE lindblad Q 0.1', 'NOISE lindblad XYZ 0.1', 'NOISE lindblad X -1'):
             self.assertIn('?', feed(term(1), bad), bad)
+
+
+MIXED_GATES = ('H 0', 'RY 0.7, 1', 'CX 0, 2', 'S 0', 'T 1', 'RZ 0.3, 2', 'CZ 0, 1', 'CP 0.4, 1, 2', 'RZZ 0.2, 0, 1',
+               'CCX 0, 1, 2', 'SDG 2', 'CRZ 0.9, 2, 0', 'P 1.1, 1')
+
+
+class TestCompiling(unittest.TestCase):
+    """What Aer is given, on the gate sets and precisions a program can choose."""
+
+    def state(self, t, *lines):
+        out = feed(t, *(f'{10 * k + 10} {ln}' for k, ln in enumerate(lines)), 'RUN')
+        self.assertNotIn('?', out)
+        return np.asarray(t.last_sv)
+
+    def assertSame(self, a, b, msg=None):
+        self.assertAlmostEqual(abs(np.vdot(a, b)), 1, places=5, msg=msg)
+
+    def test_a_unitary_beside_gates_aer_lacks(self):
+        for gate in ('CH 0, 1', 'CS 0, 1', 'CSDG 0, 1', 'DCX 0, 1', 'ISWAP 0, 1'):
+            lines = ('UNITARY W = [[0.6, 0.8], [-0.8, 0.6]]', 'H 0', 'RY 0.4, 1', gate, 'W 1')
+            want = np.array([1, 0, 0, 0], dtype=complex)
+            for name, params, qubits in (('H', (), [0]), ('RY', (0.4,), [1]), (gate.split()[0], (), [0, 1])):
+                want = _apply_gate_np(want, _np_gate_matrix(name, params), qubits, 2)
+            want = _apply_gate_np(want, np.array([[0.6, 0.8], [-0.8, 0.6]]), [1], 2)
+            self.assertSame(self.state(term(2), *lines), want, gate)
+
+    def test_single_precision_agrees_with_double(self):
+        want = self.state(term(3), *MIXED_GATES)
+        for setup in ((), ('METHOD statevector',), ('BASIS rz, sx, x, cx',), ('COUPLING linear',), ('METHOD density_matrix',)):
+            t = term(3)
+            feed(t, 'PRECISION SINGLE', *setup)
+            for _ in range(3):
+                got = self.state(t, *MIXED_GATES)
+                self.assertSame(got, want, setup)
+
+    def test_single_precision_through_reset_measurement_and_noise(self):
+        for lines, setup in ((('X 0', 'RESET 0', 'S 1', 'MEASURE'), ()), (('X 0', 'MEAS 0 -> m', 'IF m THEN X 1', 'MEASURE'), ()),
+                             (('X 0', 'CZ 0, 1', 'MEASURE'), ('NOISE amplitude_damping 0',)),
+                             (('X 0', 'UNITARY D = [[1, 0], [0, 1j]]', 'D 0', 'MEASURE'), ())):
+            t = term(2, shots=50, seed=1)
+            feed(t, 'PRECISION SINGLE', *setup, *(f'{10 * k + 10} {ln}' for k, ln in enumerate(lines)))
+            self.assertNotIn('?', feed(t, 'RUN', 'RUN'))
+            self.assertEqual(t.last_counts, {{'RESET 0': '00', 'MEAS 0 -> m': '11'}.get(lines[1], '01'): 50})
+
+    def test_an_if_on_a_qubit_nothing_measures(self):
+        for method in ('automatic', 'statevector', 'density_matrix', 'matrix_product_state'):
+            t = term(2, shots=40, seed=1)
+            feed(t, f'METHOD {method}', 'UNITARY W = [[0, 1], [1, 0]]', '10 X 1', '20 MEAS 1 -> m', '30 IF m THEN X 0', '40 W 1',
+                 '50 MEASURE 1')
+            for command in ('RUN', 'SAMPLE'):
+                self.assertNotIn('?', feed(t, command), method)
+                self.assertEqual(t.last_counts, {'0': 40}, (method, command))
+
+    def test_sample_in_single_precision(self):
+        t = term(3, shots=100, seed=1)
+        feed(t, 'PRECISION SINGLE', *(f'{10 * k + 10} {ln}' for k, ln in enumerate(MIXED_GATES)))
+        for _ in range(3):
+            self.assertNotIn('?', feed(t, 'SAMPLE', 'ESTIMATE ZZ 0 1'))
+
+    def test_a_rounded_matrix_becomes_the_unitary_beside_it(self):
+        t = term(2)
+        feed(t, 'BASIS rz, sx, x, cx')
+        self.state(t, 'H 1', 'UNITARY W = [[0.70710678, 0.70710678], [0.70710678, -0.70710678]]', 'W 0', 'CX 0, 1')
+        w = t._custom_gates['W']
+        self.assertLess(np.abs(w @ w.conj().T - np.eye(2)).max(), 1e-14)
+        self.assertLess(np.abs(w - np.array([[1, 1], [1, -1]]) / math.sqrt(2)).max(), 1e-8)
+
+    def test_pauliprop_takes_gates_of_many_qubits(self):
+        t = term(4)
+        gates = ['H 0', 'H 1', 'H 2', 'RY 0.8, 3', 'MCP 0.7, 0, 1, 2, 3', 'MCX 0, 1, 2, 3']
+        sv = self.state(t, *gates)
+        want = float(np.real(Statevector(sv).expectation_value(Pauli('XIIX'))))
+        self.assertAlmostEqual(float(re.search(r'= ([-+]?[\d.]+)', feed(t, 'PAULIPROP XX 0 3')).group(1)), want, places=4)
+
+    def test_a_gate_takes_one_error_in_both_engines(self):
+        """Exactly, against the channel applied by hand to the density matrix."""
+        from qiskit_aer.noise import amplitude_damping_error, depolarizing_error
+        w = np.array([[0.6, 0.8], [-0.8, 0.6]])
+        gates = {'CH 0, 1': 2, 'ISWAP 0, 1': 2, 'INV ISWAP 0, 1': 2, 'DCX 1, 0': 2, 'CS 0, 1': 2, 'CTRL SX 0, 1': 2,
+                 'CRZ 0.7, 0, 1': 2, 'W 1': 1, 'CX 1, 0': 2}
+        for spec, channel in (('depolarizing 0.2', lambda k: depolarizing_error(0.2, k)),
+                              ('amplitude_damping 0.3', lambda k: functools.reduce(
+                                  lambda a, b: a.tensor(b), [amplitude_damping_error(0.3)] * k))):
+            for gate, width in gates.items():
+                t = term(2)
+                feed(t, 'UNITARY W = [[0.6, 0.8], [-0.8, 0.6]]', '10 RY 0.9, 0', '20 RY 1.3, 1', f'30 {gate}')
+                qc, _ = t.build_circuit()
+                want = DensityMatrix(np.eye(4)[0])
+                for inst in qc.data:
+                    on = [qc.find_bit(q).index for q in inst.qubits]
+                    m = w if inst.operation.name == 'unitary' else Operator(inst.operation)
+                    want = want.evolve(Operator(m), on).evolve(SuperOp(channel(len(on))), on)
+                for method in ('density_matrix', 'automatic'):
+                    feed(t, f'NOISE {spec}', f'METHOD {method}')
+                    out = feed(t, 'RUN', 'DENSITY')
+                    self.assertNotIn('?', out)
+                    np.testing.assert_allclose(np.asarray(t._last_density), want.data, atol=1e-6, err_msg=f'{gate} {spec} {method}')
+
+    def test_device_noise_is_worked_out_for_the_qubits_in_use(self):
+        from qiskit.providers.fake_provider import GenericBackendV2
+        from qiskit_aer.noise import NoiseModel
+        backend = GenericBackendV2(6, seed=2, control_flow=True)
+        whole, lazy = NoiseModel.from_backend(backend), DeviceNoise(backend)
+
+        def table(model):
+            errors = model.to_dict(True)['errors']
+            for e in errors:
+                e.pop('id', None)
+            return sorted(errors, key=lambda e: (e['type'], e['operations'], e['gate_qubits']))
+        for used in ({1, 2}, {0, 5}, set(range(6))):
+            self.assertEqual(table(for_qubits(lazy, used)), table(for_qubits(whole, used)))
+            self.assertIs(lazy.of(used), lazy.of(used))
+        self.assertNotIn('_local_quantum_errors', vars(lazy))
+        self.assertEqual(table(lazy), table(whole))                      # read directly, it holds them all
+
+
+class TestSharedShots(unittest.TestCase):
+    """Shots that draw the same outcomes run once: the same histograms, saved
+    values and variables as running every shot."""
+
+    PROGRAMS = (
+        (['H 0', 'MEAS 0 -> m', 'IF m = 0 THEN GOTO 10', 'k = m + 1', 'MEASURE'], ()),
+        (['H 0', 'CX 0, 1', 'MEAS 0 -> a', 'MEAS 1 -> b', 'FOR i = 0 TO a + b: RY 0.3 * i, 2: NEXT', 'SAVE_EXPECT Z 2 -> e',
+          'SAVE_PROBS 0 2 -> p', 'MEASURE 2, 0'], ()),
+        (['H 0', 'MEAS 0 -> a', 'RESET 0', 'IF a THEN MEASURE 0 ELSE MEASURE 0, 1', 's = s + a'], ()),
+        (['H 0', 'CX 0, 1', 'MEAS 0 -> a', 'k = a * 2', 'RX 0.4 * k, 1', 'MEASURE'], ('NOISE depolarizing 0.05; readout 0.1 0.2',)),
+        (['H 0', 'MEAS 0 -> a', 'k = a * 2', 'RY 0.4 * k, 1', 'DELAY 1, 20', 'MEASURE'], ('NOISE amplitude_damping 0.2',)),
+        (['H 0', 'CX 0, 1', 'MEAS 0 -> a', 'k = a * 2', 'IF k > 1 THEN H 2', 'MEASURE'], ('METHOD stabilizer', 'NOISE depolarizing 0.05')),
+        (['H 0', 'SYNDROME ZZ 0 1 -> a', 'k = a * 2', 'APPLYCHANNEL AD 0', 'MEASURE'],
+         ('CHANNEL AD = [[1, 0], [0, sqrt(0.5)]] ; [[0, sqrt(0.5)], [0, 0]]',)))
+
+    def results(self, lines, setup, shared):
+        t = term(3, shots=300, seed=5)
+        feed(t, *setup, *(f'{10 * k + 10} {ln}' for k, ln in enumerate(lines)))
+        with mock.patch.object(type(t), '_shots_repeat', lambda self: shared):
+            with mock.patch.object(type(t), 'build_circuit', autospec=True, side_effect=type(t).build_circuit) as built:
+                out = feed(t, 'RUN')
+        self.assertIn('method=live', out)
+        self.assertNotIn('?', out)
+        held = {k: v for k, v in t.variables.items() if not k.startswith('_')}
+        return (t.last_counts, held, {k: list(v) for k, v in t.arrays.items()}), built.call_count
+
+    def test_the_same_results_from_fewer_runs(self):
+        for lines, setup in self.PROGRAMS:
+            with self.subTest(lines=lines):
+                (counts, held, arrays), runs = self.results(lines, setup, True)
+                (counts_1, held_1, arrays_1), every = self.results(lines, setup, False)
+                self.assertEqual(counts, counts_1)
+                self.assertEqual(set(held), set(held_1))
+                for k, v in held.items():
+                    np.testing.assert_allclose(v, held_1[k], atol=1e-12)
+                for k, v in arrays.items():
+                    np.testing.assert_allclose(v, arrays_1[k], atol=1e-12)
+                self.assertGreaterEqual(every, 300)
+                self.assertLess(runs, 200)
+
+    def test_programs_whose_shots_can_differ_otherwise_run_them_all(self):
+        base = ['H 0', 'MEAS 0 -> m', 'k = m + 1', 'MEASURE']
+        t = term(2)
+        feed(t, *(f'{10 * k + 10} {ln}' for k, ln in enumerate(base)))
+        self.assertTrue(t._shots_repeat())
+        for line in ('x = RND', 'x = TIMER', 'PRINT INKEY$', 'x = PEEK(5)', 'POKE 5, m', 'OPEN "f" FOR APPEND AS #1', 'PRINT #1, m',
+                     'RANDOMIZE 3', 'DEF FNA(z) = z * RND', 'SHELL "x"', 'ON TIMER(1) GOSUB 10', 'PSET (1, 1)', 'BEEP'):
+            u = term(2)
+            feed(u, *(f'{10 * k + 10} {ln}' for k, ln in enumerate(base)), f'25 {line}')
+            self.assertFalse(u._shots_repeat(), line)
+        for setup in ('PROFILE ON', 'WATCH k', 'BREAK 20', 'NOISE DEFECT 0 1 1'):
+            u = term(2)
+            feed(u, *(f'{10 * k + 10} {ln}' for k, ln in enumerate(base)), setup)
+            self.assertFalse(u._shots_repeat(), setup)
+        feed(t, 'DEF KICK(q) = RX RND, q', '5 KICK 0')
+        self.assertFalse(t._shots_repeat())
+
+    def test_words_in_comments_and_data_read_no_bit(self):
+        for note in ("REM a note on a", "x = 1: REM a and RND", "DATA a, RND, 3", "x = 2 ' a"):
+            t = term(2, shots=20)
+            self.assertIn('RAN', feed(t, f'5 {note}', '10 X 0', '20 MEAS 0 -> a', '30 IF a THEN X 1', '40 MEASURE', 'RUN'))
+            self.assertNotEqual(t._run_manifest['method'], 'live', note)
+            self.assertEqual(t.last_counts, {'11': 20})
+            self.assertTrue(t._shots_repeat(), note)
+
+    def test_rnd_still_differs_from_shot_to_shot(self):
+        t = term(1, shots=400, seed=3)
+        feed(t, '10 MEAS 0 -> m', '20 k = m', '30 IF RND < 0.5 THEN X 0', '40 MEASURE', 'RUN')
+        self.assertGreater(min(t.last_counts['0'], t.last_counts['1']), 120)
+
+    def test_no_room_for_a_path_runs_it_again(self):
+        from qubasic_core.simulator import _Paths
+        lines, setup = self.PROGRAMS[1]
+        want, _ = self.results(lines, setup, False)
+        with mock.patch.object(_Paths, '__init__', lambda self, room, start=_Paths.__init__: start(self, 0)):
+            got, runs = self.results(lines, setup, True)
+        self.assertEqual(got[0], want[0])
+        self.assertGreaterEqual(runs, 300)
 
 
 def _telegraph(segments, khz, tau, p):

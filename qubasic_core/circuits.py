@@ -23,6 +23,7 @@ from qubasic_core.engine import (
     QubasicBuildError,
     QubasicRangeError,
     Transfer,
+    explain,
 )
 from qubasic_core.expression import Bit, LValue, NameTable, Scope, round_half_even
 from qubasic_core.host import SimulationHost
@@ -312,7 +313,7 @@ class ExecutorMixin(SimulationHost):
                     raise
                 _handler_ip = self._handle_error(e, line_num, ctx.sorted_lines, ctx.ip)
                 if _handler_ip is None:
-                    raise RuntimeError(f"LINE {line_num}: {e}") from None
+                    raise RuntimeError(f"LINE {line_num}: {explain(e)}") from None
                 ctx.ip = _handler_ip
                 continue
             finally:
@@ -1108,7 +1109,7 @@ class QuantumStatementMixin(SimulationHost):
         except Exception as e:
             if self._live_needed:
                 raise
-            self.io.writeln(f"?{statement} ERROR: {e}")
+            self.io.writeln(f"?{statement} ERROR: {explain(e)}")
 
     def _saved_observable(self, name: str, listed: str, run_vars: MutableMapping[str, Any]) -> Any:
         """The operator SAVE_EXPECT and ESTIMATE read, over every qubit: a
@@ -1219,7 +1220,7 @@ class QuantumStatementMixin(SimulationHost):
             sv = self._state_from_spec(m.group(1))
             qc.append(SetStatevector(Statevector(sv)), list(range(self.num_qubits)))
         except Exception as e:
-            self.io.writeln(f"?SET_STATE ERROR: {e}")
+            self.io.writeln(f"?SET_STATE ERROR: {explain(e)}")
         return True
 
     def cmd_set_state(self, rest: str) -> None:
@@ -1234,7 +1235,7 @@ class QuantumStatementMixin(SimulationHost):
             self._pending_set_state = sv
             self.io.writeln(f"STATE SET ({self.num_qubits} qubits) — applied on next RUN")
         except Exception as e:
-            self.io.writeln(f"?SET_STATE ERROR: {e}")
+            self.io.writeln(f"?SET_STATE ERROR: {explain(e)}")
 
     def cmd_set_density(self, rest: str) -> None:
         """SET_DENSITY [[...]] — inject a mixed state (density matrix) for the next RUN.
@@ -1272,7 +1273,7 @@ class QuantumStatementMixin(SimulationHost):
             self.io.writeln(f"DENSITY MATRIX SET ({self.num_qubits} qubits, purity {purity:.4f}) "
                             f"— applied on next RUN (method=density_matrix)")
         except Exception as e:
-            self.io.writeln(f"?SET_DENSITY ERROR: {e}")
+            self.io.writeln(f"?SET_DENSITY ERROR: {explain(e)}")
 
     def cmd_apply_circuit(self, rest: str) -> None:
         """APPLY_CIRCUIT name [@offset] — apply a circuit macro."""

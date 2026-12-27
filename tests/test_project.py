@@ -318,8 +318,9 @@ class TestCommandDocstrings(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# The documentation against the code: the tutorial's examples run and print
-# what it shows, the generated reference is current, and the catalog covers
+# The documentation against the code: the README's and the tutorial's examples
+# run and print what they show, links between the documents and to their
+# headings lead somewhere, the generated reference is current, and the catalog covers
 # every statement keyword, built-in function and command.
 # ---------------------------------------------------------------------------
 
@@ -338,7 +339,29 @@ def _covered(word: str) -> bool:
     return False
 
 
-class TestTutorial(unittest.TestCase):
+class TestDocuments(unittest.TestCase):
+
+    def test_links_lead_somewhere(self):
+        pages = {name: open(os.path.join(DOCS, name), encoding='utf-8').read() for name in os.listdir(DOCS)}
+        pages['README.md'] = open(os.path.join(ROOT, 'README.md'), encoding='utf-8').read()
+        anchors = {name: {re.sub(r'[^\w -]', '', h).strip().lower().replace(' ', '-')
+                          for h in re.findall(r'^#+ (.*)', text, flags=re.M)} for name, text in pages.items()}
+        for name, text in pages.items():
+            for link in re.findall(r'\]\(([^)\s]+)\)', text):
+                link = link.replace('https://github.com/CharlesCNorton/qubasic/blob/master/docs/', '')
+                if link.startswith('http'):
+                    continue
+                page, _, anchor = link.partition('#')
+                self.assertIn(page or name, pages, f'{name}: {link}')
+                if anchor:
+                    self.assertIn(anchor, anchors[page or name], f'{name}: {link}')
+
+    def test_readme_examples_run_and_print_what_it_shows(self):
+        text = open(os.path.join(ROOT, 'README.md'), encoding='utf-8').read()
+        self._run_section(text)
+        for command in re.findall(r'^\| [^|`]+ \| `([^`]+)` \|$', text, flags=re.M):
+            word = command.split()[0]
+            self.assertTrue(QubasicTerminal()._is_command(word), command)
 
     def test_examples_run_and_print_what_the_tutorial_shows(self):
         text = open(os.path.join(DOCS, 'tutorial.md'), encoding='utf-8').read()
@@ -390,6 +413,12 @@ class TestReference(unittest.TestCase):
 
 
 class TestCatalog(unittest.TestCase):
+
+    def test_every_gate_is_described_with_its_operands(self):
+        self.assertEqual(set(parser.GATE_HELP), set(parser.GATE_TABLE) - set(parser.GATE_ALIASES))
+        for gate, (operands, does) in parser.GATE_HELP.items():
+            self.assertEqual(len(operands.split(', ')), sum(parser.GATE_TABLE[gate]), gate)
+            self.assertTrue(does)
 
     def test_every_dispatched_statement_keyword_is_described(self):
         missing = [k for k in QubasicTerminal._STMT_KEYWORDS if not _covered(k)]

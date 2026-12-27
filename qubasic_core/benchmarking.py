@@ -4,14 +4,17 @@ MIRROR, GST, CONCURRENCE, NEGATIVITY) and fault-tolerant resource estimates.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Callable
 
 import numpy as np
 
+from qubasic_core.engine import explain
 from qubasic_core.host import ApplicationsHost
-from qubasic_core.noise import NoiseChannel
+from qubasic_core.noise import DeviceNoise, NoiseChannel
 from qubasic_core.simtools import heavy_hex_edges
+from qubasic_core.simulator import placed_on, placement
 
 if TYPE_CHECKING:
     from qiskit import QuantumCircuit
@@ -96,7 +99,7 @@ class BenchmarkingMixin(ApplicationsHost):
             self.io.writeln(f"  Linear XEB fidelity = {f:.4f}  (1.0 ideal, 0.0 fully scrambled)")
             self.variables['_XEB'] = f
         except Exception as e:
-            self.io.writeln(f"?XEB ERROR: {e}")
+            self.io.writeln(f"?XEB ERROR: {explain(e)}")
 
     # ── Quantum volume ─────────────────────────────────────────────────────
 
@@ -142,7 +145,7 @@ class BenchmarkingMixin(ApplicationsHost):
                             + (f" -> quantum volume >= {2 ** n}" if passed else ""))
             self.variables['_HOP'] = mean_hop
         except Exception as e:
-            self.io.writeln(f"?QVOLUME ERROR: {e}")
+            self.io.writeln(f"?QVOLUME ERROR: {explain(e)}")
 
     # ── Interleaved RB ─────────────────────────────────────────────────────
 
@@ -220,7 +223,7 @@ class BenchmarkingMixin(ApplicationsHost):
             self.io.writeln(f"  Estimated {g} gate fidelity = {gate_fid:.5f}")
             self.variables['_GATE_FID'] = gate_fid
         except Exception as e:
-            self.io.writeln(f"?RBINT ERROR: {e}")
+            self.io.writeln(f"?RBINT ERROR: {explain(e)}")
 
     def cmd_mirror(self, rest: str) -> None:
         """MIRROR [max_length] [samples] — mirror-circuit benchmarking.
@@ -260,7 +263,7 @@ class BenchmarkingMixin(ApplicationsHost):
             for k, m in enumerate(lengths):
                 self.io.writeln(f"  {m:>8}  {float(np.mean(back[k * samples:(k + 1) * samples])):>9.4f}")
         except Exception as e:
-            self.io.writeln(f"?MIRROR ERROR: {e}")
+            self.io.writeln(f"?MIRROR ERROR: {explain(e)}")
 
     # ── Gate-set-style 1-qubit linear inversion ────────────────────────────
 
@@ -351,7 +354,7 @@ class BenchmarkingMixin(ApplicationsHost):
             self.io.writeln(f"  Avg gate fidelity to identity: "
                             f"{(np.trace(R) + d) / (d * d + d):.4f}")
         except Exception as e:
-            self.io.writeln(f"?GST ERROR: {e}")
+            self.io.writeln(f"?GST ERROR: {explain(e)}")
 
     # ── Entanglement measures ──────────────────────────────────────────────
 
@@ -374,7 +377,7 @@ class BenchmarkingMixin(ApplicationsHost):
             self.io.writeln(f"  Concurrence C(q{a}, q{b}) = {c:.6f}")
             self.variables['_CONCURRENCE'] = float(c)
         except Exception as e:
-            self.io.writeln(f"?CONCURRENCE ERROR: {e}")
+            self.io.writeln(f"?CONCURRENCE ERROR: {explain(e)}")
 
     def cmd_negativity(self, rest: str = '') -> None:
         """NEGATIVITY [qubits] — entanglement negativity across a bipartition.
@@ -400,7 +403,7 @@ class BenchmarkingMixin(ApplicationsHost):
             self.io.writeln(f"  Logarithmic negativity = {logneg:.6f}")
             self.variables['_NEGATIVITY'] = float(neg)
         except Exception as e:
-            self.io.writeln(f"?NEGATIVITY ERROR: {e}")
+            self.io.writeln(f"?NEGATIVITY ERROR: {explain(e)}")
 
     def _single_qubit_cliffords(self) -> list[tuple[list[str], np.ndarray]]:
         """Return the 24 single-qubit Cliffords as (gate_word, matrix) pairs.
@@ -526,7 +529,7 @@ class ResourceMixin(ApplicationsHost):
             self.variables['_FT_DISTANCE'] = d
             self.variables['_FT_QUBITS'] = total_qubits
         except Exception as e:
-            self.io.writeln(f"?RESOURCES ERROR: {e}")
+            self.io.writeln(f"?RESOURCES ERROR: {explain(e)}")
 
     def cmd_device(self, rest: str) -> None:
         """DEVICE <topology> [n] [T1us] [T2us] | DEVICE IBM <device> | DEVICE OFF — load a device model.
@@ -557,9 +560,8 @@ class ResourceMixin(ApplicationsHost):
             try:
                 if len(parts) < 2:
                     raise ValueError("DEVICE IBM needs a device name (QPU LIST shows them)")
-                from qiskit_aer.noise import NoiseModel
                 backend = self._ibm_service().backend(parts[1])
-                model = NoiseModel.from_backend(backend)
+                model = DeviceNoise(backend)
                 props = backend.target.qubit_properties or []
 
                 def us(value: Any) -> float:
@@ -573,7 +575,7 @@ class ResourceMixin(ApplicationsHost):
                 self.io.writeln(f"DEVICE IBM {parts[1]}: {backend.num_qubits} qubits; noise from its "
                                 f"current calibration, routed on its coupling map")
             except Exception as e:
-                self.io.writeln(f"?DEVICE ERROR: {e}")
+                self.io.writeln(f"?DEVICE ERROR: {explain(e)}")
             return
         topo = parts[0].lower()
         n = int(parts[1]) if len(parts) > 1 else self.num_qubits
@@ -581,18 +583,6 @@ class ResourceMixin(ApplicationsHost):
         t2 = float(parts[3]) * 1e-6 if len(parts) > 3 else 80e-6
         try:
             from qiskit_aer.noise import NoiseModel, thermal_relaxation_error
-            nm = NoiseModel()
-            t_1q, t_2q = 50e-9, 300e-9   # typical gate durations
-            from qubasic_core.noise import _1Q as _1q
-            from qubasic_core.noise import _2Q as _2q
-            for q in range(n):
-                nm.add_quantum_error(thermal_relaxation_error(t1, t2, t_1q), _1q, [q])
-            err2 = thermal_relaxation_error(t1, t2, t_2q).expand(
-                thermal_relaxation_error(t1, t2, t_2q))
-            for a in range(n):
-                for b in range(n):
-                    if a != b:
-                        nm.add_quantum_error(err2, _2q, [a, b])
             if topo == 'linear':
                 cm = [[i, i + 1] for i in range(n - 1)]
             elif topo == 'ring':
@@ -605,18 +595,21 @@ class ResourceMixin(ApplicationsHost):
                 raise ValueError(f"unknown topology '{topo}' (linear, ring, heavyhex, all)")
             if n != self.num_qubits:
                 self.io.writeln(f"  (device has {n} qubits; QUBITS is {self.num_qubits})")
+            nm = NoiseModel()
+            t_1q, t_2q = 50e-9, 300e-9   # typical gate durations
+            from qubasic_core.noise import _1Q as _1q
+            from qubasic_core.noise import _2Q as _2q
+            err1, half = (thermal_relaxation_error(t1, t2, t) for t in (t_1q, t_2q))
+            err2 = half.expand(half)
+            for q in range(n):
+                nm.add_quantum_error(err1, _1q, [q])
             # 2-qubit noise only on coupled pairs: routing keeps every 2-qubit
             # gate on an edge of the coupling map.
-            if topo not in ('all', 'full'):
-                nm = NoiseModel()
-                for q in range(n):
-                    nm.add_quantum_error(thermal_relaxation_error(t1, t2, t_1q), _1q, [q])
-                for a, b in cm:
-                    nm.add_quantum_error(err2, _2q, [a, b])
-                    nm.add_quantum_error(err2, _2q, [b, a])
             edges = []
             for a, b in cm:
                 edges += [[a, b], [b, a]]
+            for edge in edges:
+                nm.add_quantum_error(err2, _2q, edge)
             # Idle qubits relax over each DELAY, through the noise pass Aer's
             # own device models attach.
             from qiskit.circuit import Delay
@@ -630,7 +623,7 @@ class ResourceMixin(ApplicationsHost):
             self.io.writeln(f"DEVICE {topo}: {n} qubits, T1={t1 * 1e6:.0f}us T2={t2 * 1e6:.0f}us, "
                             f"thermal noise + coupling map loaded")
         except Exception as e:
-            self.io.writeln(f"?DEVICE ERROR: {e}")
+            self.io.writeln(f"?DEVICE ERROR: {explain(e)}")
 
     def cmd_optimize(self, rest: str = '') -> None:
         """OPTIMIZE [level] — transpile the program and report the reduction.
@@ -658,7 +651,7 @@ class ResourceMixin(ApplicationsHost):
                 self.io.writeln(f"    increased depth by {-dd} (basis/routing constraints outweigh the gains)")
             self.variables['_OPT_DEPTH'] = opt.depth()
         except Exception as e:
-            self.io.writeln(f"?OPTIMIZE ERROR: {e}")
+            self.io.writeln(f"?OPTIMIZE ERROR: {explain(e)}")
 
 
 # ---------------------------------------------------------------------------
@@ -745,7 +738,7 @@ class HardwareMixin(ApplicationsHost):
         except KeyboardInterrupt:
             self.io.writeln("\n?STOPPED WAITING: the job keeps its place; QPU JOB <id> collects it")
         except Exception as e:
-            self.io.writeln(f"?QPU ERROR: {e}")
+            self.io.writeln(f"?QPU ERROR: {explain(e)}")
 
     def _qpu_list(self) -> None:
         self.io.writeln("\n  device            qubits  queue  status")
@@ -827,11 +820,15 @@ class HardwareMixin(ApplicationsHost):
         from qiskit.transpiler import generate_preset_pass_manager
 
         from qubasic_core.noise import measured_qubits, on_clock, readout_circuits
-        layout = self._layout_for(n) if self._layout else None
+        # Qiskit chooses a lone circuit's qubits by the calibration as it
+        # compiles; the points of a sweep all go where the busiest does best.
+        layout = (self._layout_for(n) if self._layout else
+                  placement(circuits, backend.target) if len(circuits) > 1 else None)
         bits = None
         with warnings.catch_warnings():                 # a DELAY rounded to the device's clock cycle
             warnings.filterwarnings('ignore', message=r'Duration is rounded', category=UserWarning)
-            isa = generate_preset_pass_manager(backend=backend, optimization_level=1, initial_layout=layout).run(
+            isa = generate_preset_pass_manager(backend=backend, optimization_level=2, initial_layout=layout,
+                                               seed_transpiler=0).run(
                 [on_clock(qc, backend.target) for qc in circuits])
             if self.noise.readout is not None:          # calibrate the qubits the results are read from
                 read = [measured_qubits(qc) for qc in isa]
@@ -852,13 +849,28 @@ class HardwareMixin(ApplicationsHost):
         self._ibm_runs[job.job_id()] = ((sweep[0], values) if sweep and values else None, bits)
         calib = " and 2 readout calibrations" if bits is not None else ""
         if values is None:
-            two = sum(1 for inst in isa[0].data if inst.operation.num_qubits == 2)
+            two = sum(1 for inst in isa[0].data if inst.operation.num_qubits == 2 and inst.operation.name != 'barrier')
             self.io.writeln(f"QPU {name}: job {job.job_id()} queued, {shots} shots{calib}, depth {isa[0].depth()}, "
-                            f"{two} two-qubit gates on the device")
+                            f"{two} two-qubit gate{'s' * (two != 1)} on the device")
         else:
             self.io.writeln(f"QPU {name}: job {job.job_id()} queued, {len(values)} points of {shots} shots{calib} "
                             f"in one job, depth up to {max(c.depth() for c in isa[:len(values)])} on the device")
+        self.io.writeln(f"  on {placed_on(circuits[-1], isa[len(circuits) - 1])}")
         self._qpu_collect(job)
+
+    @staticmethod
+    def _qpu_seconds(job: Any) -> float | None:
+        """The QPU time a finished job took, which the service settles some
+        seconds after it hands over the result; None when it does not."""
+        for wait in (1, 1, 2, 3, 4, 0):
+            try:
+                seconds = float(job.usage() or 0)
+            except Exception:
+                return None
+            if seconds > 0:
+                return seconds
+            time.sleep(wait)
+        return None
 
     def _qpu_collect(self, job: Any) -> None:
         """Wait for a job, then keep and show its histogram, or for a sweep
@@ -890,14 +902,7 @@ class HardwareMixin(ApplicationsHost):
             except ValueError as e:
                 self.io.writeln(f"  (readout not corrected: {e})")
         self.last_counts = counts[-1]
-        seconds = None
-        try:
-            seconds = float(job.usage())
-        except Exception:
-            try:
-                seconds = float(job.metrics()['usage']['quantum_seconds'])
-            except Exception:
-                pass
+        seconds = self._qpu_seconds(job)
         spent = f", {seconds:.1f} s of QPU time" if seconds is not None else ""
         device = job.backend().name if callable(getattr(job, 'backend', None)) else '?'
         shots = sum(counts[-1].values())

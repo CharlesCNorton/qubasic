@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from qubasic_core.engine import MAX_INCLUDE_DEPTH
+from qubasic_core.engine import MAX_INCLUDE_DEPTH, explain
 from qubasic_core.expression import BasicArray, Record, text_of
 from qubasic_core.host import LanguageHost
 from qubasic_core.parser import (
@@ -303,7 +303,7 @@ class EditingMixin(LanguageHost):
                 self.io.writeln("?USAGE: LET <var> = <expr>")
                 return
         except ValueError as e:
-            self.io.writeln(f"?{e}")
+            self.io.writeln(f"?{explain(e)}")
             return
         self.io.writeln(f"{label} = {shown!r}" if isinstance(shown, str) else f"{label} = {shown}")
 
@@ -630,7 +630,7 @@ class ProgramMgmtMixin(LanguageHost):
         try:
             path = self._sanitize_path(path)
         except ValueError as e:
-            self.io.writeln(f"?CHAIN ERROR: {e}")
+            self.io.writeln(f"?CHAIN ERROR: {explain(e)}")
             return
         path = self._find_qb_file(path)
         if not os.path.isfile(path):
@@ -639,7 +639,7 @@ class ProgramMgmtMixin(LanguageHost):
         try:
             self._replace_program(path, keep=True)
         except (OSError, ValueError) as e:
-            self.io.writeln(f"?CHAIN ERROR: {e}")
+            self.io.writeln(f"?CHAIN ERROR: {explain(e)}")
             return
         self.io.writeln(f"CHAINED {path}")
         if self.program:
@@ -655,7 +655,7 @@ class ProgramMgmtMixin(LanguageHost):
         try:
             path = self._sanitize_path(path)
         except ValueError as e:
-            self.io.writeln(f"?MERGE ERROR: {e}")
+            self.io.writeln(f"?MERGE ERROR: {explain(e)}")
             return
         path = self._find_qb_file(path)
         if not os.path.isfile(path):
@@ -868,7 +868,7 @@ class PersistenceMixin(LanguageHost):
         try:
             path = self._sanitize_path(rest)
         except ValueError as e:
-            self.io.writeln(f"?SAVE ERROR: {e}")
+            self.io.writeln(f"?SAVE ERROR: {explain(e)}")
             return
         checked = self._check_agent_path(path, "SAVE")
         if checked is None:
@@ -883,7 +883,7 @@ class PersistenceMixin(LanguageHost):
                         f.write(f"{num} {self.program[num]}\n")
                 self.io.writeln(f"SAVED {len(lines)} lines to {path}")
             except OSError as e:
-                self.io.writeln(f"?SAVE ERROR: {e}")
+                self.io.writeln(f"?SAVE ERROR: {explain(e)}")
             return
         if not path.endswith('.qb'):
             path += '.qb'
@@ -961,7 +961,7 @@ class PersistenceMixin(LanguageHost):
                     f.write(f"{num} {self.program[num]}\n")
             self.io.writeln(f"SAVED {len(saved)} lines to {path}")
         except Exception as e:
-            self.io.writeln(f"?SAVE ERROR: {e}")
+            self.io.writeln(f"?SAVE ERROR: {explain(e)}")
 
     def _device_lines(self) -> list[str]:
         """The session lines that rebuild the noise model, device model and
@@ -1042,7 +1042,7 @@ class PersistenceMixin(LanguageHost):
             before = self.num_qubits, self.shots
             self._replace_program(path)
         except Exception as e:
-            self.io.writeln(f"?LOAD ERROR: {e}")
+            self.io.writeln(f"?LOAD ERROR: {explain(e)}")
             return False
         if say:
             self.io.writeln(f"LOADED {path} ({len(self.program)} lines)")
@@ -1074,7 +1074,7 @@ class PersistenceMixin(LanguageHost):
         try:
             path = self._sanitize_path(rest)
         except ValueError as e:
-            self.io.writeln(f"?INCLUDE ERROR: {e}")
+            self.io.writeln(f"?INCLUDE ERROR: {explain(e)}")
             return
         path = self._find_qb_file(path)
         if not os.path.isfile(path):
@@ -1118,7 +1118,7 @@ class PersistenceMixin(LanguageHost):
         try:
             path = self._sanitize_path(path)
         except ValueError as e:
-            self.io.writeln(f"?IMPORT ERROR: {e}")
+            self.io.writeln(f"?IMPORT ERROR: {explain(e)}")
             return
         path = self._find_qb_file(path)
         if not os.path.isfile(path):
@@ -1186,7 +1186,7 @@ class PersistenceMixin(LanguageHost):
             else:
                 self.io.writeln("  No .qb or .bas files found")
         except Exception as e:
-            self.io.writeln(f"?DIR ERROR: {e}")
+            self.io.writeln(f"?DIR ERROR: {explain(e)}")
 
     def _qb_search_dirs(self) -> list[str]:
         """Directories searched for .qb files: cwd then QUBASIC_PATH entries."""

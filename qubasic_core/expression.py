@@ -19,6 +19,7 @@ from functools import lru_cache
 from itertools import product
 from typing import Any, Callable, NamedTuple
 
+from qubasic_core.engine import explain
 from qubasic_core.host import LanguageHost
 
 # ---------------------------------------------------------------------------
@@ -2387,7 +2388,7 @@ def _apply(name: str, fn: Any, args: list) -> Any:
     try:
         value = fn(*args)
     except ValueError as e:
-        raise ValueError(f"{name}: {e}") from None
+        raise ValueError(f"{name}: {explain(e)}") from None
     except ZeroDivisionError:
         raise ValueError("DIVISION BY ZERO") from None
     if type(value) is float and any(type(a) is Double for a in args) and name.upper() != 'CSNG':
@@ -2508,6 +2509,11 @@ class ExpressionMixin(LanguageHost):
             except ImportError:
                 return lambda x=0: 0
         return None
+
+    def _impure_function(self, up: str) -> bool:
+        """Whether `up` names a built-in that reads more than its arguments:
+        RND, the clock, the keyboard, files, memory or the screen."""
+        return up in _ZERO_ARG or up not in _builtin_table(self._SAFE_FUNCS) and self._builtin(up) is not None
 
     def _function_lines(self) -> Any:
         """The compiled program FUNCTION bodies run from (with the FUNCTION

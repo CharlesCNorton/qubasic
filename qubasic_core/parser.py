@@ -44,6 +44,48 @@ GATE_ALIASES = {
     'CNOT': 'CX', 'TOFFOLI': 'CCX', 'FREDKIN': 'CSWAP',
 }
 
+# What HELP and the reference say of each gate: its operands and what it does.
+GATE_HELP: dict[str, tuple[str, str]] = {
+    'H': ('q', 'turns 0 into an equal mix of 0 and 1, and back (Hadamard)'),
+    'X': ('q', 'flips the qubit: 0 becomes 1 and 1 becomes 0'),
+    'Y': ('q', 'flips the qubit and its phase'),
+    'Z': ('q', 'flips the sign of the 1 part'),
+    'S': ('q', 'turns the phase of the 1 part by a quarter circle, PI/2'),
+    'T': ('q', 'turns the phase of the 1 part by an eighth of a circle, PI/4'),
+    'SDG': ('q', 'undoes S'),
+    'TDG': ('q', 'undoes T'),
+    'SX': ('q', 'half an X: two in a row make one'),
+    'SXDG': ('q', 'undoes SX'),
+    'ID': ('q', 'leaves the qubit as it is'),
+    'RX': ('theta, q', 'turns the qubit by theta radians about the x axis'),
+    'RY': ('theta, q', 'turns the qubit by theta radians about the y axis: from 0, it then reads 1 with chance SIN(theta/2)^2'),
+    'RZ': ('theta, q', 'turns the qubit by theta radians about the z axis, which changes its phase alone'),
+    'P': ('theta, q', 'turns the phase of the 1 part by theta radians'),
+    'U': ('theta, phi, lambda, q', 'any one-qubit gate: RZ lambda, then RY theta, then RZ phi, up to a phase'),
+    'CX': ('c, t', 'flips t when c is 1'),
+    'CZ': ('c, t', 'flips the sign when both qubits are 1'),
+    'CY': ('c, t', 'applies Y to t when c is 1'),
+    'CH': ('c, t', 'applies H to t when c is 1'),
+    'SWAP': ('a, b', 'exchanges two qubits'),
+    'DCX': ('a, b', 'CX a, b and then CX b, a'),
+    'ISWAP': ('a, b', 'exchanges two qubits and turns the phase by PI/2 where they differ'),
+    'ECR': ('a, b', 'the echoed cross-resonance gate some IBM devices are built on; a CX up to one-qubit gates'),
+    'CS': ('c, t', 'applies S to t when c is 1'),
+    'CSDG': ('c, t', 'applies SDG to t when c is 1'),
+    'CSX': ('c, t', 'applies SX to t when c is 1'),
+    'CRX': ('theta, c, t', 'applies RX theta to t when c is 1'),
+    'CRY': ('theta, c, t', 'applies RY theta to t when c is 1'),
+    'CRZ': ('theta, c, t', 'applies RZ theta to t when c is 1'),
+    'CP': ('theta, c, t', 'turns the phase by theta radians when both qubits are 1'),
+    'RXX': ('theta, a, b', 'couples two qubits: EXP(-i theta/2 XX)'),
+    'RYY': ('theta, a, b', 'couples two qubits: EXP(-i theta/2 YY)'),
+    'RZZ': ('theta, a, b', 'couples two qubits: EXP(-i theta/2 ZZ)'),
+    'RZX': ('theta, a, b', 'couples two qubits: EXP(-i theta/2 ZX), Z on a and X on b'),
+    'CCX': ('a, b, t', 'flips t when a and b are both 1'),
+    'CSWAP': ('c, a, b', 'exchanges a and b when c is 1'),
+    'CCZ': ('a, b, c', 'flips the sign when all three qubits are 1'),
+}
+
 
 # ---------------------------------------------------------------------------
 # Pre-compiled regex patterns for the QUBASIC parser.
@@ -1170,6 +1212,7 @@ BASIC_STATEMENTS = frozenset("""
     RESTORE RESUME RETURN RMDIR RSET RUN SCREEN SEEK SELECT SHARED SHELL SLEEP SOUND STATIC STOP STRIG SUB
     SWAP SYSTEM TIMER TROFF TRON TYPE UNLOCK VIEW WAIT WEND WHILE WIDTH WINDOW WRITE
 """.split())
+_RE_COMPARES = re.compile(r'(?:ELSEIF|WRITE)\s*\(', re.IGNORECASE)
 _RE_TIGHT = re.compile(r'([A-Za-z]+)(?=["(&#+-]|\.\d+\b)')
 _RE_GO = re.compile(r'\bGO\s+(TO|SUB)\b', re.IGNORECASE)
 
@@ -1180,7 +1223,7 @@ def spaced(text: str) -> str:
     array of a statement's name, as in data(1) = 5, stays an array.)"""
     m = _RE_TIGHT.match(text)
     if m and m.group(1).upper() in BASIC_STATEMENTS and (
-            m.group(1).upper() in ('IF', 'ELSEIF', 'WHILE', 'PRINT') or not RE_IMPLICIT_ASSIGN.match(text)):
+            m.group(1).upper() in ('IF', 'ELSEIF', 'WHILE', 'PRINT', 'WRITE') or not RE_IMPLICIT_ASSIGN.match(text)):
         text = f'{m.group(1)} {text[m.end():]}'
     if _RE_GO.search(text) and not (_RE_DATA_START.match(text) or _RE_REM_START.match(text) or text[:1] == "'"):
         pieces = text.split('"')
@@ -1383,7 +1426,8 @@ def parse_stmt(raw: str) -> Stmt:
     # A line whose lvalue is followed by a single '=' is an assignment, even
     # when it collides with a gate name (X = 5 is "assign X", not the X gate).
     # Tried before gate dispatch so bare assignment works as in every BASIC.
-    if RE_IMPLICIT_ASSIGN.match(text):
+    # ELSEIF (a) = b THEN and WRITE (a) = b compare.
+    if RE_IMPLICIT_ASSIGN.match(text) and not _RE_COMPARES.match(text):
         result = _handle_let(f"LET {text}", raw)
         if result is not None:
             return result

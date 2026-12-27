@@ -348,7 +348,7 @@ def build_reference() -> str:
     from qubasic_core import machine
     from qubasic_core import parser as catalog
     from qubasic_core.expression import ExpressionMixin
-    from qubasic_core.parser import GATE_ALIASES, GATE_TABLE
+    from qubasic_core.parser import GATE_ALIASES, GATE_HELP, GATE_TABLE
     from qubasic_core.terminal import QubasicTerminal
 
     out = ['# QUBASIC reference', '',
@@ -395,10 +395,10 @@ def build_reference() -> str:
         aliases.setdefault(canonical, []).append(alias)
     out += ['## Gates', '', 'Parameters come first, then qubits: `RX theta, q`, `CRZ theta, c, t`, '
             '`U theta, phi, lambda, q`.', '',
-            '| Gate | Parameters | Qubits | Aliases |', '|---|---|---|---|']
+            '| Gate | What it does | Also |', '|---|---|---|']
     for gate in sorted(g for g in GATE_TABLE if g not in GATE_ALIASES):
-        n_params, n_qubits = GATE_TABLE[gate]
-        out.append(f"| {gate} | {n_params} | {n_qubits} | {', '.join(sorted(aliases.get(gate, [])))} |")
+        operands, does = GATE_HELP[gate]
+        out.append(f"| `{gate} {operands}` | {does} | {', '.join(sorted(aliases.get(gate, [])))} |")
     out.append('')
 
     consts = sorted({k.upper() for k in ExpressionMixin._SAFE_CONSTS})

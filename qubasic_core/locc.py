@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from qubasic_core.engine import RAM_BUDGET_FRACTION, ExecResult, QubasicRangeError
+from qubasic_core.engine import RAM_BUDGET_FRACTION, ExecResult, QubasicRangeError, explain
 from qubasic_core.expression import Bit, Scope, snapshot
 from qubasic_core.host import SimulationHost
 from qubasic_core.parser import RE_CTRL, RE_INV, RE_SEND, RE_SHARE
@@ -516,7 +516,7 @@ class LOCCCommandsMixin(SimulationHost):
             self._locc_engine.share(reg1, q1, reg2, q2)
             self.io.writeln(f"  Bell pair |Phi+> created: {reg1}[{q1}] <-> {reg2}[{q2}]")
         except RuntimeError as e:
-            self.io.writeln(f"?{e}")
+            self.io.writeln(f"?{explain(e)}")
 
     def cmd_loccinfo(self) -> None:
         """LOCCINFO — protocol metrics of the last LOCC run."""
@@ -669,7 +669,7 @@ class LOCCExecutionMixin(SimulationHost):
             try:
                 send_ip = self._locc_execute_program(sorted_lines, stop_before_send=True)
             except (RuntimeError, ValueError) as e:
-                self.io.writeln(f"?RUNTIME ERROR: {e}")
+                self.io.writeln(f"?RUNTIME ERROR: {explain(e)}")
                 return
 
         # Snapshot state after prefix
@@ -700,7 +700,7 @@ class LOCCExecutionMixin(SimulationHost):
                 self._locc_execute_program(sorted_lines, start_ip=send_ip)
             except (RuntimeError, ValueError) as e:
                 self.io = real_io
-                self.io.writeln(f"?RUNTIME ERROR: {e}")
+                self.io.writeln(f"?RUNTIME ERROR: {explain(e)}")
                 return
             finally:
                 self.io = real_io
@@ -779,7 +779,7 @@ class LOCCExecutionMixin(SimulationHost):
                     self._locc_execute_program(sorted_lines)
                 except (RuntimeError, ValueError) as e:
                     self.io = real_io
-                    self.io.writeln(f"?RUNTIME ERROR: {e}")
+                    self.io.writeln(f"?RUNTIME ERROR: {explain(e)}")
                     return
                 finally:
                     self.io = real_io
@@ -815,7 +815,7 @@ class LOCCExecutionMixin(SimulationHost):
         try:
             self._locc_execute_program(sorted_lines)
         except (RuntimeError, ValueError) as e:
-            self.io.writeln(f"?RUNTIME ERROR: {e}")
+            self.io.writeln(f"?RUNTIME ERROR: {explain(e)}")
             return
 
         if self._build_saw_measure:
@@ -876,7 +876,7 @@ class LOCCExecutionMixin(SimulationHost):
                 except Exception as e:
                     handler = self._handle_error(e, prog.lines[ctx.ip], prog, ctx.ip)
                     if handler is None:
-                        raise RuntimeError(f"LINE {prog.lines[ctx.ip]}: {e}") from None
+                        raise RuntimeError(f"LINE {prog.lines[ctx.ip]}: {explain(e)}") from None
                     ctx.ip = handler
                     continue
                 if result is ExecResult.END:

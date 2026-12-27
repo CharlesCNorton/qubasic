@@ -6,6 +6,7 @@ satisfy, the execution context and the progress spinner.
 from __future__ import annotations
 
 import os
+import re
 import sys
 from collections import OrderedDict
 from collections.abc import Iterator, MutableMapping
@@ -139,6 +140,39 @@ class QubasicIOError(QubasicError):
 
 class QubasicUndefinedError(QubasicError):
     """Reference to undefined name."""
+
+
+_PYTHON_MESSAGES: tuple[tuple[re.Pattern[str], str], ...] = tuple((re.compile(p), said) for p, said in (
+    (r"invalid literal for int\(\) with base \d+: ''", 'a whole number is missing'),
+    (r"invalid literal for int\(\) with base \d+: (.+)", r'\1 is not a whole number'),
+    (r"could not convert string to float: ''", 'a number is missing'),
+    (r"could not convert string to float: (.+)", r'\1 is not a number'),
+    (r'cannot convert float (NaN|infinity) to integer', 'the value is not a finite number'),
+    (r'math domain error|expected a positive input.*|expected a nonnegative input.*',
+     'ILLEGAL FUNCTION CALL: outside what the function takes'),
+    (r'math range error', 'OVERFLOW'),
+    (r'(list|tuple|string) index out of range|not enough values to unpack.*', 'too few arguments'),
+    (r'too many values to unpack.*', 'too many arguments'),
+    (r'.*missing \d+ required positional argument.*', 'too few arguments'),
+    (r'.*takes .*argument.*given\)?', 'the wrong number of arguments'),
+    (r'setting an array element with a sequence.*', 'the rows are not lists of numbers of one length'),
+    (r'unsupported operand type.*|bad operand type.*|.* not supported between instances.*', 'TYPE MISMATCH'),
+))
+
+
+def explain(e: BaseException) -> str:
+    """An exception's message for the person at the prompt: its own, or for
+    one Python raised about an argument what was wrong with the argument."""
+    if isinstance(e, KeyError) and len(e.args) == 1:
+        return f"unknown name {e.args[0]}"
+    text = str(e)
+    if len(text) > 1 and text[0] == text[-1] == "'" and type(e).__module__.startswith('qiskit'):
+        text = text[1:-1]
+    for pattern, said in _PYTHON_MESSAGES:
+        m = pattern.fullmatch(text)
+        if m:
+            return m.expand(said)
+    return text
 
 
 # The names these classes had before, for code that imports them.

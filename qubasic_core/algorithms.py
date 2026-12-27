@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 
 import numpy as np
 
+from qubasic_core.engine import explain
 from qubasic_core.host import ApplicationsHost
 from qubasic_core.parser import split_operands
 
@@ -588,7 +589,7 @@ class OptimizeMixin(ApplicationsHost):
         try:
             best, fval = optimizer(f, x0, iters, step)
         except Exception as e:
-            self.io.writeln(f"?MINIMIZE ERROR: {e}")
+            self.io.writeln(f"?MINIMIZE ERROR: {explain(e)}")
             return
         for name, val in zip(params, best):
             self.variables[name] = float(val)
@@ -692,7 +693,7 @@ class EstimationMixin(ApplicationsHost):
             self.io.writeln(f"  IQPE phase = {phase:.6f}  (bits {''.join(map(str, phase_bits))})")
             self.variables['_IQPE'] = phase
         except Exception as e:
-            self.io.writeln(f"?IQPE ERROR: {e}")
+            self.io.writeln(f"?IQPE ERROR: {explain(e)}")
 
     def cmd_ampest(self, rest: str) -> None:
         """AMPEST [m] <good> [SHOTS n] — amplitude estimation of the program's state.
@@ -727,7 +728,7 @@ class EstimationMixin(ApplicationsHost):
             self.variables['_AMPEST'] = a_hat
             self.variables['_AMPEST_SIGMA'] = sigma
         except Exception as e:
-            self.io.writeln(f"?AMPEST ERROR: {e}")
+            self.io.writeln(f"?AMPEST ERROR: {explain(e)}")
 
     def _mlae(self, good_spec: str, m: int, shots: int) -> tuple[float, float, float | None, list[int]]:
         """Maximum-likelihood amplitude estimation (Suzuki et al., 2020).
@@ -937,7 +938,7 @@ class QMLMixin(ApplicationsHost):
             self.io.writeln(f"  Quantum kernel K(x,y) = {k:.6f}")
             self.variables['_QKERNEL'] = float(k)
         except Exception as e:
-            self.io.writeln(f"?QKERNEL ERROR: {e}")
+            self.io.writeln(f"?QKERNEL ERROR: {explain(e)}")
 
 
 # ---------------------------------------------------------------------------
@@ -1082,7 +1083,7 @@ class PhaseMixin(ApplicationsHost):
             self.variables['_QPE_EXACT'] = float(evals[0])
             self.variables['_QPE_OVERLAP'] = overlap
         except Exception as e:
-            self.io.writeln(f"?QPE ERROR: {e}")
+            self.io.writeln(f"?QPE ERROR: {explain(e)}")
 
     def cmd_qcount(self, rest: str) -> None:
         """QCOUNT <bits> [<bits> ...] [BITS n] [SHOTS s] — quantum counting of marked states."""
@@ -1116,7 +1117,7 @@ class PhaseMixin(ApplicationsHost):
             self.variables['_QCOUNT'] = estimate
             self.variables['_QCOUNT_EXACT'] = len(targets)
         except Exception as e:
-            self.io.writeln(f"?QCOUNT ERROR: {e}")
+            self.io.writeln(f"?QCOUNT ERROR: {explain(e)}")
 
 
 # ---------------------------------------------------------------------------
@@ -1225,7 +1226,7 @@ class OracleMixin(ApplicationsHost):
                 self._write_program(n, lines)
                 self.io.writeln(f"    PROGRAM: {len(lines)} lines written (QUBITS {n})")
         except Exception as e:
-            self.io.writeln(f"?GROVER ERROR: {e}")
+            self.io.writeln(f"?GROVER ERROR: {explain(e)}")
 
     def cmd_simon(self, rest: str) -> None:
         """SIMON <secret bits> [SHOTS n] — Simon's algorithm: recover a hidden XOR period."""
@@ -1279,7 +1280,7 @@ class OracleMixin(ApplicationsHost):
                             f"the secret)")
             self.variables['_SIMON_OK'] = -1 if ok else 0
         except Exception as e:
-            self.io.writeln(f"?SIMON ERROR: {e}")
+            self.io.writeln(f"?SIMON ERROR: {explain(e)}")
 
     def cmd_dj(self, rest: str) -> None:
         """DJ <n> CONSTANT|BALANCED [SEED s] [SHOTS k] — Deutsch-Jozsa: one query tells constant from balanced.
@@ -1686,7 +1687,7 @@ class VariationalMixin(ApplicationsHost):
             if opts.get('program'):
                 self._qaoa_program(n, terms, gammas, betas)
         except Exception as e:
-            self.io.writeln(f"?QAOA ERROR: {e}")
+            self.io.writeln(f"?QAOA ERROR: {explain(e)}")
 
     def _qaoa_program(self, n: int, terms: list, gammas: np.ndarray, betas: np.ndarray) -> None:
         """Write the optimized QAOA circuit as a program (one-, two- and
@@ -1812,7 +1813,7 @@ class VariationalMixin(ApplicationsHost):
             if opts.get('program'):
                 self._vqe_program(n, layers, params, kind, name)
         except Exception as e:
-            self.io.writeln(f"?VQE ERROR: {e}")
+            self.io.writeln(f"?VQE ERROR: {explain(e)}")
 
     def _vqe_uccsd(self, name: str, op: Any, opts: dict[str, Any]) -> None:
         """VQE with the UCCSD ansatz on a MOLECULE Hamiltonian, in the space
@@ -2053,7 +2054,7 @@ class FactoringMixin(ApplicationsHost):
                     return
             self.io.writeln("  no factor found (retry, or give another a)")
         except Exception as e:
-            self.io.writeln(f"?SHOR ERROR: {e}")
+            self.io.writeln(f"?SHOR ERROR: {explain(e)}")
 
     def _shor_circuit_phases(self, a: int, N: int, shots: int) -> list:
         """Run the order-finding circuit; (phase, count) pairs, most frequent first."""
@@ -2459,7 +2460,7 @@ class HHLMixin(ApplicationsHost):
             self.variables['_HHL_SUCCESS'] = float(success)
             self.arrays['_HHL_X'] = [complex(v) for v in x_q]
         except Exception as e:
-            self.io.writeln(f"?HHL ERROR: {e}")
+            self.io.writeln(f"?HHL ERROR: {explain(e)}")
 
     def _hhl_solve(self, A: np.ndarray, b: np.ndarray, w: np.ndarray, V: np.ndarray, nclock: int) -> tuple[np.ndarray, float]:
         """Build and simulate the HHL circuit for a Hermitian A of size 2^k;

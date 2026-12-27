@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 
+from qubasic_core.engine import explain
 from qubasic_core.host import ApplicationsHost
 
 # ---------------------------------------------------------------------------
@@ -497,13 +498,13 @@ class CodesMixin(ApplicationsHost):
                 m = int(parts[2]) if len(parts) > 2 else 6
                 self._qec_show_bb(l, m)
             except Exception as e:
-                self.io.writeln(f"?QEC ERROR: {e}")
+                self.io.writeln(f"?QEC ERROR: {explain(e)}")
             return
         try:
             d = int(parts[1]) if len(parts) > 1 else 3
             code = self._qec_code(parts[0], d)
         except Exception as e:
-            self.io.writeln(f"?QEC ERROR: {e}")
+            self.io.writeln(f"?QEC ERROR: {explain(e)}")
             return
         self.io.writeln(f"\n  {code['name']}: {code['n']} data qubits, distance {code['d']}")
         self.io.writeln(f"  Stabilizers ({len(code['stab'])}):")
@@ -554,7 +555,7 @@ class CodesMixin(ApplicationsHost):
                             "    output error: none observed")
             self.variables['_DISTILL_POUT'] = p_out
         except Exception as e:
-            self.io.writeln(f"?DISTILL ERROR: {e}")
+            self.io.writeln(f"?DISTILL ERROR: {explain(e)}")
 
 
 # ---------------------------------------------------------------------------
@@ -1643,7 +1644,7 @@ class RatesMixin(ApplicationsHost):
             self.io.writeln(f"  Logical error rate = {ler:.6f}")
             self.variables['_LER'] = ler
         except Exception as e:
-            self.io.writeln(f"?LOGICAL_ERROR_RATE ERROR: {e}")
+            self.io.writeln(f"?LOGICAL_ERROR_RATE ERROR: {explain(e)}")
 
     def cmd_threshold(self, rest: str) -> None:
         """THRESHOLD <code> <p1> <p2> <steps> [d1 d2 ...] [TRIALS n] [LOOKUP|MATCH|UF|MWPM|BP|PHENOM|CIRCUIT] — logical error rate against p for several distances, and the threshold where they cross.
@@ -1723,7 +1724,7 @@ class RatesMixin(ApplicationsHost):
                 self.io.writeln(f"  Threshold estimate: p = {crossing:.4f} (d={shown[0]} and d={shown[-1]} cross)")
                 self.variables['_THRESHOLD'] = crossing
         except Exception as e:
-            self.io.writeln(f"?THRESHOLD ERROR: {e}")
+            self.io.writeln(f"?THRESHOLD ERROR: {explain(e)}")
 
     @staticmethod
     def _threshold_crossing(ps: list[float], table: list[list[float]]) -> float | None:

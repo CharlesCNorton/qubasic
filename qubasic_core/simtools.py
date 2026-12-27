@@ -5,10 +5,11 @@ coupling-map topologies and the gate backends.
 
 from __future__ import annotations
 
+import functools
 import itertools
 import os
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 import numpy as np
@@ -413,6 +414,24 @@ _GATE_CONSTANTS: dict[str, np.ndarray] = {
 }
 
 
+def written_out(qc: Any, keep: Callable[[Any], bool]) -> Iterator[tuple[Any, list[Any], list[Any], float]]:
+    """(operation, qubits, clbits, global phase) of a circuit in order, each
+    operation `keep` turns down replaced by its definition's as far down as
+    needed. A definition's own phase comes on an entry without an operation."""
+    def write(op: Any, qubits: list[Any], clbits: list[Any]) -> Iterator[tuple[Any, list[Any], list[Any], float]]:
+        body = None if keep(op) else op.definition
+        if body is None:
+            yield op, qubits, clbits, 0.0
+            return
+        if body.global_phase:
+            yield None, [], [], body.global_phase
+        for sub in body.data:
+            yield from write(sub.operation, [qubits[body.find_bit(q).index] for q in sub.qubits],
+                             [clbits[body.find_bit(c).index] for c in sub.clbits])
+    for inst in qc.data:
+        yield from write(inst.operation, list(inst.qubits), list(inst.clbits))
+
+
 def _np_gate_matrix(name: str, params: tuple[float, ...] = ()) -> np.ndarray:
     """Return the unitary matrix for a named gate via registry lookup."""
     canonical = GATE_ALIASES.get(name, name)
@@ -462,6 +481,19 @@ def _as_tensor(sv: np.ndarray, n_qubits: int) -> np.ndarray:
     return sv.reshape([2] * n_qubits)
 
 
+# States of up to this many qubits take their gates through index tables.
+_TABLE_QUBITS = 10
+
+
+@functools.lru_cache(maxsize=2048)
+def _gate_rows(qubits: tuple[int, ...], n_qubits: int) -> np.ndarray:
+    """The amplitude indices a gate on `qubits` mixes, one row for each value
+    of those qubits (qubits[0] most significant)."""
+    index = np.arange(1 << n_qubits).reshape([2] * n_qubits)
+    axes = [n_qubits - 1 - q for q in qubits]
+    return np.moveaxis(index, axes, range(len(axes))).reshape(1 << len(axes), -1)
+
+
 def _apply_gate_inplace(
     sv: np.ndarray, matrix: np.ndarray, qubits: list[int], n_qubits: int,
 ) -> np.ndarray:
@@ -474,6 +506,10 @@ def _apply_gate_inplace(
     """
     k = len(qubits)
     if k == 0:
+        return sv
+    if n_qubits <= _TABLE_QUBITS and sv.ndim == 1:
+        rows = _gate_rows(tuple(qubits), n_qubits)
+        sv[rows] = np.asarray(matrix, dtype=sv.dtype) @ sv[rows]
         return sv
     psi = _as_tensor(sv, n_qubits)
     axes = [n_qubits - 1 - q for q in qubits]
@@ -506,30 +542,36 @@ def _marginal_p1(sv: np.ndarray, qubit: int, n_qubits: int) -> float:
     return _subspace_norm2(_as_tensor(sv, n_qubits), n_qubits, n_qubits - 1 - qubit, 1)
 
 
-def _measure_inplace(sv: np.ndarray, qubit: int, n_qubits: int) -> int:
+def _measure_inplace(sv: np.ndarray, qubit: int, n_qubits: int,
+                     draw: Callable[[Sequence[float]], int] | None = None) -> int:
     """Born-rule measurement of one qubit; collapses sv in place.
 
-    Draws from numpy's global generator (so SEED reproduces runs). When both
-    marginals underflow, the state resets to |0...0> and the outcome is 0.
+    The outcome is draw((p0, 1)), or by default comes from numpy's global
+    generator (so SEED reproduces runs). When both marginals underflow, the
+    state resets to |0...0> and the outcome is 0.
     """
-    psi = _as_tensor(sv, n_qubits)
-    ax = n_qubits - 1 - qubit
-    p0 = _subspace_norm2(psi, n_qubits, ax, 0)
-    p1 = _subspace_norm2(psi, n_qubits, ax, 1)
+    if sv.size <= _CHUNK_AMPS and sv.ndim == 1:
+        psi = sv.reshape(-1, 2, 1 << qubit)
+        parts = [[psi[:, 0]], [psi[:, 1]]]
+    else:
+        psi = _as_tensor(sv, n_qubits)
+        ax = n_qubits - 1 - qubit
+        parts = [list(_blocks(psi, n_qubits, pinned={ax: v})) for v in (0, 1)]
+    p0, p1 = (sum(float(np.vdot(block, block).real) for block in half) for half in parts)
     total = p0 + p1
     if total < 1e-300:
         sv[...] = 0
         sv[0] = 1.0
         return 0
-    outcome = 0 if np.random.random() < p0 / total else 1
+    outcome = draw((p0 / total, 1.0)) if draw is not None else int(np.random.random() >= p0 / total)
     if outcome == 0 and p0 < 1e-300:
         outcome = 1
     elif outcome == 1 and p1 < 1e-300:
         outcome = 0
     scale = 1.0 / np.sqrt(p0 if outcome == 0 else p1)
-    for block in _blocks(psi, n_qubits, pinned={ax: 1 - outcome}):
+    for block in parts[1 - outcome]:
         block[...] = 0
-    for block in _blocks(psi, n_qubits, pinned={ax: outcome}):
+    for block in parts[outcome]:
         block *= scale
     return outcome
 
@@ -651,7 +693,7 @@ def clifford_table(matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
     return table
 
 
-def pauli_mixture(ops: Sequence[np.ndarray]) -> tuple[np.ndarray, np.ndarray] | None:
+def pauli_mixture(ops: Sequence[np.ndarray]) -> tuple[list[float], np.ndarray] | None:
     """A channel given by Kraus operators on k <= 3 qubits as a mixture of
     Paulis, (cumulative probabilities, Pauli codes), when its chi matrix in
     the Pauli basis is diagonal; None for any other channel."""
@@ -666,7 +708,7 @@ def pauli_mixture(ops: Sequence[np.ndarray]) -> tuple[np.ndarray, np.ndarray] | 
         return None
     codes = np.flatnonzero(probs > 1e-15)
     weights = probs[codes] / probs[codes].sum()
-    return np.cumsum(weights), codes
+    return np.cumsum(weights).tolist(), codes
 
 
 class Tableau:

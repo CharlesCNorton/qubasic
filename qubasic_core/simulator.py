@@ -5,14 +5,19 @@ programs that read measurement results.
 
 from __future__ import annotations
 
+import copy
+import functools
 import re
 import sys
 import time
-from collections.abc import Callable, Sequence
+from bisect import bisect_right
+from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from qiskit import QuantumCircuit, transpile
+from qiskit.circuit import Gate
 from qiskit_aer import AerSimulator
 
 from qubasic_core.circuits import _feedforward_test
@@ -28,21 +33,85 @@ from qubasic_core.engine import (
     QubasicRangeError,
     RunReport,
     _RichTable,
+    explain,
 )
 from qubasic_core.expression import Bit, NameSet, Scope, snapshot
 from qubasic_core.host import SimulationHost
 from qubasic_core.noise import (
+    _1Q,
+    _2Q,
+    NOISY_GATES,
     Defect,
+    DeviceNoise,
     attach_defects,
     delay_us,
     fold_circuit,
     for_qubits,
     mark_defects,
     measured_qubits,
+    noise_name,
     on_clock,
 )
-from qubasic_core.parser import GATE_ALIASES, MeasureStmt
+from qubasic_core.parser import (
+    GATE_ALIASES,
+    AssertStmt,
+    BarrierStmt,
+    CallStmt,
+    CaseStmt,
+    DataStmt,
+    DefFnBlockStmt,
+    DefFnStmt,
+    DimStmt,
+    DoStmt,
+    ElseStmt,
+    EndDefStmt,
+    EndFunctionStmt,
+    EndIfStmt,
+    EndSelectStmt,
+    EndStmt,
+    EndSubStmt,
+    EraseStmt,
+    ExitStmt,
+    ForStmt,
+    FunctionStmt,
+    GateStmt,
+    GosubStmt,
+    GotoStmt,
+    IfJumpStmt,
+    JumpStmt,
+    LetArrayStmt,
+    LetStmt,
+    LetStrStmt,
+    LocalStmt,
+    LoopStmt,
+    MeasStmt,
+    MeasureBasisStmt,
+    MeasureStmt,
+    MidAssignStmt,
+    NextStmt,
+    OnGosubStmt,
+    OnGotoStmt,
+    OptionBaseStmt,
+    PrintStmt,
+    PrintUsingStmt,
+    RawStmt,
+    ReadStmt,
+    RedimStmt,
+    RemStmt,
+    ResetStmt,
+    RestoreStmt,
+    ReturnStmt,
+    SelectCaseStmt,
+    SharedStmt,
+    SubStmt,
+    SwapStmt,
+    SyndromeStmt,
+    UnitaryStmt,
+    WendStmt,
+    WhileStmt,
+)
 from qubasic_core.simtools import (
+    _CHUNK_AMPS,
     _GATE_BUILDERS,
     Tableau,
     _apply_gate_inplace,
@@ -52,6 +121,8 @@ from qubasic_core.simtools import (
     clifford_table,
     is_mixed,
     pauli_mixture,
+    tableau_bytes,
+    written_out,
 )
 
 if TYPE_CHECKING:
@@ -440,11 +511,250 @@ _UNROUTABLE = frozenset({'ccx', 'ccz', 'cswap', 'rccx', 'c3x', 'c3sx', 'rc3x',
                          'unitary', 'diagonal', 'multiplexer', 'initialize'})
 
 
+# ── What the simulator's builds need ──
+#
+# Gates Aer applies as a diagonal matrix. In single precision its Windows
+# builds (0.17 and 0.18) corrupt memory doing that, whether for one of these
+# gates, for several gates fused into a diagonal one, for a circuit's global
+# phase, or for what follows a RESET, a channel or a measurement inside the
+# circuit. A single-precision circuit there takes phase gates in their place
+# and no fusion, and one that cannot do without runs in double precision
+# (_single_holds).
+_DIAGONAL_GATES = frozenset({'s', 'sdg', 't', 'tdg', 'rz', 'rzz', 'diagonal'})
+_FRAGILE_SINGLE = sys.platform == 'win32'
+_BREAK_SINGLE = frozenset({'initialize', 'if_else', 'while_loop', 'for_loop', 'switch_case'})
+_CHANNELS = frozenset({'reset', 'kraus', 'superop', 'quantum_channel', 'roerror'})
+_AER_TARGETS: dict[tuple, Any] = {}
+
+
+@functools.lru_cache(maxsize=None)
+def _plain_gates() -> list[str]:
+    """The gates of the language Aer has, and matrices."""
+    return ['unitary', *NOISY_GATES.intersection(AerSimulator().operation_names)]
+
+
+def _aer_target(backend: AerSimulator) -> Any:
+    """backend.target, kept from one circuit to the next: Aer makes it anew
+    at each read, and the transpiler reads it some eighty times a circuit."""
+    safe = _FRAGILE_SINGLE and getattr(backend.options, 'precision', '') == 'single'
+    key = (backend.options.method, safe, tuple(backend.operation_names))
+    if key not in _AER_TARGETS:
+        target = backend.target
+        if safe:
+            from qiskit.transpiler import Target
+            whole, target = target, Target(num_qubits=target.num_qubits)
+            for name in whole.operation_names:
+                if name not in _DIAGONAL_GATES:
+                    op = whole.operation_from_name(name)
+                    target.add_instruction(op, None if isinstance(op, type) else whole[name], name=name)
+        _AER_TARGETS[key] = target
+    return _AER_TARGETS[key]
+
+
+def _routed_target(backend: AerSimulator, names: Sequence[str], coupling: Sequence[Sequence[int]] | None) -> Any:
+    """The transpiler's target for these gates of the simulator, the two-qubit
+    ones on the coupling map's edges, kept like _aer_target's."""
+    edges = tuple((int(a), int(b)) for a, b in coupling) if coupling else None
+    key = (backend.options.method, tuple(names), edges)
+    if key not in _AER_TARGETS:
+        from qiskit.circuit.library import get_standard_gate_name_mapping
+        from qiskit.transpiler import Target
+        whole, standard = _aer_target(backend), get_standard_gate_name_mapping()
+        wires = sorted({q for edge in edges for q in edge}) if edges else []
+        target = Target(num_qubits=wires[-1] + 1 if wires else None)
+        for name in dict.fromkeys(names):
+            op = whole.operation_from_name(name) if name in whole.operation_names else standard.get(name)
+            if op is None:
+                raise ValueError(f"BASIS: Qiskit has no gate named '{name}'")
+            width = None if isinstance(op, type) or edges is None else op.num_qubits
+            if width in (1, 2) and not name.startswith(('save_', 'set_')) and name != 'barrier':
+                target.add_instruction(op, {(q,): None for q in wires} if width == 1 else dict.fromkeys(edges or ()), name=name)
+            else:
+                target.add_instruction(op, None if isinstance(op, type) else {None: None}, name=name)
+        _AER_TARGETS[key] = target
+    return _AER_TARGETS[key]
+
+
+def _device_with_reads(backend: AerSimulator, device: Any) -> Any:
+    """An IBM device's target with the simulator's instructions that are not
+    gates (saves, channels and the like), which the transpiler would refuse
+    on the device itself. Kept like _aer_target's, with the device it is for."""
+    key = ('device', id(device), backend.options.method)
+    if key not in _AER_TARGETS or _AER_TARGETS[key][0] is not device:
+        whole, target = _aer_target(backend), copy.deepcopy(device)
+        for name in _with_non_gates((), backend):
+            if name in whole.operation_names and name not in target.operation_names:
+                op = whole.operation_from_name(name)
+                target.add_instruction(op, None if isinstance(op, type) else {None: None}, name=name)
+        _AER_TARGETS[key] = device, target
+    return _AER_TARGETS[key][1]
+
+
+def _single_holds(qc: QuantumCircuit, method: str) -> bool:
+    """Whether a Windows build can run the circuit in single precision."""
+    measured = False
+    for inst in qc.data:
+        name = inst.operation.name
+        if name == 'measure':
+            measured = True
+        elif measured and name != 'barrier' or name in _BREAK_SINGLE:
+            return False
+        elif name in _CHANNELS and method != 'density_matrix':
+            return False
+        elif name == 'unitary':
+            m = np.asarray(inst.operation.params[0])
+            if np.allclose(m, np.diag(np.diagonal(m))):
+                return False
+    return True
+
+
+def _keep_conditioned(qc: QuantumCircuit) -> QuantumCircuit:
+    """qc with a value read at its end from the qubits its IFs act on. Aer
+    leaves out qubits that nothing read depends on, and then fails on an IF
+    that acts on one."""
+    on = sorted({qc.find_bit(q).index for inst in qc.data if getattr(inst.operation, 'blocks', ())
+                 for q in inst.qubits})
+    if not on:
+        return qc
+    from qiskit.quantum_info import SparsePauliOp
+    out = qc.copy()
+    out.save_expectation_value(SparsePauliOp('Z' * len(on)), on, label='qb_keep')
+    return out
+
+
+def _without_saves(qc: QuantumCircuit) -> QuantumCircuit:
+    """qc without its SAVE_ statements, for a command that reads the state itself."""
+    out = qc.copy_empty_like()
+    for inst in qc.data:
+        if not inst.operation.name.startswith('save_'):
+            out.append(inst)
+    return out
+
+
+def _phase_in_gates(qc: QuantumCircuit) -> QuantumCircuit:
+    """qc with its global phase as gates: P on a qubit's |1>, then on its |0>."""
+    phase = float(qc.global_phase)
+    if not phase:
+        return qc
+    out = qc.copy_empty_like()
+    out.global_phase = 0
+    for _ in range(2):
+        out.p(phase, 0)
+        out.x(0)
+    for inst in qc.data:
+        out.append(inst)
+    return out
+
+
+def _in_aer_gates(qc: QuantumCircuit, names: Collection[str]) -> QuantumCircuit:
+    """qc with each gate Aer lacks (CH, CS, DCX, ISWAP and others) written out
+    in gates it has, when a matrix gate stands beside them: Qiskit 2.2 to 2.4
+    abort on translating such a circuit."""
+    def used(circuit: QuantumCircuit) -> set[str]:
+        return {name for inst in circuit.data for name in (
+            {inst.operation.name}.union(*(used(block) for block in getattr(inst.operation, 'blocks', ()))))}
+
+    def write(circuit: QuantumCircuit) -> QuantumCircuit:
+        out = circuit.copy_empty_like()
+        for op, qubits, clbits, phase in written_out(circuit, lambda op: op.name in names or op.name in _NON_GATES):
+            out.global_phase += phase
+            if op is not None:
+                if getattr(op, 'blocks', ()):
+                    op = op.replace_blocks([write(block) for block in op.blocks])
+                out.append(op, qubits, clbits)
+        return out
+    present = used(qc)
+    return write(qc) if 'unitary' in present and not present <= {*names, *_NON_GATES} else qc
+
+
+def _takes_one_error(op: Any) -> bool:
+    """Whether noise acts on an operation once: a gate of up to three qubits
+    that the noise channels name, or a matrix. A larger one (MCX, a
+    controlled UNITARY) is as noisy as the gates that define it."""
+    return (op.name.removesuffix('_dg') in NOISY_GATES or op.name in ('unitary', 'barrier') or op.name in _NON_GATES
+            or op.name.startswith(('save_', 'set_')))
+
+
+def _for_noise(qc: QuantumCircuit, names: Collection[str]) -> QuantumCircuit:
+    """qc in gates that take one error each, those Aer lacks (CH, ISWAP and
+    others) and the matrices under the names its noise models go by. Written
+    out by the transpiler, a gate would take an error for every part."""
+    from qiskit.circuit.library import UnitaryGate
+    from qiskit.quantum_info import Operator
+    out = qc.copy_empty_like()
+    for op, qubits, clbits, phase in written_out(qc, _takes_one_error):
+        out.global_phase += phase
+        if op is None:
+            continue
+        name = op.name.removesuffix('_dg')
+        if getattr(op, 'blocks', ()):
+            op = op.replace_blocks([_for_noise(block, names) for block in op.blocks])
+        elif name == 'unitary' or name in NOISY_GATES and op.name not in names and _numeric(op.params):
+            op = UnitaryGate(Operator(op).data, label=noise_name(name, len(qubits)), check_input=False)
+        out.append(op, qubits, clbits)
+    return out
+
+
+def _transpile(circuits: Any, backend: AerSimulator | None = None, **kw: Any) -> Any:
+    """transpile(), whose panics become errors a program can report."""
+    try:
+        return transpile(circuits, backend, **kw)
+    except BaseException as e:
+        if type(e).__name__ != 'PanicException':
+            raise
+        raise RuntimeError(f"Qiskit could not compile this circuit ({e})") from None
+
+
+def placement(circuits: Sequence[QuantumCircuit], target: Any) -> list[int]:
+    """The device qubit for each program qubit: where Qiskit puts the circuit
+    with the most two-qubit gates, going by the errors the device last
+    measured. Circuits of the same gates get the same qubits, whatever their
+    angles, so the points of a sweep compare."""
+    from qiskit.transpiler import generate_preset_pass_manager
+
+    def outline(qc: QuantumCircuit) -> tuple[int, QuantumCircuit]:
+        """qc's gates as ones that never cancel, and how many act on two qubits."""
+        flat, pairs = QuantumCircuit(qc.num_qubits, qc.num_qubits), 0
+
+        def add(part: QuantumCircuit, wires: Sequence[int]) -> None:
+            nonlocal pairs
+            for op, qubits, _, _ in written_out(part, lambda op: op.num_qubits <= 2 or op.name == 'barrier'):
+                on = [wires[part.find_bit(q).index] for q in qubits]
+                if op is None or op.name == 'barrier':
+                    continue
+                if getattr(op, 'blocks', ()):
+                    for block in op.blocks:
+                        add(block, on)
+                elif op.name == 'measure':
+                    flat.measure(on[0], on[0])
+                elif isinstance(op, Gate) and len(on) == 2:
+                    pairs += 1
+                    flat.rxx(0.1 + pairs * 0.618 % 1, *on)      # not diagonal, so it counts before a measurement
+                elif isinstance(op, Gate):
+                    flat.sx(on[0])
+        add(qc, range(qc.num_qubits))
+        return pairs, flat
+    _, busiest = max((outline(qc) for qc in circuits), key=lambda found: found[0])
+    placed = generate_preset_pass_manager(target=target, optimization_level=2, seed_transpiler=0).run(busiest)
+    return list(placed.layout.initial_index_layout(filter_ancillas=True))
+
+
+def placed_on(qc: QuantumCircuit, compiled: QuantumCircuit) -> str:
+    """The device qubits the qubits a circuit uses start on, in its order."""
+    used = {qc.find_bit(q).index for inst in qc.data if inst.operation.name != 'barrier' for q in inst.qubits}
+    layout = compiled.layout.initial_index_layout(filter_ancillas=True)
+    wires = [str(wire) for q, wire in enumerate(layout) if q in used]
+    return f"device qubit{'' if len(wires) == 1 else 's'} {', '.join(wires)}"
+
+
 def _coupled_basis(backend: AerSimulator) -> list[str]:
     """The basis for routing onto a COUPLING map when BASIS is unset."""
     return [name for name in backend.operation_names
             if name not in _UNROUTABLE and not name.startswith('mc')]
 
+
+# The backend options _ready adjusts to the circuits it returns.
+_SET_BY_COMPILING = ('noise_model', 'precision', 'fusion_enable')
 
 # Instructions a BASIS leaves as they are: Aer's saves, state setters and
 # channels, and the non-gate operations, which no gate set can express.
@@ -543,6 +853,8 @@ class RunPipelineMixin(SimulationHost):
             if not noise and self.noise.per_qubit:
                 noise = self._build_qubit_noise()
             if noise:
+                if not isinstance(noise, DeviceNoise):          # whose gates are the device's own
+                    noise.add_basis_gates(_plain_gates())       # or Aer runs only those the noise names
                 opts['noise_model'] = noise
         opts.update(self.aer.options())
         return opts
@@ -567,10 +879,6 @@ class RunPipelineMixin(SimulationHost):
             nm = NoiseModel()
             _type_map = {1: depolarizing_error, 2: amplitude_damping_error,
                          3: phase_damping_error}
-            _1q_gates = ['h', 'x', 'y', 'z', 'rx', 'ry', 'rz', 'p', 'u',
-                         'id', 's', 't', 'sdg', 'tdg', 'sx']
-            _2q_gates = ['cx', 'cy', 'cz', 'ch', 'swap', 'dcx', 'iswap',
-                         'crx', 'cry', 'crz', 'cp', 'rxx', 'ryy', 'rzz']
             id1 = depolarizing_error(0.0, 1)  # identity channel for tensoring
             for q, (ntype, nparam) in self.noise.per_qubit.items():
                 if ntype in _type_map and nparam > 0 and q < self.num_qubits:
@@ -578,7 +886,7 @@ class RunPipelineMixin(SimulationHost):
                         err = _type_map[ntype](nparam, 1)
                     else:
                         err = _type_map[ntype](nparam)
-                    nm.add_quantum_error(err, _1q_gates, [q])
+                    nm.add_quantum_error(err, _1Q, [q])
                     # Also fire the per-qubit error after any 2-qubit gate that
                     # touches q (identity on the partner qubit).
                     e_first = id1.tensor(err)   # err on qubit 0 of the pair
@@ -586,8 +894,8 @@ class RunPipelineMixin(SimulationHost):
                     for j in range(self.num_qubits):
                         if j == q:
                             continue
-                        nm.add_quantum_error(e_first, _2q_gates, [q, j])
-                        nm.add_quantum_error(e_second, _2q_gates, [j, q])
+                        nm.add_quantum_error(e_first, _2Q, [q, j])
+                        nm.add_quantum_error(e_second, _2Q, [j, q])
             return nm
         except ImportError:
             return None
@@ -632,9 +940,8 @@ class RunPipelineMixin(SimulationHost):
     def _transpile_routed(self, circuits: Any, backend: AerSimulator, level: int | None = None,
                           layout: Sequence[int] | None = None) -> Any:
         """transpile() honoring the device model, on one circuit or a list of
-        them. Passing coupling_map or basis_gates alongside a backend is
-        exactly how the offline device model works, so qiskit's advisory
-        warning about it is silenced. DEVICE IBM's DELAYs keep the device's
+        them. Without LAYOUT, DEVICE IBM takes the program to the qubits its
+        calibration favours (placement), and its DELAYs keep the device's
         clock (on_clock). A coupling map without BASIS routes onto the
         backend's gates of at most two qubits (_coupled_basis), and a BASIS
         keeps the instructions that are not gates (_with_non_gates).
@@ -647,17 +954,35 @@ class RunPipelineMixin(SimulationHost):
             kw['basis_gates'] = _with_non_gates(kw['basis_gates'], backend)
         elif 'coupling_map' in kw:
             kw['basis_gates'] = _coupled_basis(backend)
+        if _FRAGILE_SINGLE and getattr(backend.options, 'precision', '') == 'single' and 'coupling_map' in kw:
+            kw['basis_gates'] = [name for name in kw['basis_gates'] if name not in _DIAGONAL_GATES]
+        if not kw:
+            level = self._transpile_opt_level if level is None else level
+            free = self._transpile_free(circuits if isinstance(circuits, list) else [circuits], backend, level)
+            return free if isinstance(circuits, list) else free[0]
         if self._device_target is not None:
+            if 'initial_layout' not in kw:
+                kw['initial_layout'] = placement(circuits if isinstance(circuits, list) else [circuits], self._device_target)
             circuits = ([on_clock(qc, self._device_target) for qc in circuits] if isinstance(circuits, list)
                         else on_clock(circuits, self._device_target))
+            kw['target'] = _device_with_reads(backend, self._device_target)
+        else:
+            kw['target'] = _routed_target(backend, kw.pop('basis_gates'), kw.pop('coupling_map', None))
         with warnings.catch_warnings():
-            warnings.filterwarnings(
-                'ignore', message=r'Providing `coupling_map`', category=UserWarning)
             warnings.filterwarnings('ignore', message=r'Duration is rounded', category=UserWarning)
-            return transpile(
-                circuits, backend,
+            return _transpile(
+                circuits,
                 optimization_level=self._transpile_opt_level if level is None else level,
                 seed_transpiler=0 if self._seed is None else self._seed, **kw)
+
+    @staticmethod
+    def _transpile_free(circuits: Sequence[QuantumCircuit], backend: AerSimulator, level: int) -> list[QuantumCircuit]:
+        """The circuits in the simulator's own gates, on no device."""
+        target = _aer_target(backend)
+        names = target.operation_names
+        if backend.options.noise_model is not None and 'unitary' in names:
+            circuits = [_for_noise(qc, names) for qc in circuits]
+        return _transpile([_in_aer_gates(qc, names) for qc in circuits], target=target, optimization_level=level)
 
     def _compile(self, qc: QuantumCircuit, backend: AerSimulator, *, route: bool = False,
                  level: int | None = None, noise: bool = True, layout: Sequence[int] | None = None) -> QuantumCircuit:
@@ -671,8 +996,8 @@ class RunPipelineMixin(SimulationHost):
         made runnable on the backend (_portable_prep), each DELAY of a
         defect's qubit marked, transpiled (onto the device model and LAYOUT,
         or `layout`, when `route`), and the defects attached (unless `noise`
-        is off). A routed compile records the last transpiled circuit and
-        leaves the backend the noise of the qubits the circuits use."""
+        is off). The backend is left the noise of the qubits the circuits
+        use, and a routed compile records the last transpiled circuit."""
         if level is None:
             level = self._transpile_opt_level if noise else 1
         marked = [self._portable_prep(qc, backend, route) for qc in circuits]
@@ -681,13 +1006,30 @@ class RunPipelineMixin(SimulationHost):
         if route:
             compiled = self._transpile_routed(marked, backend, level, layout)
             self._last_transpiled = compiled[-1]
-            if self.noise.model is not None and backend.options.noise_model is not None:
-                used = {qc.find_bit(q).index for qc in compiled for inst in qc.data
-                        if inst.operation.name != 'barrier' for q in inst.qubits}
-                backend.set_options(noise_model=for_qubits(self.noise.model, used))
         else:
-            compiled = transpile(marked, backend, optimization_level=level)
-        return [self._attach_defects(qc) for qc in compiled] if noise else compiled
+            compiled = self._transpile_free(marked, backend, level)
+        return self._ready(compiled, backend, noise)
+
+    def _ready(self, compiled: list[QuantumCircuit], backend: AerSimulator, noise: bool = True) -> list[QuantumCircuit]:
+        """The last step of every compile: transpiled circuits with the
+        session's defects attached (unless `noise` is off), and the backend's
+        options (_SET_BY_COMPILING) set for them."""
+        if self.noise.model is not None and backend.options.noise_model is not None:
+            used = {qc.find_bit(q).index for qc in compiled for inst in qc.data
+                    if inst.operation.name != 'barrier' for q in inst.qubits}
+            backend.set_options(noise_model=for_qubits(self.noise.model, used))
+        compiled = [self._attach_defects(qc) for qc in compiled] if noise else compiled
+        if 'save_expval' in backend.operation_names:
+            compiled = [_keep_conditioned(qc) for qc in compiled]
+        if _FRAGILE_SINGLE and getattr(backend.options, 'precision', '') == 'single':
+            if (backend.options.noise_model is None or backend.options.method == 'density_matrix') and all(
+                    _single_holds(qc, backend.options.method)
+                    and _DIAGONAL_GATES.isdisjoint(inst.operation.name for inst in qc.data) for qc in compiled):
+                backend.set_options(fusion_enable=False)
+                compiled = [_phase_in_gates(qc) for qc in compiled]
+            else:
+                backend.set_options(precision='double')
+        return compiled
 
     def _aer(self, circuits: QuantumCircuit | Sequence[QuantumCircuit], shots: int | None = None, *,
              noise: bool = True, route: bool = False, level: int | None = None, seed: int | None = None,
@@ -775,6 +1117,10 @@ class RunPipelineMixin(SimulationHost):
         """
         from qubasic_core import simtools as cap
         method, prec = self.sim_method, self.sim_precision
+        if _FRAGILE_SINGLE and prec == 'single' and (
+                self._basis_gates or self._device_target is not None or not _single_holds(qc, method)
+                or noise and method != 'density_matrix' and (self.noise.model or self.noise.per_qubit)):
+            prec = 'double'
         if method == 'stabilizer' and not self._is_clifford(qc):
             return 'statevector', prec
         if method != 'automatic':
@@ -785,7 +1131,8 @@ class RunPipelineMixin(SimulationHost):
         n = qc.num_qubits
         if cap.fits(cap.aer_peak_bytes(n, 'statevector', prec)):
             return 'automatic', prec
-        if prec == 'double' and cap.fits(cap.aer_peak_bytes(n, 'statevector', 'single')):
+        if prec == 'double' and cap.fits(cap.aer_peak_bytes(n, 'statevector', 'single')) and not (
+                _FRAGILE_SINGLE and (noisy or not _single_holds(qc, 'statevector'))):
             return 'statevector', 'single'
         return 'matrix_product_state', prec
 
@@ -879,7 +1226,7 @@ class RunPipelineMixin(SimulationHost):
     def _density_from_qc(self, qc_sv: QuantumCircuit) -> np.ndarray | None:
         """The density matrix a measure-free circuit leaves, on the device
         model a run of it takes. Computed when a command first reads it."""
-        q2 = qc_sv.copy()
+        q2 = _without_saves(qc_sv)
         q2.save_density_matrix(list(range(q2.num_qubits)), label='rho')
         backend = self._make_backend('density_matrix', include_noise=True)
         kw = {} if self._seed is None else {'seed_simulator': self._seed}
@@ -1022,7 +1369,7 @@ class RunPipelineMixin(SimulationHost):
         precision = self.sim_precision
         method, shots = (self._ensemble(qc, precision) if noise else None) or ('statevector', 1)
         backend = self._make_backend(method, include_noise=noise, precision=precision)
-        routed = self._portable_prep(qc.copy(), backend, True)
+        routed = self._portable_prep(_without_saves(qc), backend, True)
         if noise:
             routed = self._mark_defects(routed)
         tail = list(range(qc.num_qubits))
@@ -1034,8 +1381,7 @@ class RunPipelineMixin(SimulationHost):
             where = run.layout.final_index_layout() if run.layout is not None else tail
             run = fold_circuit(run, scale)
             run.save_expectation_value(op, where, label='exp')
-        if noise:
-            run = self._attach_defects(run)
+        run = self._ready([run], backend, noise)[0]
         kw: dict = {'shots': shots}
         if self._seed is not None:
             kw['seed_simulator'] = self._seed
@@ -1196,7 +1542,7 @@ class RunPipelineMixin(SimulationHost):
                 self.last_circuit = None
                 # ON ERROR traps errors inside the build loop (ExecutorMixin
                 # ._build_lines); an error that reaches here is untrapped.
-                self.io.writeln(f"?BUILD ERROR: {e}")
+                self.io.writeln(f"?BUILD ERROR: {explain(e)}")
                 return None
         finally:
             self.io = real_io
@@ -1257,7 +1603,7 @@ class RunPipelineMixin(SimulationHost):
                 subsys = 'backend/MPS'
             else:
                 subsys = f'backend/{method}'
-            self.io.writeln(f"?RUNTIME ERROR [{subsys}]: {e}")
+            self.io.writeln(f"?RUNTIME ERROR [{subsys}]: {explain(e)}")
             return None
 
         # Extract results
@@ -1332,7 +1678,8 @@ class RunPipelineMixin(SimulationHost):
             swaps = qt.count_ops().get('swap', 0)
             _basis = f", basis={'+'.join(self._basis_gates)}" if self._basis_gates else ""
             _topo = f", swaps={swaps}" if self._coupling_map else ""
-            self.io.writeln(f"  routed onto device: depth={qt.depth()}, gates={qt.size()}{_topo}{_basis}")
+            _where = f", {placed_on(qc_sv, qt)}" if self._device_target is not None and qt.layout is not None else ""
+            self.io.writeln(f"  routed onto device: depth={qt.depth()}, gates={qt.size()}{_topo}{_basis}{_where}")
         report = RunReport(logical=bool(self._logical_mode),
                            bell=m['time_s'] > 2.0 and sys.stdout.isatty())
         if method in ('unitary', 'superop'):
@@ -1417,8 +1764,7 @@ class RunPipelineMixin(SimulationHost):
                 opts = self._aer_options(method, include_noise=True, precision=precision)
                 backend = AerSimulator(**opts)
                 qc_t = self._compile(qc, backend, route=True)
-                if 'noise_model' in opts:
-                    opts['noise_model'] = backend.options.noise_model
+                opts.update({name: getattr(backend.options, name) for name in _SET_BY_COMPILING})
                 from qiskit_aer.primitives import SamplerV2
                 sampler = SamplerV2(default_shots=shots, seed=self._seed,
                                     options={'backend_options': opts})
@@ -1430,7 +1776,7 @@ class RunPipelineMixin(SimulationHost):
             if counts:
                 self.print_histogram(counts)
         except Exception as e:
-            self.io.writeln(f"?SAMPLE ERROR: {e}")
+            self.io.writeln(f"?SAMPLE ERROR: {explain(e)}")
 
     def _counts_of_run(self, shots: int | None = None) -> dict[str, int]:
         """The histogram of a RUN whose output is discarded; what stopped it
@@ -1464,7 +1810,7 @@ class RunPipelineMixin(SimulationHost):
             qubits = self._qubit_list(listed) if listed else list(range(len(name)))
             self.io.writeln(f"  <{name}> on qubits {qubits} = {val:.6f}")
         except Exception as e:
-            self.io.writeln(f"?ESTIMATE ERROR: {e}")
+            self.io.writeln(f"?ESTIMATE ERROR: {explain(e)}")
 
     def cmd_step(self) -> None:
         """STEP — step through the program a line at a time, showing the state after each.
@@ -1534,7 +1880,7 @@ class RunPipelineMixin(SimulationHost):
             except Exception as e:
                 handler = self._handle_error(e, line_num, prog, ctx.ip)
                 if handler is None:
-                    self.io.writeln(f"?LINE {line_num}: {e}")
+                    self.io.writeln(f"?LINE {line_num}: {explain(e)}")
                     return
                 ctx.ip = handler
                 continue
@@ -1575,7 +1921,7 @@ class RunPipelineMixin(SimulationHost):
         """Whether the active noise acts on gates (a readout error leaves the
         state alone)."""
         model = self.noise.model
-        return bool(self.noise.per_qubit) or model is not None and bool(
+        return bool(self.noise.per_qubit) or isinstance(model, DeviceNoise) or model is not None and bool(
             getattr(model, '_default_quantum_errors', True) or getattr(model, '_local_quantum_errors', True)
             or getattr(model, '_custom_noise_passes', ()))
 
@@ -1805,7 +2151,7 @@ class _Channel:
         self.mixed = mixed
         if mixed:
             w = np.array(weights) / sum(weights)
-            self.cum = np.cumsum(w)
+            self.cum = np.cumsum(w).tolist()
             self.ops = unitaries
             self.trivial = [bool(np.allclose(u, u[0, 0] * eye)) for u in unitaries]
         else:
@@ -1870,6 +2216,7 @@ class LiveNoise:
         return p if p.shape == (2, 2) else None
 
     def channel(self, name: str, qubits: list[int]) -> _Channel | None:
+        name = noise_name(name, len(qubits))
         error = self._local.get(name, {}).get(tuple(self._device(qubits)), self._default.get(name))
         if error is None:
             return None
@@ -1893,7 +2240,7 @@ class LiveNoise:
                 getattr(qc, name)(*params, *qc.qubits)
             else:
                 qc.unitary(matrix, qc.qubits)
-            out = transpile(qc, basis_gates=[g for g in self._own if g not in _NON_GATES], optimization_level=1)
+            out = _transpile(qc, basis_gates=[g for g in self._own if g not in _NON_GATES], optimization_level=1)
             self._compiled[key] = [(inst.operation.name, inst.operation.to_matrix(),
                                     [out.find_bit(q).index for q in inst.qubits]) for inst in out.data]
         steps = []
@@ -1918,6 +2265,89 @@ class LiveNoise:
 _CONTROL_FLOW_OPS = frozenset({'if_else', 'while_loop', 'for_loop', 'switch_case', 'box'})
 
 
+def _pick(cum: Sequence[float], scale: float) -> int:
+    """An index drawn from cumulative weights ending at `scale`, from numpy's
+    global generator (so SEED reproduces runs)."""
+    return min(bisect_right(cum, np.random.random() * scale), len(cum) - 1)
+
+
+class _Draw:
+    """A point where the shots of a run part: the cumulative weights of the
+    outcomes, and what follows each one seen so far."""
+
+    __slots__ = ('cum', 'scale', 'next')
+
+    def __init__(self, cum: Sequence[float], scale: float) -> None:
+        self.cum, self.scale = cum, scale
+        self.next: dict[int, _Draw | _ShotEnd] = {}
+
+
+@dataclass(slots=True)
+class _ShotEnd:
+    """What a shot comes to once its draws are made: its final MEASURE, which
+    each shot samples for itself, and what its SAVE_ statements recorded."""
+
+    sample: Callable[[], str] | None
+    subset: list[int] | None
+    measured: bool
+    saves: list[tuple[str, str, Any]]
+
+
+class _Paths:
+    """The draws of the shots run so far, as a tree. A program whose shots
+    differ in nothing but their draws runs once for each path through it, and
+    a shot that takes a known path only samples its end. A shot that leaves
+    the tree runs with its first draws given (`given`) and adds the rest."""
+
+    MAX_DRAWS = 200_000
+
+    def __init__(self, room: float) -> None:
+        self.root: _Draw | _ShotEnd | None = None
+        self.room = room                              # bytes left for the ends' data
+        self.draws = 0
+        self.given: list[int] = []
+        self.used = 0
+        self.at: tuple[_Draw, int] | None = None      # the last draw made and its outcome
+        self.growing = True
+
+    def walk(self) -> _ShotEnd | None:
+        """Draw a shot as far as its path is known: its end, or None."""
+        self.given, self.used, self.at, self.growing = [], 0, None, True
+        node = self.root
+        while isinstance(node, _Draw):
+            i = _pick(node.cum, node.scale)
+            self.given.append(i)
+            self.at = node, i
+            node = node.next.get(i)
+        return node
+
+    def draw(self, cum: Sequence[float], scale: float) -> int:
+        """The next draw of a running shot."""
+        if self.used < len(self.given):
+            self.used += 1
+            return self.given[self.used - 1]
+        i = _pick(cum, scale)
+        self.growing = self.growing and self.draws < self.MAX_DRAWS
+        if self.growing:
+            self.draws += 1
+            node = _Draw(cum, scale)
+            self._add(node)
+            self.at = node, i
+        return i
+
+    def end(self, end: _ShotEnd, size: float) -> None:
+        """The shot is over: keep its end where there is room for it."""
+        if self.growing and size <= self.room:
+            self.room -= size
+            self._add(end)
+
+    def _add(self, node: _Draw | _ShotEnd) -> None:
+        if self.at is None:
+            self.root = node
+        else:
+            self.at[0].next[self.at[1]] = node
+
+
 def _numeric(params: Sequence[Any]) -> bool:
     try:
         for p in params:
@@ -1939,6 +2369,35 @@ class _ShotState:
     defects: tuple[Defect, ...] = ()
     _defect_on: list[bool] | None = None
     defects_acted = False
+    paths: _Paths | None = None
+
+    def _draw(self, cum: Sequence[float], scale: float = 1.0) -> int:
+        """An outcome drawn from cumulative weights ending at `scale`."""
+        return _pick(cum, scale) if self.paths is None else self.paths.draw(cum, scale)
+
+    def _recorded(self, qubit: int, bit: int) -> int:
+        """A measured bit as the readout reports it."""
+        p = self.noise.readout(qubit) if self.noise is not None else None
+        return bit if p is None or self._draw((float(p[bit][1 - bit]), 1.0)) else 1 - bit
+
+    def final(self, subset: list[int] | None) -> tuple[Callable[[], str], float]:
+        """The final MEASURE over `subset` (or every qubit): what samples it,
+        as a bitstring with the last measured qubit leftmost, and the bytes
+        that keeps."""
+        raise NotImplementedError
+
+    def _flips(self, qubits: list[int]) -> list[Any]:
+        """The readout error of each of `qubits` at the final MEASURE, after
+        the noise of measuring them."""
+        if self.noise is None:
+            return []
+        for q in qubits:
+            self._noise_after('measure', [q])
+        flips = [self.noise.readout(q) for q in qubits]
+        return flips if any(p is not None for p in flips) else []
+
+    def _noise_after(self, name: str, qubits: list[int]) -> None:
+        raise NotImplementedError
 
     def apply_operation(self, op: Any, qubits: list[int]) -> None:
         raise NotImplementedError
@@ -2106,6 +2565,15 @@ class LiveState(_ShotState):
         if upper in _GATE_BUILDERS and _numeric(op.params):
             self.apply_named(upper, tuple(float(p) for p in op.params), qubits)
             return
+        if self.noise is not None and op.definition is not None:
+            if _takes_one_error(op):
+                from qiskit.quantum_info import Operator
+                self.apply_matrix(Operator(op).data, qubits, name)
+                return
+            for sub, on, _, _ in written_out(op.definition, _takes_one_error):
+                if sub is not None:
+                    self.apply_operation(sub, [qubits[op.definition.find_bit(q).index] for q in on])
+            return
         if name == 'unitary' or (op.num_qubits <= 6 and hasattr(op, '__array__')):
             try:
                 self.apply_matrix(op.to_matrix(), qubits, name)
@@ -2131,8 +2599,7 @@ class LiveState(_ShotState):
 
     def _apply_channel(self, ch: _Channel, qubits: list[int]) -> None:
         if ch.mixed:
-            i = int(np.searchsorted(ch.cum, np.random.random(), side='right'))
-            i = min(i, len(ch.ops) - 1)
+            i = self._draw(ch.cum)
             if not ch.trivial[i]:
                 _apply_gate_inplace(self._sv, ch.ops[i], qubits[::-1], self.n)
         else:
@@ -2146,7 +2613,7 @@ class LiveState(_ShotState):
             pick = 0
         else:
             reach = np.cumsum(np.maximum((effects @ subsystem_rdm(self._sv, msb, self.n).ravel()).real, 0.0))
-            pick = min(int(np.searchsorted(reach, np.random.random() * reach[-1], side='right')), len(ops) - 1)
+            pick = self._draw(reach.tolist(), float(reach[-1]))
         _apply_gate_inplace(self._sv, ops[pick], msb, self.n)
         norm = float(np.sqrt(np.vdot(self._sv, self._sv).real))
         if norm > 0:
@@ -2157,35 +2624,40 @@ class LiveState(_ShotState):
         included)."""
         self.flush()
         self._noise_after('measure', [qubit])
-        bit = _measure_inplace(self._sv, qubit, self.n)
-        if self.noise is not None:
-            p = self.noise.readout(qubit)
-            if p is not None and np.random.random() < p[bit][1 - bit]:
-                bit = 1 - bit
-        return bit
+        return self._recorded(qubit, _measure_inplace(self._sv, qubit, self.n, self._draw))
 
     def reset(self, qubit: int) -> None:
         self.flush()
-        if _measure_inplace(self._sv, qubit, self.n):
+        if _measure_inplace(self._sv, qubit, self.n, self._draw):
             _apply_gate_inplace(self._sv, _np_gate_matrix('X'), [qubit], self.n)
         self._noise_after('reset', [qubit])
 
-    def sample_final(self, subset: list[int] | None) -> str:
-        """The final MEASURE of a shot: one outcome over `subset` (or every
-        qubit), as a bitstring with the last measured qubit leftmost."""
+    def final(self, subset: list[int] | None) -> tuple[Callable[[], str], float]:
         self.flush()
-        qubits = list(subset) if subset else list(range(self.n))
-        if self.noise is not None:
-            for q in qubits:
-                self._noise_after('measure', [q])
-        key = next(iter(_sample_counts(self._sv, self.n, 1)))
-        bits = {q: int(key[self.n - 1 - q]) for q in qubits}
-        if self.noise is not None:
-            for q in qubits:
-                p = self.noise.readout(q)
-                if p is not None and np.random.random() < p[bits[q]][1 - bits[q]]:
-                    bits[q] = 1 - bits[q]
-        return ''.join(str(bits[q]) for q in reversed(qubits))
+        n, sv = self.n, self._sv
+        qubits = list(subset) if subset else list(range(n))
+        flips = self._flips(qubits)
+        size = 8.0 * sv.size
+        cdf: np.ndarray | None = None
+        if sv.size <= _CHUNK_AMPS or self.paths is not None and size <= self.paths.room:
+            probs = np.abs(sv) ** 2
+            probs /= probs.sum()
+            cdf = probs.astype(float).cumsum()
+            cdf /= cdf[-1]
+        else:                                         # a chunk at a time, while the state lasts
+            size = np.inf
+
+        def sample() -> str:
+            if cdf is not None:
+                key = format(int(cdf.searchsorted(np.random.random(), side='right')), f'0{n}b')
+            else:
+                key = next(iter(_sample_counts(sv, n, 1)))
+            if flips:
+                bits = [int(key[n - 1 - q]) for q in qubits]
+                return ''.join(str(b ^ (p is not None and np.random.random() < p[b][1 - b]))
+                               for b, p in zip(bits, flips))[::-1]
+            return key if not subset else ''.join([key[n - 1 - q] for q in reversed(qubits)])
+        return sample, size
 
 
 _TABLEAU_GATES: dict[str, Callable[..., None]] = {
@@ -2311,10 +2783,9 @@ class TableauState(_ShotState):
 
     # Noise: Pauli channels sampled per gate, readout error on recorded bits
 
-    def _sample_pauli(self, mix: tuple[np.ndarray, np.ndarray], qubits: list[int]) -> None:
+    def _sample_pauli(self, mix: tuple[list[float], np.ndarray], qubits: list[int]) -> None:
         cum, codes = mix
-        i = min(int(np.searchsorted(cum, np.random.random(), side='right')), len(codes) - 1)
-        self.tab.apply_pauli(int(codes[i]), qubits)
+        self.tab.apply_pauli(int(codes[self._draw(cum)]), qubits)
 
     def _noise_after(self, name: str, qubits: list[int]) -> None:
         if self.noise is None:
@@ -2326,35 +2797,37 @@ class TableauState(_ShotState):
             raise self._refuse(f"the noise on {name.upper()} is not a Pauli channel")
         self._sample_pauli(ch.paulis, list(qubits))
 
-    def _recorded(self, qubit: int, bit: int) -> int:
-        if self.noise is not None:
-            p = self.noise.readout(qubit)
-            if p is not None and np.random.random() < p[bit][1 - bit]:
-                return 1 - bit
-        return bit
+    def _measured(self, qubit: int) -> int:
+        """Qubit's outcome, drawn where the tableau leaves it open."""
+        if self.tab.is_random(qubit):
+            return self.tab.measure(qubit, force=1 - self._draw((0.5, 1.0)))
+        return self.tab.measure(qubit)
 
     def measure(self, qubit: int) -> int:
         self.flush()
         self._noise_after('measure', [qubit])
-        return self._recorded(qubit, self.tab.measure(qubit))
+        return self._recorded(qubit, self._measured(qubit))
 
     def reset(self, qubit: int) -> None:
         self.flush()
-        self.tab.reset(qubit)
+        if self._measured(qubit):
+            self.tab.pauli_x(qubit)
         self._noise_after('reset', [qubit])
 
-    def sample_final(self, subset: list[int] | None) -> str:
-        """The final MEASURE of a shot, as in LiveState.sample_final: drawn
-        from a copy, so the shot's state stays as the program left it."""
+    def final(self, subset: list[int] | None) -> tuple[Callable[[], str], float]:
+        """As in _ShotState.final, measuring a copy of the tableau for each
+        sample, so the shot's state stays as the program left it."""
         self.flush()
         qubits = list(subset) if subset else list(range(self.n))
-        if self.noise is not None:
-            for q in qubits:
-                self._noise_after('measure', [q])
-        final = self.tab.copy()
-        bits = {q: final.measure(q) for q in qubits}
-        bits = {q: self._recorded(q, b) for q, b in bits.items()}
-        return ''.join(str(bits[q]) for q in reversed(qubits))
+        flips = self._flips(qubits) or [None] * len(qubits)
+        held = self.tab.copy()
+
+        def sample() -> str:
+            tab = held.copy()
+            bits = [tab.measure(q) for q in qubits]
+            return ''.join(str(b ^ (p is not None and np.random.random() < p[b][1 - b]))
+                           for b, p in zip(bits, flips))[::-1]
+        return sample, tableau_bytes(self.n)
 
     # Reading the state
 
@@ -2428,6 +2901,23 @@ _RE_BASIS_BIT = re.compile(r'm[xyz]_\d+$')
 _QUANTUM_CLAUSE_WORDS = frozenset({'CTRL', 'INV', 'RESET', 'BARRIER'})
 
 
+# What a program can do and still have two shots with the same draws alike
+# (LiveMixin._shots_repeat): statement kinds, and the words of statements the
+# parser leaves whole.
+_PATH_STATEMENTS = frozenset({
+    RemStmt, MeasureStmt, EndStmt, ReturnStmt, BarrierStmt, WendStmt, RestoreStmt, EndSelectStmt, ElseStmt,
+    EndIfStmt, EndSubStmt, EndFunctionStmt, GotoStmt, GosubStmt, ForStmt, NextStmt, WhileStmt, DoStmt, LoopStmt,
+    ExitStmt, OnGotoStmt, OnGosubStmt, SelectCaseStmt, CaseStmt, CallStmt, SubStmt, FunctionStmt, AssertStmt,
+    SwapStmt, DefFnStmt, DefFnBlockStmt, EndDefStmt, OptionBaseStmt, DataStmt, ReadStmt, LocalStmt, SharedStmt,
+    LetStmt, LetArrayStmt, LetStrStmt, MidAssignStmt, PrintStmt, PrintUsingStmt, DimStmt, RedimStmt, EraseStmt,
+    UnitaryStmt, MeasStmt, ResetStmt, MeasureBasisStmt, SyndromeStmt, IfJumpStmt, JumpStmt, GateStmt})
+_PATH_WORDS = frozenset({
+    'CTRL', 'INV', 'SET_STATE', 'QFT', 'IQFT', 'DIFFUSE', 'DIFFUSION', 'MCX', 'MCZ', 'MCP', 'QADD', 'QADDC', 'QPE',
+    'AMPLIFY', 'GRAPHSTATE', 'FEATUREMAP', 'EVOLVE', 'APPLYCHANNEL', 'DELAY', 'SAVE_EXPECT', 'SAVE_PROBS',
+    'SAVE_AMPS', 'CONST', 'LSET', 'RSET', 'DECLARE'})
+_RE_WORD = re.compile(r'[A-Za-z_]\w*\$?')
+
+
 def _identifiers(text: str) -> set[str]:
     """Identifiers outside string literals, in lower case and without type
     suffixes or MEAS and SYNDROME targets."""
@@ -2445,7 +2935,8 @@ class LiveMixin(SimulationHost):
     def _init_live(self) -> None:
         self._live: LiveState | TableauState | None = None
         self._live_needed = False
-        self._live_saves: dict[str, tuple[str, list]] = {}
+        self._live_saves: dict[str, tuple[str, Any, int]] = {}
+        self._shot_saves: list[tuple[str, str, Any]] = []
         self._last_tableau: Tableau | None = None
         # The device qubit behind each bit of the last histogram (MITIGATE).
         self._measured_wires: list[int] = []
@@ -2466,7 +2957,9 @@ class LiveMixin(SimulationHost):
         dynamic circuit cannot: anything but IF <bit> THEN <gates> [ELSE
         <gates>] on one bit."""
         from qubasic_core.parser import CompoundStmt, IfThenStmt, parse_stmt, strip_comment
-        texts = [strip_comment(self.program[ln]) for ln in sorted_lines]
+        texts = [re.split(r':\s*REM\b', strip_comment(self.program[ln]), flags=re.IGNORECASE)[0]
+                 for ln in sorted_lines]
+        texts = [t for t in texts if not isinstance(parse_stmt(t), (RemStmt, DataStmt))]
         names, basis = self._bit_names(texts)
         if not names and not basis:
             return False
@@ -2511,7 +3004,8 @@ class LiveMixin(SimulationHost):
             model = self._build_qubit_noise()
         if model is None:
             return None
-        return LiveNoise(model, self._live_wires(), self.noise.idle, self._device_target)
+        wires = self._live_wires()
+        return LiveNoise(for_qubits(model, set(wires)), wires, self.noise.idle, self._device_target)
 
     def _live_wires(self) -> list[int]:
         """The device qubit each program qubit of a live run sits on."""
@@ -2528,13 +3022,48 @@ class LiveMixin(SimulationHost):
         for p, text in zip(prog.stmts, prog.texts):
             if not isinstance(p, (GateStmt, LetStmt, PrintStmt, RemStmt, BarrierStmt)):
                 break
-            if re.search(r'\b(RND|TIMER|INKEY|PEEK|INPUT|FN)\b', text, re.IGNORECASE):
+            if not isinstance(p, RemStmt) and re.search(r'\b(RND|TIMER|INKEY|PEEK|INPUT|FN)\b', text, re.IGNORECASE):
                 break
             k += 1
         return k
 
+    def _shots_repeat(self) -> bool:
+        """Whether two shots with the same draws do the same: the program and
+        the routines it can call keep to the variables and the qubits, with
+        nothing read from or left in files, the screen, the clock, memory or
+        RND, and nothing counts the lines run."""
+        if (self.noise.defects or self.machine.profiling or self.debug.breakpoints or self.debug.watches
+                or self.graphics.canvas is not None or self._compiled().static_routines):
+            return False
+        prog = self._compiled()
+
+        def known(p: Any, text: str) -> bool:
+            if type(p) is RawStmt:
+                word = re.match(r'\s*(\w+)', text)
+                name = word[1].upper() if word else ''
+                return name in _PATH_WORDS or name in self.subroutines or self._gate_info(name) is not None
+            return type(p) in _PATH_STATEMENTS
+        if not all(map(known, prog.stmts, prog.texts)):
+            return False
+        bodies = [str(sub.get('body')) for sub in self.subroutines.values()]
+        bodies += [str(fn) for fn in self.symbols.fns.values()]
+        texts = [text for p, text in zip(prog.stmts, prog.texts) if not isinstance(p, (RemStmt, DataStmt))]
+        words = {w.upper() for text in [*texts, *bodies] for part in text.split('"')[::2]
+                 for w in _RE_WORD.findall(part)}
+        return not any(self._impure_function(w) for w in words)
+
     def _record_save(self, kind: str, var: str, value: Any) -> None:
-        self._live_saves.setdefault(var, (kind, []))[1].append(value)
+        self._shot_saves.append((kind, var, value))
+
+    def _keep_saves(self, saves: list[tuple[str, str, Any]]) -> None:
+        """Add a shot's SAVE_ values to the run's: their sum and number, or
+        for SAVE_AMPS the first."""
+        for kind, var, value in saves:
+            held = self._live_saves.get(var)
+            if held is None:
+                self._live_saves[var] = kind, value if kind == 'amp' else np.asarray(value), 1
+            elif kind != 'amp':
+                self._live_saves[var] = kind, held[1] + value, held[2] + 1
 
     def _run_live(self, t0: float, sorted_lines: Sequence[int],
                   carry: BufferedIO | None = None) -> RunReport | None:
@@ -2583,6 +3112,8 @@ class LiveMixin(SimulationHost):
         start, start_state, start_vars, start_arrays = 0, None, base_vars, base_arrays
         prefix_ops = 0
         progress = shots > 50 and sys.stdout.isatty()
+        room = min((cap.available_bytes() or 1 << 32) / 4, 1 << 30)
+        paths = _Paths(room) if shots > 1 and self._shots_repeat() else None
         self._live = state
         self.io = shot_io
         try:
@@ -2593,19 +3124,31 @@ class LiveMixin(SimulationHost):
                 start_state = state.snapshot()
                 prefix_ops = state.ops
                 start, start_vars, start_arrays = prefix, snapshot(self.variables), snapshot(self.arrays)
+            state.paths = paths
             for shot in range(shots):
-                if shot:
-                    shot_io.start_replay()
-                if shot or start_state is None:
-                    state.reset_state(start_state)
-                    self.variables.assign(snapshot(start_vars))
-                    self.arrays.assign(snapshot(start_arrays))
-                state.ops = 0
-                self._gosub_stack = []
-                self.data.ptr = 0
-                measured |= self.build_circuit(backend=backend, start_ip=start)[1]
-                if has_measure:
-                    key = state.sample_final(self._measure_subset)
+                end = paths.walk() if paths is not None else None
+                if end is not None:
+                    self._measure_subset = end.subset
+                else:
+                    if shot:
+                        shot_io.start_replay()
+                    if shot or start_state is None:
+                        state.reset_state(start_state)
+                        self.variables.assign(snapshot(start_vars))
+                        self.arrays.assign(snapshot(start_arrays))
+                    state.ops = 0
+                    self._gosub_stack = []
+                    self.data.ptr = 0
+                    self._shot_saves = []
+                    saw = self.build_circuit(backend=backend, start_ip=start)[1]
+                    sample, size = state.final(self._measure_subset) if has_measure else (None, 0.0)
+                    end = _ShotEnd(sample, self._measure_subset, saw, self._shot_saves)
+                    if paths is not None:
+                        paths.end(end, size)
+                measured |= end.measured
+                self._keep_saves(end.saves)
+                if end.sample is not None:
+                    key = end.sample()
                     counts[key] = counts.get(key, 0) + 1
                 if shot == 0:
                     first_vars, first_arrays = snapshot(self.variables), snapshot(self.arrays)
@@ -2624,7 +3167,7 @@ class LiveMixin(SimulationHost):
             return None
         except Exception as e:
             self.io = real_io
-            self.io.writeln(f"?RUNTIME ERROR: {e}")
+            self.io.writeln(f"?RUNTIME ERROR: {explain(e)}")
             return None
         finally:
             self.io = real_io
@@ -2679,12 +3222,12 @@ class LiveMixin(SimulationHost):
     def _finish_live_saves(self) -> None:
         """SAVE_EXPECT / SAVE_PROBS hold their mean over the shots after a
         live run; SAVE_AMPS holds the first shot's amplitudes."""
-        for var, (kind, values) in self._live_saves.items():
+        for var, (kind, total, shots) in self._live_saves.items():
             if kind == 'amp':
-                val = values[0]
+                val = total
                 self.arrays[var] = [complex(v) for v in val]
             else:
-                val = np.mean(np.array(values), axis=0)
+                val = total / shots
                 if kind == 'prob':
                     self.arrays[var] = list(np.asarray(val, dtype=float))
                 else:

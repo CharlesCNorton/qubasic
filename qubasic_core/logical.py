@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Callable
 import numpy as np
 
 from qubasic_core import qec as S
+from qubasic_core.engine import explain
 from qubasic_core.host import ApplicationsHost
 from qubasic_core.noise import NoiseChannel
 
@@ -355,7 +356,7 @@ class LatticeMixin(ApplicationsHost):
                 return
             self._lattice_merge(parts[0], parts[1], kind, d, shots)
         except Exception as e:
-            self.io.writeln(f"?LATTICE ERROR: {e}")
+            self.io.writeln(f"?LATTICE ERROR: {explain(e)}")
 
 
 # ---------------------------------------------------------------------------
@@ -516,7 +517,7 @@ class EncodedMixin(ApplicationsHost):
         try:
             logical, _ = self.build_circuit()
         except Exception as e:
-            self.io.writeln(f"?BUILD ERROR: {e}")
+            self.io.writeln(f"?BUILD ERROR: {explain(e)}")
             return True
         if self._classical_bits:
             self.io.writeln(f"?CODE {lm['code']} measures logical qubits once, at the end; "
@@ -799,7 +800,7 @@ class LogicalMixin(ApplicationsHost):
                 self.io.writeln("  WARNING: p is at or above threshold for this "
                                 "distance — logical qubits are worse than physical")
         except Exception as e:
-            self.io.writeln(f"?LQUBITS ERROR: {e}")
+            self.io.writeln(f"?LQUBITS ERROR: {explain(e)}")
 
     # ── Post-run lattice-surgery report ─────────────────────────────────
 
@@ -941,7 +942,7 @@ class LogicalMixin(ApplicationsHost):
         try:
             logical, _ = self.build_circuit()
         except Exception as e:
-            self.io.writeln(f"?BUILD ERROR: {e}")
+            self.io.writeln(f"?BUILD ERROR: {explain(e)}")
             return
         if self._classical_bits:
             self.io.writeln("?CODE STEANE measures logical qubits once, at the end; "
@@ -952,7 +953,7 @@ class LogicalMixin(ApplicationsHost):
         try:
             enc, rounds = self._steane_encode(logical, p)
         except ValueError as e:
-            self.io.writeln(f"?{e}")
+            self.io.writeln(f"?{explain(e)}")
             return
         out = ClassicalRegister(7 * len(targets), 'out')
         enc.add_register(out)

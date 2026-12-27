@@ -11,14 +11,18 @@ import random
 import sys
 import time
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 from qiskit import QuantumCircuit, transpile
+from qiskit.circuit import Clbit
 from qiskit_aer import AerSimulator
 
-from qubasic_core.engine import RAM_BUDGET_FRACTION
+from qubasic_core.engine import RAM_BUDGET_FRACTION, explain
 from qubasic_core.host import PresentationHost
+from qubasic_core.noise import delay_us
 from qubasic_core.parser import GATE_ALIASES, GATE_TABLE, parse_stmt
+from qubasic_core.simtools import written_out
 
 # ---------------------------------------------------------------------------
 # QUBASIC analysis mixin — EXPECT, ENTROPY, DENSITY, BENCH, RAM.
@@ -87,7 +91,7 @@ class AnalysisMixin(PresentationHost):
             val = sv_q.expectation_value(op)
             self.io.writeln(f"  <{pauli_str}> on qubits {qubits} = {val.real:.6f}")
         except Exception as e:
-            self.io.writeln(f"?EXPECT ERROR: {e}")
+            self.io.writeln(f"?EXPECT ERROR: {explain(e)}")
 
     def cmd_entropy(self, rest: str = '') -> None:
         """ENTROPY [reg] [qubits] — entanglement entropy in bits of the qubits against the rest (reg: a LOCC SPLIT register)."""
@@ -122,7 +126,7 @@ class AnalysisMixin(PresentationHost):
             elif abs(ent - len(partition_a)) < 0.01:
                 self.io.writeln("  -> Maximally entangled")
         except Exception as e:
-            self.io.writeln(f"?ENTROPY ERROR: {e}")
+            self.io.writeln(f"?ENTROPY ERROR: {explain(e)}")
 
     def cmd_density(self, rest: str = '') -> None:
         """DENSITY [reg] — the density matrix of the current state (a summary for large registers)."""
@@ -373,7 +377,7 @@ class AnalysisMixin(PresentationHost):
             elif fid < 0.001:
                 self.io.writeln("  -> orthogonal")
         except Exception as e:
-            self.io.writeln(f"?FIDELITY ERROR: {e}")
+            self.io.writeln(f"?FIDELITY ERROR: {explain(e)}")
 
     def cmd_tomography(self, rest: str = '') -> None:
         """TOMOGRAPHY [shots] — reconstruct the density matrix from Pauli expectations.
@@ -476,7 +480,7 @@ class AnalysisMixin(PresentationHost):
             self.io.writeln(f"  Trace-preserving: {tp}   Unital: {unital}")
             self.io.writeln(f"  Avg gate fidelity to identity: {f_avg:.6f}")
         except Exception as e:
-            self.io.writeln(f"?PTOMOGRAPHY ERROR: {e}")
+            self.io.writeln(f"?PTOMOGRAPHY ERROR: {explain(e)}")
 
 
     def _transfer_matrix(self, qc: QuantumCircuit) -> np.ndarray:
@@ -642,15 +646,15 @@ class ExportMixin(PresentationHost):
 
         Parses OpenQASM 3 (falling back to 2.0) into a circuit and translates it
         into numbered QUBASIC gate lines, so the result can be LISTed, edited, and
-        re-RUN. Gates outside the built-in set are imported as UNITARY blocks when
-        a matrix is available, otherwise reported and skipped. Reverses EXPORT."""
+        re-RUN. A gate outside the built-in set is written out in the gates that
+        define it, and a bare matrix becomes a UNITARY. Reverses EXPORT."""
         if not rest.strip():
             self.io.writeln("?USAGE: LOADQASM <file.qasm>")
             return
         try:
             path = self._sanitize_path(rest.strip())
         except ValueError as e:
-            self.io.writeln(f"?LOADQASM ERROR: {e}")
+            self.io.writeln(f"?LOADQASM ERROR: {explain(e)}")
             return
         if not os.path.isfile(path) and os.path.isfile(path + '.qasm'):
             path += '.qasm'
@@ -663,7 +667,9 @@ class ExportMixin(PresentationHost):
         for loader, mod in (('loads', 'qiskit.qasm3'), ('loads', 'qiskit.qasm2')):
             try:
                 m = __import__(mod, fromlist=[loader])
-                qc = getattr(m, loader)(text)
+                # The gates of qelib1.inc as EXPORT and Qiskit write it, U and CSX among them.
+                more = {'custom_instructions': m.LEGACY_CUSTOM_INSTRUCTIONS} if mod.endswith('qasm2') else {}
+                qc = getattr(m, loader)(text, **more)
                 break
             except Exception as e:
                 errors.append(f"{mod}: {e}")
@@ -675,7 +681,11 @@ class ExportMixin(PresentationHost):
                 self.io.writeln("  (3.0 import needs the optional package: "
                                 "pip install qubasic[qasm3])")
             return
-        lines, n_unknown, custom = self._circuit_to_qb(qc)
+        try:
+            lines, n_unknown, custom = self._circuit_to_qb(qc)
+        except ValueError as e:
+            self.io.writeln(f"?LOADQASM: {explain(e)}")
+            return
         self.cmd_new(silent=True)
         self.num_qubits = qc.num_qubits
         for name, mat in custom.items():
@@ -689,52 +699,77 @@ class ExportMixin(PresentationHost):
         if n_unknown:
             self.io.writeln(f"  ({n_unknown} non-standard gate(s) imported as UNITARY)")
 
-    def _circuit_to_qb(self, qc: QuantumCircuit) -> tuple[list[str], int, dict]:
+    def _circuit_to_qb(self, qc: QuantumCircuit, custom: dict | None = None) -> tuple[list[str], int, dict]:
         """Translate a QuantumCircuit into QUBASIC gate lines.
 
         Returns (lines, n_unknown, custom_gates). Standard gates map to their
-        QUBASIC form; unknown gates with a matrix become UNITARY definitions.
+        QUBASIC form, others to the gates of their definition, and a matrix
+        to a UNITARY. A measurement the circuit goes on from is a MEAS into a
+        variable c<bit>, which a condition reads; the others are the MEASURE
+        at the end. Raises ValueError for what has no QUBASIC form.
         """
         lines: list[str] = []
-        custom: dict = {}
-        n_unknown = 0
-        has_measure = False
-        names = [inst.operation.name.lower() for inst in qc.data]
-        for k, inst in enumerate(qc.data):
-            op = inst.operation
-            nm = names[k]
-            qidx = [qc.find_bit(q).index for q in inst.qubits]
-            if nm == 'measure':
-                has_measure = True
-                continue
-            if nm == 'barrier':
-                rest = names[k + 1:]
-                if not (rest and all(r == 'measure' for r in rest)):   # MEASURE's own barrier
+        custom = {} if custom is None else custom
+        steps = [(op, [qc.find_bit(q).index for q in qubits], [qc.find_bit(c).index for c in clbits])
+                 for op, qubits, clbits, _ in written_out(qc, lambda op: self._qb_name(op) in GATE_TABLE or op.name in (
+                     'measure', 'barrier', 'reset', 'delay', 'if_else', 'unitary') or op.definition is None)
+                 if op is not None]
+
+        def ends(k: int) -> bool:
+            """Whether nothing after measurement k uses its qubit or its bit."""
+            _, (q,), (c,) = steps[k]
+            return not any(q in qs and op.name not in ('measure', 'barrier') or c in cs for op, qs, cs in steps[k + 1:])
+        final: dict[int, int] = {}
+        for k, (op, qs, cs) in enumerate(steps):
+            if op.name == 'measure':
+                if ends(k):
+                    final[cs[0]] = qs[0]
+                else:
+                    lines.append(f'MEAS {qs[0]} -> c{cs[0]}')
+            elif op.name == 'barrier':
+                if any(later.name != 'measure' for later, _, _ in steps[k + 1:]) or k == len(steps) - 1:
                     lines.append('BARRIER')
-                continue
-            if nm == 'reset':
-                lines.append(f'RESET {qidx[0]}')
-                continue
-            canonical = GATE_ALIASES.get(nm.upper(), nm.upper())
-            if canonical in GATE_TABLE:
-                n_params = GATE_TABLE[canonical][0]
-                params = [repr(float(p)) for p in op.params[:n_params]]
-                args = params + [str(q) for q in qidx]
-                lines.append(f"{canonical} {', '.join(args)}")
+            elif op.name == 'reset':
+                lines.append(f'RESET {qs[0]}')
+            elif op.name == 'delay':
+                lines.append(f'DELAY {qs[0]}, {delay_us(op):.12g}')
+            elif op.name == 'if_else':
+                lines.append(self._qb_condition(qc, op, qs, custom))
+            elif self._qb_name(op) in GATE_TABLE:
+                lines.append(f"{self._qb_name(op)} {', '.join([repr(float(p)) for p in op.params] + [str(q) for q in qs])}")
+            elif op.name == 'unitary':
+                name = f"G{len(custom)}"
+                custom[name] = np.asarray(op.to_matrix(), dtype=complex)
+                lines.append(f"{name} {', '.join(map(str, qs))}")
             else:
-                try:
-                    import numpy as _np
-                    mat = _np.asarray(op.to_matrix(), dtype=complex)
-                    gname = f"G{len(custom)}"
-                    custom[gname] = mat
-                    lines.append(f"{gname} {', '.join(str(q) for q in qidx)}")
-                    n_unknown += 1
-                except Exception:
-                    lines.append(f"REM (skipped unsupported gate: {nm})")
-                    n_unknown += 1
-        if has_measure:
-            lines.append('MEASURE')
-        return lines, n_unknown, custom
+                raise ValueError(f"'{op.name}' has no QUBASIC form")
+        if final:
+            order = [final[c] for c in sorted(final)]
+            lines.append('MEASURE' if order == list(range(qc.num_qubits)) else f"MEASURE {', '.join(map(str, order))}")
+        return lines, len(custom), custom
+
+    @staticmethod
+    def _qb_name(op: Any) -> str:
+        """The QUBASIC name an operation of this kind would have."""
+        name = {'u3': 'U', 'u1': 'P', 'cnot': 'CX', 'cu1': 'CP'}.get(op.name, op.name.upper())
+        return GATE_ALIASES.get(name, name)
+
+    def _qb_condition(self, qc: QuantumCircuit, op: Any, qubits: Sequence[int], custom: dict) -> str:
+        """An if_else as an IF on the bits it reads."""
+        if not isinstance(op.condition, tuple):
+            raise ValueError("a condition that is an expression has no QUBASIC form")
+        where, value = op.condition
+        bits = [where] if isinstance(where, Clbit) else list(where)
+        test = ' AND '.join(f'c{qc.find_bit(bit).index} = {int(value) >> k & 1}' for k, bit in enumerate(bits))
+        halves = []
+        for block in op.blocks:
+            whole = QuantumCircuit(qc.num_qubits)
+            for inst in block.data:
+                if inst.clbits:
+                    raise ValueError("a measurement inside a condition has no QUBASIC form")
+                whole.append(inst.operation, [qubits[block.find_bit(q).index] for q in inst.qubits])
+            halves.append(' : '.join(self._circuit_to_qb(whole, custom)[0]) or 'BARRIER')
+        return f"IF {test} THEN {' ELSE '.join(halves)}"
 
     def cmd_savepng(self, rest: str) -> None:
         """SAVEPNG <file> [screen|hist|bloch|circuit] — save a picture as a PNG image.
@@ -752,7 +787,7 @@ class ExportMixin(PresentationHost):
         try:
             path = self._sanitize_path(parts[0])
         except ValueError as e:
-            self.io.writeln(f"?SAVEPNG ERROR: {e}")
+            self.io.writeln(f"?SAVEPNG ERROR: {explain(e)}")
             return
         checked = self._check_agent_path(path, "SAVEPNG")
         if checked is None:
@@ -770,7 +805,7 @@ class ExportMixin(PresentationHost):
                 with open(path, 'wb') as fh:
                     fh.write(self._gfx_png())
             except OSError as e:
-                self.io.writeln(f"?SAVEPNG ERROR: {e}")
+                self.io.writeln(f"?SAVEPNG ERROR: {explain(e)}")
                 return
             self.io.writeln(f"SAVED screen image to {path}")
             return
@@ -803,7 +838,7 @@ class ExportMixin(PresentationHost):
                 try:
                     fig = self.last_circuit.draw('mpl')
                 except Exception as e:
-                    self.io.writeln(f"?circuit image needs pylatexenc (pip install pylatexenc): {e}")
+                    self.io.writeln(f"?circuit image needs pylatexenc (pip install pylatexenc): {explain(e)}")
                     return
             else:
                 self.io.writeln("?SAVEPNG type must be screen, hist, bloch or circuit")
@@ -813,7 +848,7 @@ class ExportMixin(PresentationHost):
             plt.close(fig)
             self.io.writeln(f"SAVED {what} image to {path}")
         except Exception as e:
-            self.io.writeln(f"?SAVEPNG ERROR: {e}")
+            self.io.writeln(f"?SAVEPNG ERROR: {explain(e)}")
 
     def cmd_export(self, rest: str) -> None:
         """EXPORT [filename] — export circuit as OpenQASM (2.0, else 3.0)."""
@@ -848,7 +883,7 @@ class ExportMixin(PresentationHost):
             try:
                 path = self._sanitize_path(rest)
             except ValueError as e:
-                self.io.writeln(f"?EXPORT ERROR: {e}")
+                self.io.writeln(f"?EXPORT ERROR: {explain(e)}")
                 return
             checked = self._check_agent_path(path, "EXPORT")
             if checked is None:
@@ -885,7 +920,7 @@ class ExportMixin(PresentationHost):
             try:
                 path = self._sanitize_path(rest)
             except ValueError as e:
-                self.io.writeln(f"?CSV ERROR: {e}")
+                self.io.writeln(f"?CSV ERROR: {explain(e)}")
                 return
             checked = self._check_agent_path(path, "CSV")
             if checked is None:

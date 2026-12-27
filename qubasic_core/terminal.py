@@ -27,6 +27,7 @@ import warnings as _warnings
 _warnings.filterwarnings('ignore', message=r".*match a supported version.*")
 
 import sys
+import threading
 import time
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Callable
@@ -69,6 +70,7 @@ from qubasic_core.engine import (
     QubasicError,
     ServicesMixin,
     StdIOPort,
+    explain,
 )
 from qubasic_core.expression import ExpressionMixin, NameTable, StringMixin, SymbolState, VariableMixin
 from qubasic_core.host import HostState
@@ -84,7 +86,7 @@ from qubasic_core.locc import LOCCMixin
 from qubasic_core.logical import EncodedMixin, LatticeMixin, LogicalMixin
 from qubasic_core.machine import ConfigMixin, DemoMixin, MemoryMixin, ProfilerMixin
 from qubasic_core.noise import MitigationMixin, NoiseMixin, NoiseState
-from qubasic_core.parser import GATE_ALIASES, GATE_TABLE, RE_LINE_NUM, parse_stmt, strip_comment
+from qubasic_core.parser import GATE_ALIASES, GATE_HELP, GATE_TABLE, RE_LINE_NUM, parse_stmt, strip_comment
 from qubasic_core.physics import BosonicMixin, DynamicsMixin, PauliPropMixin, QuditMixin
 from qubasic_core.qec import CodesMixin, DecodingMixin, RatesMixin
 from qubasic_core.simtools import ram_gb
@@ -343,6 +345,16 @@ class QubasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMix
         except Exception:
             pass
 
+    @staticmethod
+    def _warm_up() -> None:
+        """Compile a circuit while the first program is typed: Qiskit loads
+        its compiler's plugins, IBM's among them, on first use."""
+        try:
+            from qiskit import QuantumCircuit, transpile
+            transpile(QuantumCircuit(1), basis_gates=['u', 'cx'], optimization_level=1)
+        except Exception:
+            pass                           # the program's own RUN reports what is wrong
+
     def repl(self) -> None:
         # Enable VT100 escape sequences on Windows console
         if sys.platform == 'win32':
@@ -355,6 +367,8 @@ class QubasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMix
         self.print_banner()
         self.io.writeln(f"  Tip: {tip_of_the_day()}")
         self._setup_readline()
+        if sys.stdin is not None and sys.stdin.isatty():
+            threading.Thread(target=self._warm_up, daemon=True).start()
         while True:
             try:
                 prompt = self._status_prompt() if self._prompt == '] ' else self._prompt
@@ -533,7 +547,7 @@ class QubasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMix
             except QubasicError as e:
                 self.io.writeln(f"?{e.message}")
             except Exception as e:
-                self.io.writeln(f"?ERROR: {e}")
+                self.io.writeln(f"?ERROR: {explain(e)}")
         else:
             # Implicit LET: a bare assignment (x = 5, s$ = "hi") routed to the
             # LET handler so it works without the keyword, as in every BASIC.
@@ -544,13 +558,13 @@ class QubasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMix
                 except QubasicError as e:
                     self.io.writeln(f"?{e.message}")
                 except Exception as e:
-                    self.io.writeln(f"?ERROR: {e}")
+                    self.io.writeln(f"?ERROR: {explain(e)}")
                 return
             # Try as immediate gate / subroutine
             try:
                 self.run_immediate(line)
             except Exception as e:
-                message = str(e)
+                message = explain(e)
                 if message.startswith('UNKNOWN GATE'):
                     self.io.writeln(f"?SYNTAX ERROR: {message}")
                     self._suggest_command(cmd)
@@ -602,8 +616,10 @@ class QubasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMix
                 return
             gate_key = GATE_ALIASES.get(arg, arg)
             if gate_key in GATE_TABLE:
+                operands, does = GATE_HELP[gate_key]
                 n_params, n_qubits = GATE_TABLE[gate_key]
-                self.io.writeln(f"\n  {arg}: gate — {n_params} parameter(s), {n_qubits} qubit(s)\n")
+                example = ', '.join([*('PI/2', 'PI/4', '0')[:n_params], *map(str, range(n_qubits))])
+                self.io.writeln(f"\n  {arg} {operands}\n      {does} (gate)\n      for example  {arg} {example}\n")
                 return
             self.io.writeln(f"  No help entry for '{arg}'. Type HELP for the full reference.")
             self._suggest_command(arg)

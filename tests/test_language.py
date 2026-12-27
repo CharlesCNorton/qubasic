@@ -358,6 +358,22 @@ class TestFunctions(unittest.TestCase):
         self.assertRegex(t._safe_eval('TIME$'), r'^\d\d:\d\d:\d\d$')
         self.assertEqual(t._safe_eval('INKEY$'), '')
 
+    def test_warming_up_changes_nothing(self):
+        state = np.random.get_state()[1].copy()
+        self.assertIsNone(QubasicTerminal._warm_up())
+        np.testing.assert_array_equal(np.random.get_state()[1], state)
+
+    def test_errors_in_the_words_of_the_prompt(self):
+        for line, said in (('SHOTS x', "'x' is not a whole number"), ('QUBITS 2.5', "'2.5' is not a whole number"),
+                           ('NOISE depolarizing (', "'(' is not a number"), ('QZ', 'too few arguments'),
+                           ('PRINT SQR(-1)', 'ILLEGAL FUNCTION CALL'), ('PRINT EXP(1000)', 'OVERFLOW'),
+                           ('PRINT LEN()', 'too few arguments'), ('PRINT SIN(1, 2)', 'wrong number of arguments'),
+                           ('UNITARY B = [[1, 0], [0]]', 'not lists of numbers of one length'),
+                           ('NOISE readout 2', 'between 0 and 1'), ('DELETE 10--1', 'too many arguments')):
+            out = feed(term(), line)
+            self.assertIn(said, out, line)
+            self.assertNotRegex(out, r'invalid literal|could not convert|index out of range|unpack|domain error|positional')
+
     def test_error_codes(self):
         for msg, code in [('ERROR 42', 42), ('OVERFLOW: x', 6), ('LINE 20: SUBSCRIPT OUT OF RANGE', 9),
                           ('DIVISION BY ZERO', 11), ('SQR: math domain error', 5),
@@ -699,6 +715,25 @@ class TestLoops(unittest.TestCase):
     def test_exit_for(self):
         t, _ = run_lines(['10 FOR i = 1 TO 9', '20 IF i = 4 THEN EXIT FOR', '30 NEXT', '40 r = i'])
         self.assertEqual(t.variables['r'], 4)
+
+
+class TestConditionsInParentheses(unittest.TestCase):
+    """A condition that opens with a parenthesis is no array assignment."""
+
+    def test_elseif(self):
+        for x, want in ((1, 'one'), (4, 'four'), (9, 'none')):
+            for cond in ('(x) = 4', '(x + 0) = 4 AND (1) = 1', '(x) = (4)'):
+                t, _, _ = run(f'x = {x}\nIF (x) = 1 THEN\nr$ = "one"\nELSEIF {cond} THEN\nr$ = "four"\n'
+                              'ELSE\nr$ = "none"\nEND IF')
+                self.assertEqual(t.variables['r$'], want)
+        t, _, _ = run('a$ = "x"\nIF 0 THEN\nk = 1\nELSEIF(a$)="x" THEN\nk = 2\nEND IF')
+        self.assertEqual(t.variables['k'], 2)
+
+    def test_write(self):
+        _, out, _ = run('x = 3\nWRITE (x) = 3, (x) = 4')
+        self.assertIn('-1,0', out)
+        t, _, _ = run('DIM data(3)\ndata(1) = 5\nk = data(1)')
+        self.assertEqual(t.variables['k'], 5)
 
 
 class TestForReachesItsLimit(unittest.TestCase):

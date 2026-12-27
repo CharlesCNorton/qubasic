@@ -20,7 +20,7 @@ import numpy as np
 from qiskit import QuantumCircuit
 
 from qubasic_core.devices import CONTROL_GLYPHS, KEY_TRAP_KEYS, defined_keys, read_terminal_keys
-from qubasic_core.engine import ExecContext, ExecOutcome, ExecResult, MidCircuitRead, ProgramEnd, Transfer
+from qubasic_core.engine import ExecContext, ExecOutcome, ExecResult, MidCircuitRead, ProgramEnd, Transfer, explain
 from qubasic_core.expression import (
     ArrayRef,
     LValue,
@@ -2180,10 +2180,13 @@ class StatementMixin(LanguageHost):
             product = matrix @ matrix.conj().T
             if not np.allclose(product, np.eye(matrix.shape[0]), atol=1e-6):
                 raise ValueError("Matrix is not unitary (U @ U† ≠ I, atol=1e-6). Use expressions like 1/sqrt(2) instead of truncated decimals.")
+            if not np.allclose(product, np.eye(matrix.shape[0]), rtol=0, atol=1e-14):      # rounded: the nearest unitary
+                u, _, vh = np.linalg.svd(matrix)
+                matrix = u @ vh
             self._custom_gates[name] = matrix
             self.io.writeln(f"UNITARY {name}: {n_qubits}-qubit gate defined")
         except Exception as e:
-            self.io.writeln(f"?UNITARY ERROR: {e}")
+            self.io.writeln(f"?UNITARY ERROR: {explain(e)}")
         return True
 
     def _try_exec_get(self, stmt: str, run_vars: MutableMapping[str, Any]) -> bool:

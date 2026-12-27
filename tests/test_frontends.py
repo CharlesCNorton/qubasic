@@ -711,16 +711,73 @@ class TestExport(InTempDir):
         self.assertEqual([t2.program[k] for k in sorted(t2.program)],
                          ['H 0', 'CX 0, 1', 'RZ 0.25, 1', 'BARRIER', 'RESET 0', 'MEASURE'])
 
-    def test_loadqasm_imports_unknown_gates_as_matrices(self):
-        from qiskit.circuit.library import XXPlusYYGate
-        qc = QuantumCircuit(2)
-        qc.append(XXPlusYYGate(0.3, 0.2), [0, 1])
-        lines, n_unknown, custom = term(agent=True)._circuit_to_qb(qc)
-        self.assertEqual((lines, n_unknown), (['G0 0, 1'], 1))
+    def imported(self, qc):
+        """The state a program made from a circuit runs to, against the circuit's own."""
+        from qiskit.quantum_info import Statevector
+        t = term(qc.num_qubits, agent=True)
+        lines, _, custom = t._circuit_to_qb(qc)
+        t._custom_gates.update(custom)
+        out = feed(t, *(f'{10 * k + 10} {ln}' for k, ln in enumerate(lines)), 'RUN')
+        self.assertNotIn('?', out)
+        self.assertAlmostEqual(abs(np.vdot(t.last_sv, Statevector(qc).data)), 1, places=7)
+        return lines, custom
+
+    def test_loadqasm_writes_out_gates_it_has_no_name_for(self):
+        from qiskit.circuit.library import UnitaryGate, XXPlusYYGate
+        from qiskit.quantum_info import random_unitary
+        qc = QuantumCircuit(3)
+        qc.h(range(3))
+        qc.append(XXPlusYYGate(0.3, 0.2), [0, 2])
+        qc.mcp(0.4, [0, 1], 2)
+        self.assertEqual(self.imported(qc)[1], {})
+        qc.append(UnitaryGate(random_unitary(4, seed=1)), [2, 1])
+        lines, custom = self.imported(qc)
+        self.assertEqual(lines[-1], 'G0 2, 1')
         self.assertEqual(custom['G0'].shape, (4, 4))
         known = QuantumCircuit(2)
         known.rzx(0.3, 0, 1)
-        self.assertEqual(term(agent=True)._circuit_to_qb(known)[:2], (['RZX 0.3, 0, 1'], 0))
+        self.assertEqual(self.imported(known), (['RZX 0.3, 0, 1'], {}))
+
+    def test_exported_gates_load_again(self):
+        for gates in (['U 0.1, 0.2, 0.3, 0'], ['SXDG 0', 'RZX 0.3, 0, 1'], ['CTRL SX 0, 1'], ['ISWAP 0, 1', 'DCX 1, 2'],
+                      ['MCX 0, 1, 2', 'MCP 0.3, 0, 1, 2'], ['DIFFUSE 0-2'], ['QFT 0-2', 'QADDC 3, 0-2'],
+                      ['UNITARY MYG = [[0.6, 0.8], [-0.8, 0.6]]', 'MYG 1', 'ECR 1, 2']):
+            t, back = term(3, agent=True), term(agent=True)
+            lines = [f'{10 * k + 40} {ln}' for k, ln in enumerate(gates)]
+            feed(t, '10 RY 0.4, 0', '20 RY 1.1, 1', '30 RY 2, 2', *lines, 'RUN', 'EXPORT g.qasm', 'EXPORT g.qasm')
+            out = feed(back, 'LOADQASM g.qasm', 'RUN')
+            self.assertNotIn('?', out, gates)
+            self.assertAlmostEqual(abs(np.vdot(t.last_sv, back.last_sv)), 1, places=6, msg=str(gates))
+
+    def loaded(self, body):
+        with open('m.qasm', 'w') as f:
+            f.write('OPENQASM 2.0;\ninclude "qelib1.inc";\n' + body)
+        t = term(agent=True)
+        out = feed(t, 'SEED 1', 'LOADQASM m.qasm', 'RUN')
+        self.assertNotIn('?', out)
+        return list(t.program.values()), set(t.last_counts or {})
+
+    def test_loadqasm_keeps_what_is_measured_and_when(self):
+        self.assertEqual(self.loaded('qreg q[3];\ncreg c[2];\nx q[2];\nmeasure q[2]->c[0];\nmeasure q[0]->c[1];\n'),
+                         (['X 2', 'MEASURE 2, 0'], {'01'}))
+        lines, counts = self.loaded(
+            'qreg q[3];\ncreg a[1];\ncreg b[1];\ncreg r[1];\nx q[0];\nh q[1];\ncx q[1],q[2];\ncx q[0],q[1];\nh q[0];\n'
+            'measure q[0]->a[0];\nmeasure q[1]->b[0];\nif(b==1) x q[2];\nif(a==1) z q[2];\nmeasure q[2]->r[0];\n')
+        self.assertEqual(lines[5:], ['MEAS 0 -> c0', 'MEAS 1 -> c1', 'IF c1 = 1 THEN X 2', 'IF c0 = 1 THEN Z 2', 'MEASURE 2'])
+        self.assertEqual(counts, {'1'})
+        lines, counts = self.loaded('qreg q[2];\ncreg c[2];\ncreg d[1];\nx q[0];\nmeasure q[0]->c[0];\n'
+                                    'if(c==1) x q[1];\nif(c==2) x q[0];\nmeasure q[1]->d[0];\n')
+        self.assertIn('IF c0 = 1 AND c1 = 0 THEN X 1', lines)
+        self.assertEqual(counts, {'1'})
+
+    def test_loadqasm_refuses_what_it_cannot_say(self):
+        from qiskit.circuit.classical import expr
+        qc = QuantumCircuit(1, 1)
+        qc.measure(0, 0)
+        with qc.if_test(expr.logic_not(qc.clbits[0])):
+            qc.x(0)
+        with self.assertRaisesRegex(ValueError, 'no QUBASIC form'):
+            term(agent=True)._circuit_to_qb(qc)
 
     def test_loadqasm_errors(self):
         t = term(agent=True)
@@ -1116,6 +1173,98 @@ class TestIBMHardware(unittest.TestCase):
         out = feed(t, '10 RY theta, 0', 'QPU fake_five SHOTS 200 SWEEP theta 0 PI 2')
         self.assertEqual(self.runtime.jobs_sent[-1], 4)
         self.assertIn('readout-mitigated with the calibrations sent in the job', out)
+
+    def _spoil(self, bad):
+        """Give the device's calibration a high error on these qubits and couplers."""
+        from qiskit.transpiler import InstructionProperties
+        target = self.runtime.QiskitRuntimeService().backend('fake_five').target
+        for name in target.operation_names:
+            for qubits, props in list((target[name] or {}).items()):
+                if qubits and props is not None and props.error is not None:
+                    error = 0.3 if bad.intersection(qubits) else 1e-4
+                    target.update_instruction_properties(name, qubits, InstructionProperties(props.duration, error))
+
+    def test_programs_go_to_the_qubits_the_calibration_favours(self):
+        self._spoil({0, 1, 2})
+        t = term(2, seed=1)
+        out = feed(t, '10 H 0', '20 CX 0, 1', '30 MEASURE', 'QPU fake_five SHOTS 100')
+        self.assertRegex(out, r'on device qubits (3, 4|4, 3)')
+        self.assertIn(', 1 two-qubit gate on the device', out)               # the barrier before MEASURE is none
+        self.assertRegex(feed(t, 'DEVICE IBM fake_five', 'RUN'), r'routed onto device: .*device qubits (3, 4|4, 3)')
+        self.assertRegex(feed(t, 'LAYOUT 2, 0', 'QPU fake_five SHOTS 100'), 'on device qubits 2, 0')
+
+    def test_the_points_of_a_sweep_share_their_qubits(self):
+        self._spoil({0, 1})
+        t = term(3, seed=1)
+        feed(t, '10 RY theta, 0', '20 CX 0, 1', '30 CX 0, 1', '40 CX 1, 2', '50 MEASURE', 'QPU fake_five SHOTS 50 SWEEP theta 0 PI 4')
+        layouts = {tuple(qc.layout.initial_index_layout(filter_ancillas=True)) for qc in self.runtime.pubs_sent[-1]}
+        self.assertEqual(len(layouts), 1)
+        self.assertEqual(set(layouts.pop()), {2, 3, 4})
+
+    def test_placement_sees_gates_inside_conditions_and_ones_that_cancel(self):
+        from qubasic_core.simulator import placement
+        self._spoil({0, 1})
+        target = self.runtime.QiskitRuntimeService().backend('fake_five').target
+        qc = QuantumCircuit(2, 1)
+        qc.measure(0, 0)
+        with qc.if_test((qc.clbits[0], 1)):
+            qc.cx(0, 1)
+            qc.cx(0, 1)
+        self.assertTrue({2, 3, 4}.issuperset(placement([qc], target)))
+
+    def test_placement_keeps_coupled_qubits_together(self):
+        from qiskit.providers.fake_provider import GenericBackendV2
+        from qiskit.transpiler import CouplingMap
+
+        from qubasic_core.simulator import placement
+        for seed in range(6):
+            target = GenericBackendV2(16, coupling_map=CouplingMap.from_line(16), seed=seed).target
+            for n in (2, 3, 5):
+                qc = QuantumCircuit(n)
+                qc.h(0)
+                for q in range(n - 1):
+                    qc.cx(q, q + 1)
+                for tail in (lambda c: None, lambda c: c.measure_all(), lambda c: (c.save_statevector(), c.measure_all())):
+                    tried = qc.copy()
+                    tail(tried)
+                    wires = placement([tried], target)
+                    self.assertTrue(all(abs(a - b) == 1 for a, b in zip(wires, wires[1:])), (seed, n, wires))
+
+    def test_every_reading_command_works_on_a_device(self):
+        """ESTIMATE, EXPECT, DENSITY, ZNE and the SAVE_ statements read the state RUN leaves on an IBM device."""
+        t = term(2, seed=1, shots=4000)
+        out = feed(t, 'DEVICE IBM fake_five', '10 H 0', '20 CX 0, 1', '30 SAVE_EXPECT ZZ 0 1 -> z', '40 SAVE_PROBS 0 1 -> p',
+                   'RUN', 'DENSITY', 'SAMPLE')
+        self.assertNotIn('?', out)
+        z = t.variables['z']
+        self.assertGreater(z, 0.85)
+        self.assertLess(z, 0.9999)                                            # the device's errors show
+        self.assertAlmostEqual(t.arrays['p'][0] + t.arrays['p'][3] - t.arrays['p'][1] - t.arrays['p'][2], z, places=6)
+        for command, pattern in (('EXPECT ZZ 0 1', r'= (-?[\d.]+)'), ('ESTIMATE ZZ 0 1', r'= (-?[\d.]+)'),
+                                 ('ZNE 1.0 ZZ 0 1', r'scale 1\s+<O> = ([-+][\d.]+)')):
+            out = feed(t, command)
+            self.assertRegex(out, pattern, command)
+            self.assertAlmostEqual(float(re.search(pattern, out).group(1)), z, delta=3e-3, msg=command)
+
+    def test_a_condition_on_a_wide_device_needs_only_its_qubits(self):
+        from qiskit.providers.fake_provider import GenericBackendV2
+        from qiskit.transpiler import CouplingMap
+        wide = GenericBackendV2(60, coupling_map=CouplingMap.from_line(60), basis_gates=['id', 'rz', 'sx', 'x', 'cz'],
+                                control_flow=True, seed=1)
+        t = term(3, seed=1, shots=400)
+        t._ibm_service = lambda: types.SimpleNamespace(backend=lambda name: wide)
+        for tail in ('50 MEASURE', '50 MEASURE 1', '50 SAVE_EXPECT ZZ 0 1 -> z'):
+            out = feed(t, 'DEVICE IBM wide', '10 X 0', '20 MEAS 0 -> m', '30 IF m THEN X 1: CX 1, 2', '40 X 0', tail, 'RUN')
+            self.assertNotIn('?', out, tail)
+            if 'MEASURE' in tail:
+                self.assertGreater(t.last_counts.get('110', 0) + t.last_counts.get('1', 0), 340)
+        self.assertLess(t.variables['z'], -0.8)                                # qubit 0 back in 0, qubit 1 in 1
+
+    def test_qpu_time_is_waited_for(self):
+        t = term(1, seed=1)
+        for told, said in (([0, None, 3], '3.0 s of QPU time'), ([0] * 9, 'shots\n')):
+            with mock.patch.object(_FakeJob, 'usage', side_effect=told), mock.patch('time.sleep'):
+                self.assertIn(said, feed(t, '10 X 0', '20 MEASURE', 'QPU fake_five SHOTS 50'))
 
     def test_calibration_measures_the_qubits_the_results_are_read_from(self):
         """Routing moves a program's qubits, so the calibration follows its

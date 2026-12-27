@@ -580,46 +580,46 @@ program lines, and most can be typed at the prompt as well.
 
 Parameters come first, then qubits: `RX theta, q`, `CRZ theta, c, t`, `U theta, phi, lambda, q`.
 
-| Gate | Parameters | Qubits | Aliases |
-|---|---|---|---|
-| CCX | 0 | 3 | TOFFOLI |
-| CCZ | 0 | 3 |  |
-| CH | 0 | 2 |  |
-| CP | 1 | 2 |  |
-| CRX | 1 | 2 |  |
-| CRY | 1 | 2 |  |
-| CRZ | 1 | 2 |  |
-| CS | 0 | 2 |  |
-| CSDG | 0 | 2 |  |
-| CSWAP | 0 | 3 | FREDKIN |
-| CSX | 0 | 2 |  |
-| CX | 0 | 2 | CNOT |
-| CY | 0 | 2 |  |
-| CZ | 0 | 2 |  |
-| DCX | 0 | 2 |  |
-| ECR | 0 | 2 |  |
-| H | 0 | 1 |  |
-| ID | 0 | 1 |  |
-| ISWAP | 0 | 2 |  |
-| P | 1 | 1 |  |
-| RX | 1 | 1 |  |
-| RXX | 1 | 2 |  |
-| RY | 1 | 1 |  |
-| RYY | 1 | 2 |  |
-| RZ | 1 | 1 |  |
-| RZX | 1 | 2 |  |
-| RZZ | 1 | 2 |  |
-| S | 0 | 1 |  |
-| SDG | 0 | 1 |  |
-| SWAP | 0 | 2 |  |
-| SX | 0 | 1 |  |
-| SXDG | 0 | 1 |  |
-| T | 0 | 1 |  |
-| TDG | 0 | 1 |  |
-| U | 3 | 1 |  |
-| X | 0 | 1 |  |
-| Y | 0 | 1 |  |
-| Z | 0 | 1 |  |
+| Gate | What it does | Also |
+|---|---|---|
+| `CCX a, b, t` | flips t when a and b are both 1 | TOFFOLI |
+| `CCZ a, b, c` | flips the sign when all three qubits are 1 |  |
+| `CH c, t` | applies H to t when c is 1 |  |
+| `CP theta, c, t` | turns the phase by theta radians when both qubits are 1 |  |
+| `CRX theta, c, t` | applies RX theta to t when c is 1 |  |
+| `CRY theta, c, t` | applies RY theta to t when c is 1 |  |
+| `CRZ theta, c, t` | applies RZ theta to t when c is 1 |  |
+| `CS c, t` | applies S to t when c is 1 |  |
+| `CSDG c, t` | applies SDG to t when c is 1 |  |
+| `CSWAP c, a, b` | exchanges a and b when c is 1 | FREDKIN |
+| `CSX c, t` | applies SX to t when c is 1 |  |
+| `CX c, t` | flips t when c is 1 | CNOT |
+| `CY c, t` | applies Y to t when c is 1 |  |
+| `CZ c, t` | flips the sign when both qubits are 1 |  |
+| `DCX a, b` | CX a, b and then CX b, a |  |
+| `ECR a, b` | the echoed cross-resonance gate some IBM devices are built on; a CX up to one-qubit gates |  |
+| `H q` | turns 0 into an equal mix of 0 and 1, and back (Hadamard) |  |
+| `ID q` | leaves the qubit as it is |  |
+| `ISWAP a, b` | exchanges two qubits and turns the phase by PI/2 where they differ |  |
+| `P theta, q` | turns the phase of the 1 part by theta radians |  |
+| `RX theta, q` | turns the qubit by theta radians about the x axis |  |
+| `RXX theta, a, b` | couples two qubits: EXP(-i theta/2 XX) |  |
+| `RY theta, q` | turns the qubit by theta radians about the y axis: from 0, it then reads 1 with chance SIN(theta/2)^2 |  |
+| `RYY theta, a, b` | couples two qubits: EXP(-i theta/2 YY) |  |
+| `RZ theta, q` | turns the qubit by theta radians about the z axis, which changes its phase alone |  |
+| `RZX theta, a, b` | couples two qubits: EXP(-i theta/2 ZX), Z on a and X on b |  |
+| `RZZ theta, a, b` | couples two qubits: EXP(-i theta/2 ZZ) |  |
+| `S q` | turns the phase of the 1 part by a quarter circle, PI/2 |  |
+| `SDG q` | undoes S |  |
+| `SWAP a, b` | exchanges two qubits |  |
+| `SX q` | half an X: two in a row make one |  |
+| `SXDG q` | undoes SX |  |
+| `T q` | turns the phase of the 1 part by an eighth of a circle, PI/4 |  |
+| `TDG q` | undoes T |  |
+| `U theta, phi, lambda, q` | any one-qubit gate: RZ lambda, then RY theta, then RZ phi, up to a phase |  |
+| `X q` | flips the qubit: 0 becomes 1 and 1 becomes 0 |  |
+| `Y q` | flips the qubit and its phase |  |
+| `Z q` | flips the sign of the 1 part |  |
 
 ## Constants
 

@@ -19,7 +19,7 @@ import numpy as np
 from qiskit import QuantumCircuit, transpile
 from qiskit_aer import AerSimulator
 
-from qubasic_core.engine import MAX_QUBITS, RAM_BUDGET_FRACTION, QubasicRangeError
+from qubasic_core.engine import MAX_QUBITS, RAM_BUDGET_FRACTION, QubasicRangeError, explain
 from qubasic_core.expression import round_half_even
 from qubasic_core.host import SimulationHost
 from qubasic_core.parser import RE_POKE
@@ -952,14 +952,14 @@ class MemoryMixin(SimulationHost):
                     self._poke(addr, val)
                     self.io.writeln(f"  ${addr:04X} <- {val}")
                 except Exception as e:
-                    self.io.writeln(f"?{e}")
+                    self.io.writeln(f"?{explain(e)}")
             else:
                 try:
                     addr = round_half_even(self.eval_expr(line))
                     val = self._peek(addr)
                     self.io.writeln(f"  ${addr:04X} = {val}")
                 except Exception as e:
-                    self.io.writeln(f"?{e}")
+                    self.io.writeln(f"?{explain(e)}")
         self.io.writeln("MONITOR OFF")
 
     def _try_exec_wait(self, stmt: str, run_vars: MutableMapping[str, Any]) -> bool:
@@ -1163,7 +1163,7 @@ class ProfilerMixin(SimulationHost):
         try:
             path = self._sanitize_path(path)
         except (ValueError, AttributeError) as e:
-            self.io.writeln(f"?STATS CSV ERROR: {e}")
+            self.io.writeln(f"?STATS CSV ERROR: {explain(e)}")
             return
         n = len(self.machine.runs)
         state_totals: dict[str, list[int]] = {}

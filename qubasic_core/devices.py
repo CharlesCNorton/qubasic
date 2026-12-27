@@ -24,7 +24,7 @@ from typing import IO, Any, Callable
 
 import numpy as np
 
-from qubasic_core.engine import NullIO
+from qubasic_core.engine import NullIO, explain
 from qubasic_core.expression import (
     CP437,
     ELEMENT_FORMAT,
@@ -1191,7 +1191,7 @@ class GraphicsMixin(LanguageHost):
         try:
             self._gfx_show(int(rest) if rest.strip() else None)
         except ValueError as e:
-            self.io.writeln(f"?{e}")
+            self.io.writeln(f"?{explain(e)}")
 
     def _gfx_png(self) -> bytes:
         return png_bytes(self._gfx().rgb())
@@ -1895,7 +1895,7 @@ class SoundMixin(LanguageHost):
         try:
             path = self._sanitize_path(parts[0])
         except ValueError as e:
-            self.io.writeln(f"?SAVEWAV ERROR: {e}")
+            self.io.writeln(f"?SAVEWAV ERROR: {explain(e)}")
             return
         checked = self._check_agent_path(path, "SAVEWAV")
         if checked is None:
@@ -1908,7 +1908,7 @@ class SoundMixin(LanguageHost):
             with open(path, 'wb') as fh:
                 fh.write(wav_bytes(synthesize(self.sound.events)))
         except OSError as e:
-            self.io.writeln(f"?SAVEWAV ERROR: {e}")
+            self.io.writeln(f"?SAVEWAV ERROR: {explain(e)}")
             return
         self.io.writeln(f"SAVED {self._sound_seconds():.2f} s of sound to {path}")
         if len(parts) > 1 and parts[1].upper() == 'CLEAR':
@@ -2485,7 +2485,7 @@ class FileIOMixin(LanguageHost):
         try:
             handle, path, mode_str = self._open_file(rest)
         except Exception as e:
-            self.io.writeln(f"?OPEN ERROR: {e}")
+            self.io.writeln(f"?OPEN ERROR: {explain(e)}")
             return
         self.io.writeln(f"OPENED #{handle} ({path}, {mode_str})")
 
@@ -2611,7 +2611,7 @@ class FileIOMixin(LanguageHost):
         try:
             closed = self._close_list(rest, self.variables)
         except Exception as e:
-            self.io.writeln(f"?CLOSE ERROR: {e}")
+            self.io.writeln(f"?CLOSE ERROR: {explain(e)}")
             return
         self.io.writeln("CLOSED ALL" if not rest.strip() else
                         "CLOSED " + ', '.join(f"#{h}" for h in closed))
@@ -3134,4 +3134,4 @@ class FileIOMixin(LanguageHost):
         try:
             self._files_listing(self._file_name_value(rest, self.variables) if rest.strip() else '*')
         except Exception as e:
-            self.io.writeln(f"?{e}")
+            self.io.writeln(f"?{explain(e)}")
