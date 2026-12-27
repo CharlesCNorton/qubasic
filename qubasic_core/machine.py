@@ -1292,29 +1292,28 @@ class DemoMixin(SimulationHost):
         self.cmd_new()
         self.num_qubits = 3
         self.program = {
-            10:  "REM === Quantum Teleportation (circuit only) ===",
-            20:  "REM Qubit 0: state to teleport (prepared as |+>)",
-            30:  "REM Qubit 1-2: entangled Bell pair (the 'channel')",
-            40:  "REM Shows the entangling stage of teleportation.",
-            50:  "REM Classical correction requires mid-circuit measurement",
-            60:  "REM with feedforward, which needs LOCC mode.",
-            70:  "REM >>> For full teleportation: DEMO LOCC-TELEPORT <<<",
-            80:  "REM",
-            90:  "REM Prepare state to teleport (|+> on qubit 0)",
-            100: "H 0",
-            110: "REM Create Bell pair on qubits 1,2",
-            120: "H 1",
-            130: "CX 1,2",
-            140: "REM Teleportation circuit (without classical correction)",
-            150: "CX 0,1",
-            160: "H 0",
-            170: "MEASURE",
+            10:  "REM === Quantum Teleportation ===",
+            20:  "REM Qubit 0 holds the state to send, one that reads 1 a quarter of the time",
+            30:  "RY PI/3, 0",
+            40:  "REM Qubits 1 and 2 are an entangled pair: 1 is Alice's, 2 is Bob's",
+            50:  "H 1",
+            60:  "CX 1, 2",
+            70:  "REM Alice joins her two qubits, measures them, and sends Bob the two bits",
+            80:  "CX 0, 1",
+            90:  "H 0",
+            100: "MEAS 0 -> a",
+            110: "MEAS 1 -> b",
+            120: "REM Bob puts his qubit right with the bits",
+            130: "IF b THEN X 2",
+            140: "IF a THEN Z 2",
+            150: "MEASURE 2",
         }
-        self.io.writeln("LOADED: Quantum Teleportation — circuit stage (3 qubits)")
-        self.io.writeln("  Without correction: uniform over all 8 outcomes.")
-        self.io.writeln("  For full protocol with correction: DEMO LOCC-TELEPORT")
+        self.io.writeln("LOADED: Quantum Teleportation (3 qubits)")
+        self.io.writeln("  Expect: qubit 2 reads 1 a quarter of the time, as qubit 0 would have")
         self.cmd_list()
         self.cmd_run()
+        ones = (self.last_counts or {}).get('1', 0) / max(1, sum((self.last_counts or {}).values()))
+        self.io.writeln(f"  Bob's qubit reads 1 in {100 * ones:.1f}% of the shots; Alice's state has 25%")
 
     def _demo_grover(self) -> None:
         self.cmd_new()
@@ -1448,7 +1447,7 @@ class DemoMixin(SimulationHost):
         self.program = {
             10:  "REM === Superdense Coding ===",
             20:  "REM Send 2 classical bits using 1 qubit.",
-            30:  "REM Encoding: 00->I, 01->X, 10->Z, 11->ZX (=iY)",
+            30:  "REM Encoding: 00->I, 01->Z, 10->X, 11->ZX (=iY)",
             40:  "REM Sending message '11'",
             50:  "REM",
             60:  "REM Create Bell pair",

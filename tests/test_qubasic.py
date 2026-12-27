@@ -931,7 +931,7 @@ class TestFileIO(unittest.TestCase):
                 f.write(f"10 H 0\n{cmd}\n20 X 0\n")
             try:
                 _, out = capture(QubasicTerminal().cmd_include, path)
-                self.assertIn('BLOCKED', out, f"{cmd} should be blocked")
+                self.assertIn(f'line 2 left out: {cmd}', out)
             finally:
                 os.unlink(path)
         # depth limit
@@ -1047,11 +1047,10 @@ class TestDemos(unittest.TestCase):
         # Deutsch
         t, _ = self._run('DEUTSCH')
         self.assertEqual(max(t.last_counts, key=t.last_counts.get)[-1], '1')
-        # Teleport: all 8 outcomes possible
+        # Teleport: the received qubit reads 1 a quarter of the time
         t, _ = self._run('TELEPORT')
-        for s in t.last_counts:
-            self.assertEqual(len(s), 3)
-        self.assertGreaterEqual(len(t.last_counts), 6)
+        self.assertEqual(set(t.last_counts), {'0', '1'})
+        self.assertAlmostEqual(t.last_counts['1'] / sum(t.last_counts.values()), 0.25, delta=0.07)
 
     def test_demo_list(self):
         _, out = capture(QubasicTerminal().cmd_demo, 'LIST')

@@ -858,19 +858,25 @@ class ExportMixin(PresentationHost):
         qasm = None
         version = None
         errors = []
+        circuit = self.last_circuit
+        saves = [k for k, inst in enumerate(circuit.data) if inst.operation.name.startswith('save_')]
+        if saves:                                  # they read the simulator's state and are no part of the circuit
+            circuit = circuit.copy()
+            for k in reversed(saves):
+                del circuit.data[k]
         # QASM 2.0 first so the output round-trips through LOADQASM without
         # the optional qiskit_qasm3_import package; 3.0 covers dynamic
         # circuits (if_test) and anything else 2.0 cannot express.
         try:
             from qiskit.qasm2 import dumps as _dumps2
-            qasm = _dumps2(self.last_circuit)
+            qasm = _dumps2(circuit)
             version = '2.0'
         except Exception as e:
             errors.append(f"qasm2: {e}")
         if qasm is None:
             try:
                 from qiskit.qasm3 import dumps as _dumps3
-                qasm = _dumps3(self.last_circuit)
+                qasm = _dumps3(circuit)
                 version = '3.0'
             except Exception as e:
                 errors.append(f"qasm3: {e}")
@@ -1118,12 +1124,12 @@ class AssistMixin(PresentationHost):
         """QUIZ — quantum computing quiz."""
         quizzes = [
             ("H|0> = ?", ["|+>", "|1>", "|->", "|0>"], 0),
-            ("CX|10> = ?", ["|11>", "|10>", "|00>", "|01>"], 0),
+            ("X 0 : CX 0, 1 from |00> gives (qubit 0 rightmost):", ["|11>", "|10>", "|00>", "|01>"], 0),
             ("X|0> = ?", ["|1>", "|0>", "|+>", "|->"], 0),
             ("Z|+> = ?", ["|->", "|+>", "|0>", "|1>"], 0),
             ("H|1> = ?", ["|->", "|+>", "|0>", "|1>"], 0),
             ("What gate creates superposition?", ["H", "X", "Z", "CX"], 0),
-            ("Bell state is:", ["|00>+|11>", "|00>+|01>", "|01>+|10>", "|00>-|11>"], 0),
+            ("Which of these is entangled?", ["|00>+|11>", "|00>+|01>", "|01>+|11>", "|00>+|10>"], 0),
             ("CNOT flips target when control is:", ["|1>", "|0>", "|+>", "|->"], 0),
         ]
         q = random.choice(quizzes)

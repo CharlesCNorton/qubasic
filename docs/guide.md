@@ -67,7 +67,12 @@ prompt act on a fresh |0…0⟩ and show the state they make). `LIST`, `EDIT`,
 `LOAD` manage it, and `LOAD` reads `.bas` files as BASIC source: unnumbered
 lines are numbered around the numbered ones, and where a source's own numbers
 leave no room or run out of order, all its lines are numbered afresh with the
-references to them.
+references to them. A file is loaded for its program and its settings and
+definitions (`QUBITS`, `NOISE`, `DEF`, `DIM` and their like): `LOAD`, `MERGE`,
+`INCLUDE` and `RUN "file"` leave out any other command in it, naming its line,
+and refuse a file that is not a program, keeping the one in memory. `UNDO` also
+brings back a program that `NEW`, `LOAD`, `DELETE` or `RENUM` took away, and
+`SAVE` asks before it replaces a file that holds another program.
 
 `RUN` starts a program from what the prompt has set: `theta = 0.5` typed there
 is seen by every run, as are the results the last run recorded, while the
@@ -75,6 +80,12 @@ variables a program assigns are gone when it runs again. `RUN 100`, `RUN label`
 and `RUN "file"` start at a line or load a program first, and inside a program
 `CHAIN file$` goes on with another one, keeping the variables and open files,
 and `RUN file$` without them.
+
+`STOP` and a `BREAK`point hold the program: the prompt shows and changes its
+variables, and `CONT` goes on from there. A program that runs shot by shot, or
+that stopped inside a `SUB`, is run again up to that point with its output held
+back, so a change made at the prompt does not reach it. Changing the program
+ends the possibility to continue.
 
 ```
 10 TYPE Planet
@@ -200,6 +211,14 @@ runs once for each way it turns out rather than once a shot. A program whose
 shots can differ otherwise, through `RND`, files, the clock or the screen, runs
 every one.
 
+`MEASURE` measures its qubits, or all of them, where it is written: what acts on
+a qubit afterwards acts on the measured state, and the histogram holds the
+outcome of each qubit's last `MEASURE`. `MEAS q -> b` also puts the outcome into
+a variable the program can use. Registers under `LOCC` and logical qubits under
+`LQUBITS` are measured once, after their last gate. `MEASURE 2, 0` gives a
+histogram of those two qubits, the first named at the right, with a heading that
+names them.
+
 `SAVE_EXPECT`, `SAVE_PROBS` and `SAVE_AMPS` record values into variables when
 RUN finishes; `STATE`, `PROBS`, `BLOCH`, `DENSITY`, `CIRCUIT`, `EXPECT`,
 `ENTROPY`, `FIDELITY` and `HEATMAP` inspect the last state; `STEP` runs a
@@ -249,6 +268,7 @@ draws its defects' switching, as a compiled run does.
 ```
 NOISE depolarizing 0.001 0.01; readout 0.02 0.03     channels joined with ;
 NOISE thermal 50e-6 70e-6 50e-9                       T1, T2 and gate time
+NOISE phase_flip 0.01                                 Z with that probability after each gate
 NOISE ADD amplitude_damping 0.01                      extend the active model
 NOISE lindblad X 0.001 ZZ 0.0005                      Pauli-Lindblad generators and rates
 NOISE DEFECT 0 80 25 0.5                              a switching two-level defect on qubit 0

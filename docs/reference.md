@@ -59,7 +59,7 @@ program lines, and most can be typed at the prompt as well.
 |---|---|---|
 | RUN | `RUN [line \| label \| file]` | Execute the stored program, or a file's, from its first line or the one named: build and simulate its circuit, or run it live (shot by shot) when it reads measurement results, or on the LOCC or encoded engines in those modes, then show the histogram (and any picture the program drew on a graphics SCREEN). |
 | STEP | `STEP` | Step through the program a line at a time, showing the state after each. |
-| CONT | `CONT` | Continue execution after STOP, resuming from the next line. |
+| CONT | `CONT` | Go on after a STOP or a breakpoint, with the variables as they are now. |
 | TRON | `TRON` | Trace on, print each line number during execution. |
 | TROFF | `TROFF` | Stop printing line numbers as the program runs. |
 | BREAK | `BREAK <line> \| BREAK CLEAR \| BREAK LIST \| BREAK <start>-<end>` | Manage breakpoints. |

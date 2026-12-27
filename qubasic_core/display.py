@@ -245,6 +245,8 @@ class RunCommandMixin(PresentationHost):
         if start is not None and start not in self.program:
             self.io.writeln(f"?LINE {start} NOT FOUND")
             return
+        if not self.debug.resuming:
+            self._end_pause()
         self.debug.started = start
         self._run_program(start)
         while self._next_program is not None:                # it ended in CHAIN or RUN file$
@@ -259,6 +261,11 @@ class RunCommandMixin(PresentationHost):
     def _run_program(self, start: int | None = None) -> None:
         """One RUN of the stored program, from line `start` or its first."""
         self._next_program = None
+        d = self.debug
+        d.notes.clear()
+        d.seen, d.stopped_ip = 0, None
+        if not d.resuming or d.replay is None:
+            d.passed = 0
         self._run_from = start
         self._gfx_begin_run()
         self.screen.col = 0
@@ -268,10 +275,15 @@ class RunCommandMixin(PresentationHost):
             self._run_and_show()
         finally:
             self._run_from = None
-            if self._next_program is None or not self._next_program[1]:      # CHAIN leaves the files open
+            if d.stopped_ip is None and (
+                    self._next_program is None or not self._next_program[1]):    # CHAIN and STOP leave the files open
                 for handle in list(self.files.handles):
                     self._close_file(handle)
             self._close_program()
+            if d.stopped_ip is not None:
+                d.stopped_vars = dict(self.variables)
+            for note in d.notes:
+                self.io.writeln(f"  ({note})")
             self._gfx_present()
             if self.sound.events and self._on_terminal():
                 self.io.writeln(f"({self._sound_seconds():.2f} s of sound: SAVEWAV <file> saves it)")
@@ -292,7 +304,8 @@ class RunCommandMixin(PresentationHost):
         if report.logical:
             self._logical_trailer()
         if report.counts:
-            self.print_histogram(report.counts)
+            self._hist_of = (report.counts, self._measure_subset)
+            self.print_histogram(report.counts, self._measure_subset)
             self._mitigate_after_run()
             if report.display:
                 self._auto_display()
@@ -350,7 +363,8 @@ class StateDisplayMixin(PresentationHost):
         if self.last_counts is None:
             self.io.writeln("?NO RESULTS — RUN first")
             return
-        self.print_histogram(self.last_counts)
+        counts, qubits = self._hist_of
+        self.print_histogram(self.last_counts, qubits if counts is self.last_counts else None)
 
     def cmd_probs(self) -> None:
         """PROBS — the probability distribution of the current state."""

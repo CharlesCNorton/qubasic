@@ -7,9 +7,11 @@ SET_DENSITY, APPLY_CIRCUIT, POKE and SYS, EVOLVE and APPLYCHANNEL.
 
 from __future__ import annotations
 
+import functools
 import re
 from collections.abc import MutableMapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -90,6 +92,37 @@ def _feedforward_test(condition: str, names: Container[str]) -> tuple[str, int] 
     return None
 
 
+@dataclass
+class PausedBuild:
+    """A circuit build a STOP or a breakpoint holds, for CONT to go on with."""
+
+    qc: QuantumCircuit
+    ip: int
+    loop_stack: list[dict[str, Any]]
+    gosub_stack: list[Any]
+    data_ptr: int
+    saw_measure: bool
+    measured: tuple[list[int] | None, list[tuple[int, tuple[int, ...]]]]
+    bits: tuple[Any, list[Any]]
+    starts_on_breakpoint: bool
+
+    @classmethod
+    def of(cls, t: Any, ctx: ExecContext, qc: QuantumCircuit) -> PausedBuild:
+        d = t.debug
+        return cls(qc.copy(), d.stopped_ip + d.stopped_step, ctx.loop_stack, list(t._gosub_stack), t.data.ptr,
+                   t._build_saw_measure, (t._measure_subset, list(t._measure_marks)),
+                   (t._classical_bits, list(t._bit_targets)), d.stopped_step == 0)
+
+    def resume(self, t: Any) -> QuantumCircuit:
+        """Put the build's state back; the circuit so far."""
+        t._gosub_stack, t.data.ptr = list(self.gosub_stack), self.data_ptr
+        t._measure_subset, t._measure_marks = self.measured[0], list(self.measured[1])
+        t._classical_bits, t._bit_targets = self.bits[0], list(self.bits[1])
+        t._mid_bits = {}
+        t.debug.skip_once = self.ip if self.starts_on_breakpoint else None
+        return self.qc.copy()
+
+
 class ExecutorMixin(SimulationHost):
     """Circuit building and per-line execution for the terminal.
 
@@ -158,6 +191,10 @@ class ExecutorMixin(SimulationHost):
         self._forget_bits()
         # Partial-measurement subset (None = measure all at the end).
         self._measure_subset: list[int] | None = None
+        # MEASURE statements as (operations before it, qubits), and the bit of
+        # the register `mid` that holds a qubit's last one (_place_measures).
+        self._measure_marks: list[tuple[int, tuple[int, ...]]] = []
+        self._mid_bits: dict[int, int] = {}
         # Apply any qubit state preparation requested via POKE to $0100.
         if getattr(self, '_poke_state_prep', None):
             self._emit_poke_state_prep(qc)
@@ -205,11 +242,19 @@ class ExecutorMixin(SimulationHost):
         from qubasic_core.simtools import QiskitBackend
 
         live = backend is not None
-        qc = backend.qc if backend is not None else QuantumCircuit(self.num_qubits)
+        paused = self.debug.paused if self.debug.resuming and not live else None
+        self.debug.paused = None
+        self._saw_measure_before = paused is not None and paused.saw_measure
+        assigned = self.variables.written, self.arrays.written
+        if paused is not None:                     # CONT: the circuit so far, and on from there
+            qc = paused.resume(self)
+            self.variables.written = self.arrays.written = None
+        else:
+            qc = backend.qc if backend is not None else QuantumCircuit(self.num_qubits)
         opens = start_ip == 0 and not live         # a live run opens the program once for all its shots
-        if opens:
+        if opens and paused is None:
             self._open_program()
-        if start_ip == 0:
+        if start_ip == 0 and paused is None:
             self._prepare_run(qc)
         if backend is None:
             backend = QiskitBackend(qc, self._apply_gate)
@@ -222,6 +267,8 @@ class ExecutorMixin(SimulationHost):
             qc=qc,
             backend=backend,
         )
+        if paused is not None:
+            ctx.ip, ctx.loop_stack = paused.ip, paused.loop_stack
         # The circuit under construction, so PRINT STATE / QUBIT(q) inside a
         # program can read the state at that line (a live run reads its own).
         self._build_qc = None if live else qc
@@ -231,20 +278,25 @@ class ExecutorMixin(SimulationHost):
             self._build_qc = None
             if opens:
                 self._close_program()
-        return qc, bool(self._build_saw_measure)
+            if paused is not None:                 # what the prompt set at the STOP stays for the next RUN
+                for table, names in zip((self.variables, self.arrays), assigned):
+                    table.written = (table.written or set()) | (names or set())
+        return qc if live else self._place_measures(qc), bool(self._build_saw_measure)
 
     def _build_loop(self, ctx: ExecContext, qc: QuantumCircuit, stop_ip: int | None = None) -> None:
         """Execute program lines into qc (the body of build_circuit)."""
         prev, self._strict_names = self._strict_names, False
         try:
             self._build_lines(ctx, qc, stop_ip)
+            if self.debug.stopped_ip is not None and self._live is None and not self.procs.scopes:
+                self.debug.paused = PausedBuild.of(self, ctx, qc)
         finally:
             self._strict_names = prev
             self._leave_procedures()
 
     def _build_lines(self, ctx: ExecContext, qc: QuantumCircuit, stop_ip: int | None) -> None:
         handler_lines_run = 0
-        self._build_saw_measure = False
+        self._build_saw_measure = self._saw_measure_before
         prog = ctx.sorted_lines
         end = len(prog) if stop_ip is None else stop_ip
         while ctx.ip < end:
@@ -325,15 +377,59 @@ class ExecutorMixin(SimulationHost):
             self._advance(ctx, result)
 
     def _measure(self, qubits: str, run_vars: MutableMapping[str, Any] | None = None) -> None:
-        """Have the run measure these qubits at its end beside those already
-        named: all of them when a MEASURE names none."""
+        """MEASURE: these qubits go into the histogram beside those already
+        named, all of them when a MEASURE names none. A qubit nothing acts on
+        afterwards is measured at the end of the run, and one that something
+        does at this point (_place_measures)."""
         first, self._build_saw_measure = not self._build_saw_measure, True
+        new = list(dict.fromkeys(self._qubit_list(qubits, run_vars))) if qubits else list(range(self.num_qubits))
         if not qubits:
             self._measure_subset = None
         elif first or self._measure_subset is not None:
             measured = [] if first or self._measure_subset is None else self._measure_subset
-            new = self._qubit_list(qubits, run_vars)
-            self._measure_subset = [*measured, *(q for q in dict.fromkeys(new) if q not in measured)]
+            self._measure_subset = [*measured, *(q for q in new if q not in measured)]
+        if self._live is not None:
+            self._live.mark_measured(new)
+        elif self._build_qc is not None:
+            self._measure_marks.append((len(self._build_qc.data), tuple(new)))
+
+    def _place_measures(self, qc: QuantumCircuit) -> QuantumCircuit:
+        """qc with a measurement at each MEASURE whose qubit something acts on
+        afterwards, into the register `mid`, a bit a qubit. _mid_bits then
+        says which qubits' last MEASURE is one of these, whose bits the
+        histogram takes as they are (_add_final_measurement)."""
+        from bisect import bisect_left
+
+        from qiskit.circuit import ClassicalRegister
+        self._mid_bits = {}
+        touched: dict[int, list[int]] = {}
+        if any(at < len(qc.data) for at, _ in self._measure_marks):
+            for k, inst in enumerate(qc.data):
+                if inst.operation.name not in ('barrier', 'measure') and not inst.operation.name.startswith('save_'):
+                    for q in inst.qubits:
+                        touched.setdefault(qc.find_bit(q).index, []).append(k)
+        before: dict[int, list[int]] = {}               # operation -> the qubits to measure first
+        for at, qubits in self._measure_marks:
+            for q in qubits:
+                later = touched.get(q, [])
+                k = bisect_left(later, at)
+                self._mid_bits.pop(q, None)
+                if k < len(later):
+                    self._mid_bits[q] = 0
+                    if q not in before.setdefault(later[k], []):
+                        before[later[k]].append(q)
+        if not before:
+            return qc
+        wires = sorted({q for qubits in before.values() for q in qubits})
+        self._mid_bits = {q: wires.index(q) for q in self._mid_bits}
+        creg = ClassicalRegister(len(wires), 'mid')
+        out = qc.copy_empty_like()
+        out.add_register(creg)
+        for k, inst in enumerate(qc.data):
+            for q in before.get(k, ()):
+                out.measure(q, creg[wires.index(q)])
+            out.append(inst)
+        return out
 
     def _measure_statement(self, parsed: MeasureStmt, ctx: ExecContext) -> ExecOutcome:
         """MEASURE [qubits], and the ON MEASURE handler, which the run's first
@@ -1185,16 +1281,28 @@ class QuantumStatementMixin(SimulationHost):
         return True
 
     def _state_from_spec(self, spec: str) -> np.ndarray:
-        """The normalized statevector SET_STATE describes: a named state (|0>,
+        """The normalized statevector SET_STATE describes: a letter 0, 1, + or
+        - for each qubit in the display's order (|01>), a named state (|0>,
         |1>, |+>, |->, |BELL>, |GHZ>, |GHZ3>, |GHZ4>, |W>, |W3>) or a list of
         amplitudes, rescaled to unit norm with a note when it is not."""
         dim = 2 ** self.num_qubits
         name = spec.strip().upper()
         if name in self._NAMED_STATES:
             if not _named_state_fits(name, self.num_qubits):
-                self.io.writeln(f"  (warning: {name} needs more qubits than "
-                                f"{self.num_qubits}; falling back to |0...0>)")
+                raise ValueError(f"{name} needs more qubits than {self.num_qubits}")
             sv = _resolve_named_state(name, self.num_qubits)
+        elif re.fullmatch(r'\|[01+-]+>', name):
+            letters = name[1:-1]
+            if len(letters) != self.num_qubits:
+                raise ValueError(f"{spec.strip()} names {len(letters)} qubit(s) and there are {self.num_qubits}: write "
+                                 "one of 0, 1, + and - for each")
+            parts = {'0': [1, 0], '1': [0, 1], '+': [1, 1], '-': [1, -1]}
+            order = letters[::-1] if getattr(self, '_endian_big', False) else letters
+            sv = functools.reduce(np.kron, [np.array(parts[c], dtype=complex) for c in order])
+            sv = sv / np.linalg.norm(sv)
+        elif name[:1] == '|':
+            raise ValueError(f"no state is called {spec.strip()}: use one of 0, 1, + and - for each qubit, as in |01>, "
+                             f"or {', '.join(self._NAMED_STATES[4:])}")
         else:
             sv = np.array(self._parse_matrix(spec), dtype=complex).ravel()
         if len(sv) != dim:
@@ -1214,13 +1322,13 @@ class QuantumStatementMixin(SimulationHost):
         m = RE_SET_STATE.match(stmt)
         if not m:
             return False
+        from qiskit.quantum_info import Statevector
+        from qiskit_aer.library import SetStatevector
         try:
-            from qiskit.quantum_info import Statevector
-            from qiskit_aer.library import SetStatevector
             sv = self._state_from_spec(m.group(1))
-            qc.append(SetStatevector(Statevector(sv)), list(range(self.num_qubits)))
         except Exception as e:
-            self.io.writeln(f"?SET_STATE ERROR: {explain(e)}")
+            raise ValueError(f"SET_STATE: {explain(e)}") from None
+        qc.append(SetStatevector(Statevector(sv)), list(range(self.num_qubits)))
         return True
 
     def cmd_set_state(self, rest: str) -> None:

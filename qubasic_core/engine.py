@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import time
 from collections import OrderedDict
 from collections.abc import Iterator, MutableMapping
 from contextlib import contextmanager
@@ -250,7 +251,14 @@ class StdIOPort:
             print(text.encode('ascii', 'replace').decode('ascii'))
 
     def read_line(self, prompt: str) -> str:
-        return input(prompt)
+        try:
+            return input(prompt)
+        except EOFError:
+            # A Windows console can report Ctrl+C as the end of the input, with
+            # the interrupt itself a moment later: wait for it to arrive here.
+            if sys.platform == 'win32' and sys.stdin is not None and sys.stdin.isatty():
+                time.sleep(0.2)
+            raise
 
 
 # ---------------------------------------------------------------------------

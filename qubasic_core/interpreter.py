@@ -64,6 +64,7 @@ from qubasic_core.parser import (
     ExitStmt,
     ForStmt,
     FunctionStmt,
+    GateStmt,
     GosubStmt,
     GotoStmt,
     IfJumpStmt,
@@ -939,6 +940,11 @@ class ClassicMixin(LanguageHost):
             raise RuntimeError(f"TYPE MISMATCH: SWAP {a}, {b}")
         self._write_lvalue(la, vb, run_vars)
         self._write_lvalue(lb, va, run_vars)
+        qubits = range(self.num_qubits)
+        if (la.subs is None and lb.subs is None and va != vb and not isinstance(va, str)
+                and va in qubits and vb in qubits and any(isinstance(p, GateStmt) for p in self._compiled().stmts)):
+            self.debug.notes.setdefault(f"SWAP {a}, {b} exchanged the variables; the gate on the qubits they number is "
+                                       f"SWAP ({a}), ({b})")
         return True, ExecResult.ADVANCE
 
     # ── DEF FN ────────────────────────────────────────────────────────
@@ -1611,7 +1617,17 @@ class DebugState:
     trace: bool = False                                               # TRON
     started: int | None = None                                        # the line RUN was given
     stopped_ip: int | None = None                                     # where STOP or a breakpoint stopped
-    skip_stop_ip: int | None = None                                   # the STOP that CONT steps past
+    stopped_step: int = 1                                             # how far past it CONT goes on
+    stopped_program: dict[int, str] = field(default_factory=dict)     # the program that stopped
+    stopped_vars: dict[str, Any] = field(default_factory=dict)        # its variables then
+    paused: Any = None                                                # the build to go on with (circuits.PausedBuild)
+    seen: float = 0                                                   # the STOPs and breakpoints this run came to
+    passed: float = 0                                                 # and how many of them CONT has gone past
+    output: tuple[int, list[str]] = (0, [])                           # characters printed and lines read by then
+    replay: tuple[int, list[str]] | None = None                       # those CONT holds back as it runs again
+    resuming: bool = False                                            # CONT is running the program
+    notes: dict[str, None] = field(default_factory=dict)              # what a run has to say once, when it is over
+    skip_once: int | None = None                                      # the breakpoint CONT starts on
     breakpoints: set[int] = field(default_factory=set)
     watches: list[str] = field(default_factory=list)
     checkpoints: list[tuple[int, Any]] = field(default_factory=list)  # (line, statevector)
@@ -1782,30 +1798,48 @@ class DebugMixin(LanguageHost):
         return True, target
 
     def _cf_stop(self, stmt: str, sorted_lines: Sequence[int], ip: int, *, parsed: StopStmt) -> tuple[bool, ExecOutcome]:
-        # CONT sets _cont_skip_stop_ip to replay past this STOP
-        if self.debug.skip_stop_ip is not None and self.debug.skip_stop_ip == ip:
-            self.debug.skip_stop_ip = None
+        if not self._pauses(ip, 1):
             return True, ExecResult.ADVANCE
         line_num = sorted_lines[ip]
         self.io.writeln(f"STOPPED AT LINE {line_num}")
-        self.debug.stopped_ip = ip
         self._print_watches()
         return True, ExecResult.END
 
-    def cmd_cont(self) -> None:
-        """CONT — continue execution after STOP, resuming from the next line.
+    def _end_pause(self) -> None:
+        """Nothing is left for CONT: the program a STOP holds is given up, and
+        its files are closed."""
+        if self.debug.stopped_ip is not None:
+            for handle in list(self.files.handles):
+                self._close_file(handle)
+        self.debug.stopped_ip = self.debug.paused = None
 
-        Re-executes the program from the top but skips the STOP that fired,
-        so lines after STOP are reached. Variable state is rebuilt by
-        replaying all lines before the STOP.
-        """
-        if self.debug.stopped_ip is None:
-            self.io.writeln("?CANNOT CONTINUE")
+    def cmd_cont(self) -> None:
+        """CONT — go on after a STOP or a breakpoint, with the variables as they are now.
+
+        A program that runs shot by shot, or that stopped inside a SUB or
+        FUNCTION, is run again up to where it stopped with its output held
+        back, so what was assigned meanwhile does not reach it. Changing the
+        program ends the possibility to continue."""
+        d = self.debug
+        if d.stopped_ip is None:
+            self.io.writeln("?CANNOT CONTINUE: no program has stopped at a STOP or a breakpoint")
+            return
+        if self.program != d.stopped_program:
+            self.io.writeln("?CANNOT CONTINUE: the program has changed since it stopped; RUN starts it again")
             return
         self.io.writeln("CONTINUING...")
-        self.debug.skip_stop_ip = self.debug.stopped_ip
-        self.debug.stopped_ip = None
-        self.cmd_run('' if self.debug.started is None else str(self.debug.started))
+        if d.paused is None:
+            if any(value is not d.stopped_vars.get(name, 0) and value != d.stopped_vars.get(name, 0)
+                   for name, value in self.variables.items() if not name.startswith('_')):
+                self.io.writeln("  (this program is run again up to where it stopped, so what you assigned since is not used)")
+            d.passed = d.seen
+            d.replay = d.output
+        d.resuming = True
+        try:
+            self.cmd_run('' if d.started is None else str(d.started))
+        finally:
+            d.resuming = False
+            d.replay = None
 
     # ── Breakpoints ────────────────────────────────────────────────────
 
@@ -1854,12 +1888,26 @@ class DebugMixin(LanguageHost):
 
     def _check_breakpoint(self, line_num: int, sorted_lines: Sequence[int], ip: int) -> bool:
         """Check if we should break at this line. Returns True to stop."""
-        if line_num in self.debug.breakpoints:
+        if line_num in self.debug.breakpoints and self._pauses(ip, 0):
             self.io.writeln(f"BREAKPOINT AT LINE {line_num}")
-            self.debug.stopped_ip = ip
             self._print_watches()
             return True
         return False
+
+    def _pauses(self, ip: int, step: int) -> bool:
+        """Whether the STOP or breakpoint at statement ip holds the program:
+        not one CONT has already gone past. `step` is how far past ip the
+        program goes on."""
+        d = self.debug
+        if d.skip_once == ip:
+            d.skip_once = None
+            return False
+        d.seen += 1
+        if d.seen <= d.passed:
+            return False
+        d.stopped_ip, d.stopped_step, d.stopped_program = ip, step, dict(self.program)
+        d.output = (getattr(self.io, 'emitted', 0), list(getattr(self.io, 'answers', ())))
+        return True
 
     # ── Watch expressions ──────────────────────────────────────────────
 
@@ -2214,7 +2262,7 @@ class StatementMixin(LanguageHost):
             else:
                 line = self.io.read_line('')
                 ch = line[0] if line else ''
-        except (EOFError, KeyboardInterrupt, OSError):
+        except (EOFError, OSError):
             ch = ''
         if is_string_kind(self._kind(var)):
             self._store_var(var, ch, run_vars)
@@ -2242,7 +2290,7 @@ class StatementMixin(LanguageHost):
         for _attempt in range(3):
             try:
                 line = self.io.read_line(prompt)
-            except (EOFError, KeyboardInterrupt):
+            except EOFError:                       # nothing more to read; Ctrl+C stops the program
                 break
             values = self._input_values(line, targets)
             if values is not None:
@@ -2372,7 +2420,7 @@ class StatementMixin(LanguageHost):
         self._gfx_frame(start=True, force=True)
         try:
             val = self.io.read_line(m.group(2) or '')
-        except (EOFError, KeyboardInterrupt):
+        except EOFError:
             val = ''
         self._write_lvalue(lv, val, run_vars)
         self.screen.col = len(m.group(2) or '') + len(val) if m.group(1) else 0

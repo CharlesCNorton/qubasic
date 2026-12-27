@@ -151,7 +151,7 @@ class TestArrays(unittest.TestCase):
 
     def test_implicit_arrays(self):
         t, out, _ = run('PRINT q(3)\nm(1, 2) = 5\nPRINT m(1, 2); UBOUND(m, 2)\ng(20) = 1\n'
-                        'PRINT UBOUND(g)')
+                        'PRINT UBOUND(g)\nq(1) = 7')
         self.assertEqual(out.split(), ['0', '5', '10', '20'])
 
     def test_redim_preserve_and_erase(self):
@@ -2337,7 +2337,7 @@ class TestIncludeImportDir(InTempDir):
             f.write('# a library\nDEF FLIP = X 0\nSAVE nope\n10 FLIP\n')
         t = term(seed=None, agent=True)
         out = feed(t, 'INCLUDE lib')
-        self.assertIn('BLOCKED IN INCLUDE: SAVE', out)
+        self.assertIn('line 3 left out: SAVE nope', out)
         self.assertIn('INCLUDED lib.qb (2 lines)', out)
         self.assertIn('FLIP', t.subroutines)
         with open('a.qb', 'w') as f:

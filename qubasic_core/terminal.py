@@ -382,6 +382,12 @@ class QubasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMix
                 self.io.writeln("\nBYE")
                 break
 
+    def _remember(self, program: dict[int, str]) -> None:
+        """Keep a program for UNDO."""
+        self.editor.undo.append(dict(program))
+        if len(self.editor.undo) > MAX_UNDO_STACK:
+            self.editor.undo.pop(0)
+
     def process(self, line: str, *, track_undo: bool = True) -> None:
         """Process a line of input (numbered line or immediate command)."""
         # Accumulate TYPE fields when a pending TYPE definition is active
@@ -395,9 +401,7 @@ class QubasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMix
             content = m.group(2).strip()
             # Save undo state (skip during script/file loading)
             if track_undo:
-                self.editor.undo.append(dict(self.program))
-                if len(self.editor.undo) > MAX_UNDO_STACK:
-                    self.editor.undo.pop(0)
+                self._remember(self.program)
             if content:
                 self.program[num] = content
                 self._parsed[num] = parse_stmt(content)
@@ -408,10 +412,13 @@ class QubasicTerminal(RunPipelineMixin, StatementMixin, VariableMixin, ConfigMix
                     self.io.writeln(f"DELETED {num}")
             return
         # Immediate command (a trailing ' comment is dropped, as in a program)
+        before = dict(self.program)
         try:
             self.dispatch(strip_comment(line))
         finally:
             self._close_program()
+            if track_undo and self.program != before and line.split()[:1] and line.split()[0].upper() != 'UNDO':
+                self._remember(before)             # NEW, LOAD, DELETE, RENUM and the rest can be undone
 
     _CMD_NO_ARG = {
         'NEW': 'cmd_new', 'STEP': 'cmd_step',

@@ -60,7 +60,7 @@ class LOCCEngine:
         """Initialize LOCC engine with given register sizes.
 
         noise_param: per-gate noise strength (0 = noiseless).
-        noise_type: 'depolarizing', 'amplitude_damping', or 'phase_flip'.
+        noise_type: 'depolarizing', 'amplitude_damping', 'phase_flip' or 'phase_damping'.
         Noise is applied as a Monte-Carlo trajectory after each gate, matching
         the Qiskit Aer channel definitions (depolarizing uses the standard
         1 - 3p/4 identity weighting).
@@ -185,8 +185,8 @@ class LOCCEngine:
     def _apply_noise(self, reg: str, qubits: list[int]) -> None:
         """Apply the configured noise channel to each target qubit (Monte-Carlo).
 
-        Supported channels: depolarizing, amplitude_damping, phase_flip (phase
-        damping). Conventions match Qiskit Aer so a given parameter behaves the
+        Supported channels: depolarizing, amplitude_damping, phase_flip and
+        phase_damping. Conventions match Qiskit Aer so a given parameter behaves the
         same in the LOCC numpy path and the standard Aer path.
         """
         p = self.noise_param
@@ -206,7 +206,10 @@ class LOCCEngine:
                 else:
                     self._apply_single(reg, np.array([[1, 0], [0, np.sqrt(1 - g)]], dtype=complex), q)
                 self._renormalize(reg)
-            elif nt in ('phase_flip', 'phase_damping'):
+            elif nt == 'phase_flip':
+                if np.random.random() < p:
+                    self._apply_single(reg, _np_gate_matrix('Z', ()), q)
+            elif nt == 'phase_damping':
                 g = p
                 if np.random.random() < g * self._marginal_p1(reg, q):
                     self._apply_single(reg, np.array([[0, 0], [0, np.sqrt(g)]], dtype=complex), q)
@@ -472,8 +475,8 @@ class LOCCCommandsMixin(SimulationHost):
             self.io.writeln("  WARNING: large registers. Keep SHOTS low for SEND-based protocols.")
         if self.noise.model and noise_p == 0:
             self.io.writeln("  WARNING: the active noise model has no LOCC numpy form and is "
-                            "ignored here; LOCC runs one depolarizing, amplitude_damping or "
-                            "phase_flip channel.")
+                            "ignored here; LOCC runs one depolarizing, amplitude_damping, "
+                            "phase_flip or phase_damping channel.")
 
     def cmd_send(self, rest: str) -> None:
         """SEND <reg> <qubit> -> <var> — measure a LOCC register qubit into a classical variable."""
@@ -841,7 +844,7 @@ class LOCCExecutionMixin(SimulationHost):
         first SEND when stop_before_send is set).
         """
         from qubasic_core.engine import ExecContext, ProgramEnd, Transfer
-        from qubasic_core.parser import MeasureStmt, SendStmt
+        from qubasic_core.parser import AtRegStmt, MeasureStmt, SendStmt, ShareStmt
         if run_vars is None:
             run_vars = Scope(self.variables)
         ctx = ExecContext(
@@ -850,17 +853,21 @@ class LOCCExecutionMixin(SimulationHost):
         )
         n = len(prog)
         prev_strict, self._strict_names = self._strict_names, False
+        measured = False
         try:
             while ctx.ip < n:
                 ctx.iteration_count += 1
                 if ctx.iteration_count > ctx.max_iterations:
                     raise RuntimeError(f"LOOP LIMIT ({ctx.max_iterations}) — possible infinite loop")
                 parsed = prog.stmts[ctx.ip]
+                if measured and isinstance(parsed, (AtRegStmt, SendStmt, ShareStmt)):
+                    raise RuntimeError(f"LINE {prog.lines[ctx.ip]}: LOCC mode measures every register at the end of "
+                                       "the run, so MEASURE comes after the last gate; SEND measures one qubit on the way")
                 if isinstance(parsed, MeasureStmt):
                     if parsed.qubits:
                         raise RuntimeError(f"LINE {prog.lines[ctx.ip]}: MEASURE takes no qubits in LOCC mode: "
                                            "it measures every register")
-                    self._build_saw_measure = True
+                    self._build_saw_measure = measured = True
                     ctx.ip += 1
                     continue
                 if stop_before_send and isinstance(parsed, SendStmt):

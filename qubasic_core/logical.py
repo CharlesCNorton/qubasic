@@ -519,9 +519,9 @@ class EncodedMixin(ApplicationsHost):
         except Exception as e:
             self.io.writeln(f"?BUILD ERROR: {explain(e)}")
             return True
-        if self._classical_bits:
-            self.io.writeln(f"?CODE {lm['code']} measures logical qubits once, at the end; "
-                            f"use MEASURE rather than MEAS")
+        if self._classical_bits or self._mid_bits or any(r.name == 'mid' for r in logical.cregs):
+            self.io.writeln(f"?CODE {lm['code']} measures logical qubits once, at the end: "
+                            "it takes no MEAS, and no gate after a MEASURE")
             return True
         cname = 'SURFACE' if lm['code'] in ('SURFACE', 'SURF') else \
             'REP' if lm['code'] in ('REP', 'REPETITION', 'BITFLIP') else lm['code']
@@ -944,9 +944,9 @@ class LogicalMixin(ApplicationsHost):
         except Exception as e:
             self.io.writeln(f"?BUILD ERROR: {explain(e)}")
             return
-        if self._classical_bits:
-            self.io.writeln("?CODE STEANE measures logical qubits once, at the end; "
-                            "use MEASURE rather than MEAS")
+        if self._classical_bits or self._mid_bits or any(r.name == 'mid' for r in logical.cregs):
+            self.io.writeln("?CODE STEANE measures logical qubits once, at the end: "
+                            "it takes no MEAS, and no gate after a MEASURE")
             return
         n = logical.num_qubits
         targets = list(self._measure_subset) if self._measure_subset else list(range(n))

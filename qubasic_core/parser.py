@@ -1505,6 +1505,7 @@ class CompiledProgram(Sequence[int]):
         self.funcs: dict[str, tuple[int, int, list[str]]] = {}
         self.static_routines: set[str] = set()   # SUB/FUNCTION ... STATIC
         self.def_fns: set[str] = set()           # functions of DEF FN ... END DEF
+        self.arrays: set[str] | None = None      # arrays some statement fills, found when first asked for
         self.constant_variables: frozenset[str] = frozenset()   # PI, E, ... used as variables
         self.labels: dict[str, int] = {}         # LABEL (upper case) -> line number
         self.types: dict[str, list[tuple[str, str]]] = {}   # TYPE -> [(field, type)]

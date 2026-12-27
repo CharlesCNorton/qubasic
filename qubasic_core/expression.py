@@ -2045,6 +2045,33 @@ class VariableMixin(LanguageHost):
 
     # ── Element access ───────────────────────────────────────────────
 
+    def _assert_an_array(self, name: str) -> None:
+        """Refuse NAME(...) where the program puts nothing into an array of
+        that name: it is a function that does not exist, not zeros."""
+        from qubasic_core.parser import BASIC_STATEMENTS, RE_IMPLICIT_ASSIGN, CallStmt
+        prog = self._compiled()
+        fold = self.symbols.fold
+        if prog.arrays is None:
+            prog.arrays = set()
+            for text, parsed in zip(prog.texts, prog.stmts):
+                code = ''.join(part if k % 2 == 0 else '""' for k, part in enumerate(text.split('"')))
+                word = code.split(None, 1)[0].upper().split('(')[0] if code.split() else ''
+                target = re.match(r'\s*(?:LET\s+)?([A-Za-z_][\w.]*[$%!#&]?)\s*\(', code, re.IGNORECASE)
+                if target and RE_IMPLICIT_ASSIGN.match(re.sub(r'^\s*LET\s+', '', code, flags=re.IGNORECASE)):
+                    prog.arrays.add(fold(target.group(1)))
+                if word in _FILLS_ARRAYS or isinstance(parsed, CallStmt) or word not in BASIC_STATEMENTS and '->' in code:
+                    prog.arrays.update(map(fold, re.findall(r'([A-Za-z_][\w.]*[$%!#&]?)\s*\(', code)))
+                    prog.arrays.update(map(fold, re.findall(r'->\s*([A-Za-z_]\w*[$%!#&]?)', code)))
+        if fold(name) in prog.arrays:
+            return
+        up = name.upper()
+        if up in ('MEASURE', 'MEAS'):
+            raise ValueError(f"{up} is a statement and gives no value: MEAS q -> b measures qubit q into the variable b")
+        from difflib import get_close_matches
+        near = get_close_matches(up, [*_builtin_table(self._SAFE_FUNCS), *_ZERO_ARG], n=1, cutoff=0.6)
+        raise ValueError(f"NOT A FUNCTION: {name}" + (f" (did you mean {near[0]}?)" if near else
+                                                       f"; an array of that name needs DIM {name}(...)"))
+
     def _assert_own_array(self, name: str) -> None:
         """Refuse an array a procedure neither declares nor shares when the main
         program has one of the name: it would silently be another, empty one."""
@@ -2292,6 +2319,7 @@ class _Names:
             if not t._strict_names:
                 # An array used before DIM reads as zero.
                 t._assert_own_array(name)
+                t._assert_an_array(name)
                 return '' if is_string_kind(t._kind(name)) else 0
             raise ValueError(f"NOT A FUNCTION: {name}")
         return _apply(name, fn, args)
@@ -2368,6 +2396,12 @@ class _Names:
             return ArrayRef(name)
         return None
 
+
+# Statements that can put values into the arrays they name.
+_FILLS_ARRAYS = frozenset("""
+    DIM REDIM COMMON SHARED STATIC READ INPUT LINE SWAP GET PUT FIELD LSET RSET MID$ BLOAD CALL SUB FUNCTION DECLARE
+    MEAS SYNDROME SEND SAVE_EXPECT SAVE_PROBS SAVE_AMPS ERASE
+""".split())
 
 # Names that read as a value with no argument list (and also accept "()").
 _ZERO_ARG = {
@@ -2590,7 +2624,7 @@ class ExpressionMixin(LanguageHost):
         try:
             tree = ast.parse(text.strip(), mode='eval')
         except SyntaxError as e:
-            raise ValueError(f"MATRIX SYNTAX ERROR: {e}") from None
+            raise ValueError(f"MATRIX SYNTAX ERROR in {text.strip()[:60]}: {e.msg}") from None
         return self._ast_eval_matrix(tree.body, ns)
 
     def _ast_eval_matrix(self, node: ast.AST, ns: dict[str, Any]) -> Any:

@@ -284,7 +284,7 @@ class TestEncodedLogicalQubits(unittest.TestCase):
         self.assertIn('surgery', t.io.text)
         self.assertNotIn('_LOGICAL_ERR', t.variables)
         t = self.run_encoded('SURFACE 3', ['MEAS 0 -> m', 'MEASURE'], 0.001, shots=50)
-        self.assertIn('MEASURE rather than MEAS', t.io.text)
+        self.assertIn('it takes no MEAS', t.io.text)
 
     def test_status_lines(self):
         t = term(4, seed=3)

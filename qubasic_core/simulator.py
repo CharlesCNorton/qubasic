@@ -284,19 +284,21 @@ class RunStateMixin(SimulationHost):
         Console(file=buf, highlight=False, force_terminal=force).print(*renderables)
         self.io.write(buf.getvalue())
 
-    def _bit_order_note(self, display: list) -> str | None:
+    def _bit_order_note(self, display: list, qubits: Sequence[int] | None = None) -> str | None:
         """Human-facing reminder of which bit is which qubit.
 
         Bitstrings are little-endian (qubit 0 is the rightmost character), the
         most common source of off-by-reverse mistakes when reading a histogram,
         unless OPTION ENDIAN BIG flipped the display order. When the result
-        covers the whole register the positions are labelled per qubit; for a
-        measured subset only the convention is shown.
+        covers the whole register or the `qubits` measured are given, the
+        positions are labelled per qubit; otherwise the convention is shown.
         """
         if not display:
             return None
         big = getattr(self, '_endian_big', False)
         nbits = len(display[0][0])
+        if qubits is not None and len(qubits) == nbits <= 16:
+            return "  bit order  " + ' '.join(f'q{q}' for q in (qubits if big else reversed(qubits)))
         nq = getattr(self, 'num_qubits', nbits)
         if nbits == nq and nbits <= 16:
             order = range(nbits) if big else range(nbits - 1, -1, -1)
@@ -327,13 +329,14 @@ class RunStateMixin(SimulationHost):
             self.io.writeln(plotille.plot(list(xs), list(ys), width=60, height=15, X_label=var,
                                           Y_label='P(top)', y_min=0.0, y_max=1.0, lc='cyan'))
 
-    def print_histogram(self, counts: dict[str, int]) -> None:
-        """Measurement histogram with optional rich-table formatting."""
+    def print_histogram(self, counts: dict[str, int], qubits: Sequence[int] | None = None) -> None:
+        """Measurement histogram with optional rich-table formatting. `qubits`
+        are the ones a MEASURE named, in its order."""
         total = sum(counts.values())
         sorted_counts = sorted(counts.items(), key=lambda x: -x[1])
         display = sorted_counts[:MAX_HISTOGRAM_STATES]
 
-        note = self._bit_order_note(display)
+        note = self._bit_order_note(display, qubits)
         if note:
             self.io.writeln(note)
 
@@ -874,11 +877,11 @@ class RunPipelineMixin(SimulationHost):
                 NoiseModel,
                 amplitude_damping_error,
                 depolarizing_error,
-                phase_damping_error,
+                pauli_error,
             )
             nm = NoiseModel()
             _type_map = {1: depolarizing_error, 2: amplitude_damping_error,
-                         3: phase_damping_error}
+                         3: lambda p: pauli_error([('Z', p), ('I', 1 - p)])}
             id1 = depolarizing_error(0.0, 1)  # identity channel for tensoring
             for q, (ntype, nparam) in self.noise.per_qubit.items():
                 if ntype in _type_map and nparam > 0 and q < self.num_qubits:
@@ -1389,16 +1392,24 @@ class RunPipelineMixin(SimulationHost):
 
     def _add_final_measurement(self, qc: QuantumCircuit) -> None:
         """Append the program's final measurement: its MEASURE subset into a
-        'sub' register, or every qubit."""
+        'sub' register, or every qubit into 'meas'. A qubit measured for the
+        last time inside the circuit (_mid_bits) keeps that outcome."""
         subset = self._measure_subset
-        if subset:
-            from qiskit.circuit import ClassicalRegister
-            cr = ClassicalRegister(len(subset), 'sub')
-            qc.add_register(cr)
-            for i, q in enumerate(subset):
-                qc.measure(q, cr[i])
-        else:
+        if not subset and not self._mid_bits:
             qc.measure_all()
+            return
+        from qiskit.circuit import ClassicalRegister
+        qubits = subset or range(qc.num_qubits)
+        cr = ClassicalRegister(len(qubits), 'sub' if subset else 'meas')
+        qc.add_register(cr)
+        mid = next((r for r in qc.cregs if r.name == 'mid'), None)
+        for i, q in enumerate(qubits):
+            if mid is None or q not in self._mid_bits:
+                qc.measure(q, cr[i])
+                continue
+            bit = mid[self._mid_bits[q]]
+            at = max(k for k, inst in enumerate(qc.data) if inst.operation.name == 'measure' and inst.clbits[0] == bit)
+            qc.data[at] = qc.data[at].replace(clbits=(cr[i],))
 
     def _keep_state(self, result: Result, qc_sv: QuantumCircuit, method: str, precision: str, capture: str) -> None:
         """Keep the final state of a measured run: from the run itself when it
@@ -1489,7 +1500,8 @@ class RunPipelineMixin(SimulationHost):
                            f"use METHOD statevector or density_matrix")
             return None
         t0 = time.time()
-        self._open_program()
+        if self.debug.paused is None or not self.debug.resuming:
+            self._open_program()
         return t0, sorted(self.program)
 
     def _open_program(self) -> None:
@@ -1521,12 +1533,13 @@ class RunPipelineMixin(SimulationHost):
         None when the run failed or printed everything itself."""
         # A program that reads measurement results as numbers runs live.
         self._live_needed = False
+        again = self.debug.replay                  # CONT by running again, the output so far held back
         if self._needs_live(sorted_lines):
-            return self._run_live(t0, sorted_lines)
+            return self._run_live(t0, sorted_lines, carry=again)
 
         # Build circuit; its output is held so a build that turns out to need
         # a live run prints nothing twice.
-        held = BufferedIO(self.io)
+        held = BufferedIO(ShotIO(self.io, again[1], again[0]) if again is not None else self.io)
         real_io, self.io = self.io, held
         try:
             qc, has_measure = self.build_circuit()
@@ -1549,7 +1562,7 @@ class RunPipelineMixin(SimulationHost):
         if self._live_needed:                      # start over
             held.discard()
             self._open_program()
-            return self._run_live(t0, sorted_lines, carry=held)
+            return self._run_live(t0, sorted_lines, carry=again or (held.shown, held.answers))
         held.flush()
 
         qc_sv = qc.copy()
@@ -1565,6 +1578,9 @@ class RunPipelineMixin(SimulationHost):
         capture = 'none'
         run_qc = qc
         if self.sim_method in ('unitary', 'superop'):
+            if any(inst.operation.name == 'measure' or inst.operation.name in _CONTROL_FLOW_OPS for inst in qc.data):
+                raise ValueError(f"METHOD {self.sim_method} works out the matrix of a program that measures only at its "
+                                 "end, and this one measures earlier; METHOD automatic runs it")
             qc.save_unitary(label='unitary') if self.sim_method == 'unitary' else qc.save_superop(label='superop')
         elif has_measure:
             capture = 'none' if self._mixes(qc_sv) else self._capture_mode(method, precision)
@@ -1639,8 +1655,9 @@ class RunPipelineMixin(SimulationHost):
             # get_counts returns space-separated per-register keys. The final
             # MEASURE register is added last (leftmost token); keep only it so
             # the reported histogram is the actual end-of-circuit outcome.
-            if self._bit_targets and self.last_counts:
-                self._keep_bits(run_qc, self.last_counts)
+            if (self._bit_targets or self._mid_bits or 'mid' in {r.name for r in run_qc.cregs}) and self.last_counts:
+                if self._bit_targets:
+                    self._keep_bits(run_qc, self.last_counts)
                 collapsed: dict[str, int] = {}
                 for key, cnt in self.last_counts.items():
                     outcome = key.split()[0]
@@ -2032,6 +2049,7 @@ class ShotIO:
         self.answers: list[str] = list(answers or [])
         self._pos = 0
         self._skip = skip
+        self.emitted = 0                      # characters the first shot has printed, shown or skipped
         self.replay = False
 
     def start_replay(self) -> None:
@@ -2041,6 +2059,7 @@ class ShotIO:
     def _emit(self, text: str, newline: bool) -> None:
         if self.replay:
             return
+        self.emitted += len(text) + newline
         if self._skip:
             full = text + ('\n' if newline else '')
             if len(full) <= self._skip:
@@ -2091,6 +2110,11 @@ class BufferedIO:
 
     def writeln(self, text: str) -> None:
         self._held.append((text, True))
+
+    @property
+    def emitted(self) -> int:
+        """Characters printed so far, held ones included."""
+        return self.shown + sum(len(text) + newline for text, newline in self._held)
 
     def flush(self) -> None:
         for text, newline in self._held:
@@ -2370,6 +2394,38 @@ class _ShotState:
     _defect_on: list[bool] | None = None
     defects_acted = False
     paths: _Paths | None = None
+    measured: dict[int, int | None] = {}      # MEASUREd qubits: the outcome once something acts on one again
+
+    def measure(self, qubit: int) -> int:
+        """Collapse the qubit; its recorded outcome."""
+        raise NotImplementedError
+
+    def mark_measured(self, qubits: Sequence[int]) -> None:
+        """MEASURE: each qubit's outcome is the one it has here. It is drawn
+        when something next acts on the qubit, or at the end of the shot."""
+        self.flush()
+        self.measured = {**self.measured, **dict.fromkeys(qubits)}
+
+    def _touch(self, qubits: Sequence[int]) -> None:
+        """Something is about to act on these qubits."""
+        for q in qubits:
+            if self.measured and self.measured.get(q, 0) is None:
+                self.measured[q] = 0                   # so that measuring it does not come back here
+                self.measured[q] = self.measure(q)
+
+    def _outcomes(self, sample: Callable[[], str], qubits: Sequence[int]) -> Callable[[], str]:
+        """`sample` with the outcomes MEASURE has already drawn in their places."""
+        known = [(len(qubits) - 1 - i, str(self.measured[q])) for i, q in enumerate(qubits)
+                 if self.measured.get(q) is not None]
+        if not known:
+            return sample
+
+        def with_known() -> str:
+            key = list(sample())
+            for place, bit in known:
+                key[place] = bit
+            return ''.join(key)
+        return with_known
 
     def _draw(self, cum: Sequence[float], scale: float = 1.0) -> int:
         """An outcome drawn from cumulative weights ending at `scale`."""
@@ -2451,9 +2507,10 @@ class _ShotState:
         if len(qc.data) == 0:
             return
         index = {bit: i for i, bit in enumerate(qc.qubits)}
-        for inst in list(qc.data):
+        queued = list(qc.data)
+        qc.clear()                            # applying one can flush again (_touch)
+        for inst in queued:
             self.apply_operation(inst.operation, [index[q] for q in inst.qubits])
-        qc.clear()
 
 
 class LiveState(_ShotState):
@@ -2483,10 +2540,12 @@ class LiveState(_ShotState):
             np.copyto(self._sv, init)
         self.qc.clear()
         self._defect_on = None
+        self.measured = {}
 
     def idle(self, qubit: int, us: float) -> None:
         """A DELAY: the qubit relaxes under a device model and takes the
         phase of each defect on it."""
+        self._touch([qubit])
         if self.noise is not None:
             ch = self.noise.idle_channel(qubit, us)
             if ch is not None:
@@ -2520,6 +2579,7 @@ class LiveState(_ShotState):
 
     def apply_named(self, name: str, params: tuple, qubits: list[int]) -> None:
         """A built-in gate (GATE_TABLE name), MSB-first over `qubits`."""
+        self._touch(qubits)
         canonical = GATE_ALIASES.get(name, name)
         if self._on_device(canonical.lower(), tuple(params), list(qubits)):
             return
@@ -2531,6 +2591,7 @@ class LiveState(_ShotState):
     def apply_matrix(self, matrix: np.ndarray, qubits: list[int], name: str = 'unitary',
                      label: str | None = None) -> None:
         """A unitary in Qiskit order over `qubits` (qubits[0] least significant)."""
+        self._touch(qubits)
         if self._on_device(name, (), list(qubits), np.asarray(matrix, dtype=complex)):
             return
         _apply_gate_inplace(self._sv, np.asarray(matrix, dtype=complex), list(qubits)[::-1], self.n)
@@ -2553,10 +2614,12 @@ class LiveState(_ShotState):
         if name == 'set_statevector':
             if list(qubits) != list(range(self.n)):
                 raise ValueError("SET_STATE in a live run must cover every qubit")
+            self._touch(qubits)
             np.copyto(self._sv, np.asarray(op.params[0], dtype=complex).reshape(-1))
             return
         if name == 'kraus':
             ops = [np.asarray(k, dtype=complex) for k in op.params]
+            self._touch(qubits)
             self._kraus(ops, _effects(ops), qubits)
             return
         if name in _CONTROL_FLOW_OPS or name.startswith('save_') or name == 'set_density_matrix':
@@ -2628,6 +2691,7 @@ class LiveState(_ShotState):
 
     def reset(self, qubit: int) -> None:
         self.flush()
+        self._touch([qubit])
         if _measure_inplace(self._sv, qubit, self.n, self._draw):
             _apply_gate_inplace(self._sv, _np_gate_matrix('X'), [qubit], self.n)
         self._noise_after('reset', [qubit])
@@ -2657,7 +2721,7 @@ class LiveState(_ShotState):
                 return ''.join(str(b ^ (p is not None and np.random.random() < p[b][1 - b]))
                                for b, p in zip(bits, flips))[::-1]
             return key if not subset else ''.join([key[n - 1 - q] for q in reversed(qubits)])
-        return sample, size
+        return self._outcomes(sample, qubits), size
 
 
 _TABLEAU_GATES: dict[str, Callable[..., None]] = {
@@ -2694,6 +2758,7 @@ class TableauState(_ShotState):
         else:
             self.tab.assign(init)
         self.qc.clear()
+        self.measured = {}
 
     def snapshot(self) -> Tableau:
         self.flush()
@@ -2714,6 +2779,7 @@ class TableauState(_ShotState):
 
     def apply_named(self, name: str, params: tuple, qubits: list[int]) -> None:
         """A built-in gate (GATE_TABLE name), MSB-first over `qubits`."""
+        self._touch(qubits)
         canonical = GATE_ALIASES.get(name, name)
         if self._on_device(canonical.lower(), tuple(params), list(qubits)):
             return
@@ -2730,6 +2796,7 @@ class TableauState(_ShotState):
                      label: str | None = None) -> None:
         """A unitary in Qiskit order over `qubits` (qubits[0] least
         significant); `label` names it in a refusal."""
+        self._touch(qubits)
         if self._on_device(name, (), list(qubits), np.asarray(matrix, dtype=complex)):
             return
         self._clifford(np.asarray(matrix, dtype=complex), list(qubits), label or name.upper())
@@ -2755,6 +2822,7 @@ class TableauState(_ShotState):
             mix = pauli_mixture([np.asarray(k, dtype=complex) for k in op.params])
             if mix is None:
                 raise self._refuse("the channel is not a Pauli channel")
+            self._touch(qubits)
             self._sample_pauli(mix, qubits)
             return
         if name in ('set_statevector', 'set_density_matrix'):
@@ -2810,6 +2878,7 @@ class TableauState(_ShotState):
 
     def reset(self, qubit: int) -> None:
         self.flush()
+        self._touch([qubit])
         if self._measured(qubit):
             self.tab.pauli_x(qubit)
         self._noise_after('reset', [qubit])
@@ -2827,7 +2896,7 @@ class TableauState(_ShotState):
             bits = [tab.measure(q) for q in qubits]
             return ''.join(str(b ^ (p is not None and np.random.random() < p[b][1 - b]))
                            for b, p in zip(bits, flips))[::-1]
-        return sample, tableau_bytes(self.n)
+        return self._outcomes(sample, qubits), tableau_bytes(self.n)
 
     # Reading the state
 
@@ -2940,6 +3009,9 @@ class LiveMixin(SimulationHost):
         self._last_tableau: Tableau | None = None
         # The device qubit behind each bit of the last histogram (MITIGATE).
         self._measured_wires: list[int] = []
+        # The last histogram RUN showed, with the qubits its MEASURE named (HIST).
+        self._hist_of: tuple[dict[str, int] | None, list[int] | None] = (None, None)
+        self._saw_measure_before = False           # a MEASURE before the STOP that CONT goes on from
 
     # Static check
 
@@ -3066,7 +3138,7 @@ class LiveMixin(SimulationHost):
                 self._live_saves[var] = kind, held[1] + value, held[2] + 1
 
     def _run_live(self, t0: float, sorted_lines: Sequence[int],
-                  carry: BufferedIO | None = None) -> RunReport | None:
+                  carry: tuple[int, list[str]] | None = None) -> RunReport | None:
         """Run the program shot by shot (see the module docstring) and report
         its histogram, or the note for a run without MEASURE."""
         from qubasic_core import simtools as cap
@@ -3097,7 +3169,8 @@ class LiveMixin(SimulationHost):
         state: LiveState | TableauState = (LiveState(n, prec, noise, self.noise.defects) if why is None
                                            else TableauState(n, noise, why, self.noise.defects))
         backend = LiveBackend(state, self._custom_gates)
-        shot_io = ShotIO(self.io, carry.answers if carry else None, carry.shown if carry else 0)
+        shown, answers = carry or (0, None)
+        shot_io = ShotIO(self.io, answers, shown)
         real_io = self.io
         base_vars, base_arrays = snapshot(self.variables), snapshot(self.arrays)
         keep_copy = shots > 1 and (why is not None or cap.fits(cap.numpy_peak_bytes(n, prec, True)))
@@ -3130,6 +3203,7 @@ class LiveMixin(SimulationHost):
                 if end is not None:
                     self._measure_subset = end.subset
                 else:
+                    self.debug.seen = float('-inf') if shot else 0       # a STOP holds the first shot alone
                     if shot:
                         shot_io.start_replay()
                     if shot or start_state is None:
@@ -3159,6 +3233,9 @@ class LiveMixin(SimulationHost):
                         first_sv = state.sv
                     elif keep_copy:
                         first_sv = state.sv.copy()
+                    if self.debug.stopped_ip is not None:      # as far as that shot got
+                        shots, measured, counts, has_measure = 1, False, {}, False
+                        break
                 if progress and (shot + 1) % max(1, shots // 10) == 0:
                     real_io.write(f"  {100 * (shot + 1) // shots}% ({shot + 1}/{shots} shots)\r")
         except KeyboardInterrupt:

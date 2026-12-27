@@ -47,7 +47,7 @@ _3Q = ['ccx', 'cswap', 'ccz', 'unitary3']
 # The gates the noise channels name, each of which takes one error.
 NOISY_GATES = frozenset(_1Q + _2Q + _3Q)
 
-NOISE_TYPES = ('depolarizing', 'amplitude_damping', 'phase_flip', 'thermal', 'readout',
+NOISE_TYPES = ('depolarizing', 'amplitude_damping', 'phase_flip', 'phase_damping', 'thermal', 'readout',
                'combined', 'pauli', 'lindblad', 'reset', 'crosstalk')
 
 
@@ -58,7 +58,7 @@ def noise_name(gate: str, n_qubits: int) -> str:
 
 
 # Channels the numpy LOCC engine reproduces (one channel, its first parameter).
-_LOCC_TYPES = frozenset({'depolarizing', 'amplitude_damping', 'phase_flip'})
+_LOCC_TYPES = frozenset({'depolarizing', 'amplitude_damping', 'phase_flip', 'phase_damping'})
 
 
 def _floats(params: list[str], defaults: tuple[float, ...]) -> list[float]:
@@ -100,8 +100,14 @@ def add_channel(nm: NoiseModel, ntype: str, params: list[str], readout: list) ->
         return f"amplitude_damping p={p:g}"
     if ntype == 'phase_flip':
         (p,) = _floats(params, (0.01,))
-        _per_qubit(nm, phase_damping_error(p))
+        if not 0 <= p <= 1:
+            raise ValueError("a phase flip's probability lies between 0 and 1")
+        _per_qubit(nm, pauli_error([('Z', p), ('I', 1 - p)]))
         return f"phase_flip p={p:g}"
+    if ntype == 'phase_damping':
+        (p,) = _floats(params, (0.01,))
+        _per_qubit(nm, phase_damping_error(p))
+        return f"phase_damping p={p:g}"
     if ntype == 'thermal':
         t1, t2, tg, tg2 = _floats(params, (50e-6, 70e-6, 1e-6, float('nan')))
         if tg2 != tg2:
@@ -385,7 +391,8 @@ class NoiseMixin(SimulationHost):
         Types:
           depolarizing <p1> [p2]        p1 after 1-qubit gates, p2 (default p1) after 2- and 3-qubit gates
           amplitude_damping <p>         T1-like decay
-          phase_flip <p>                T2-like dephasing
+          phase_flip <p>                Z with probability p
+          phase_damping <p>             T2-like dephasing: coherences shrink by sqrt(1 - p)
           thermal <T1> <T2> <tg> [tg2]  thermal relaxation over gate times tg (1-qubit), tg2 (multi-qubit)
           readout <p01> [p10]           measurement flips p(0->1), p(1->0) (default p01)
           combined <p_amp> <p_phase>    amplitude + phase damping

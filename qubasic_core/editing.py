@@ -17,15 +17,25 @@ from qubasic_core.engine import MAX_INCLUDE_DEPTH, explain
 from qubasic_core.expression import BasicArray, Record, text_of
 from qubasic_core.host import LanguageHost
 from qubasic_core.parser import (
+    BASIC_STATEMENTS,
     GATE_TABLE,
     RE_CHAIN,
     RE_DEF_BEGIN,
     RE_DEF_SINGLE,
+    RE_IMPLICIT_ASSIGN,
     RE_MERGE,
     _split_colon_stmts,
     parse_stmt,
     strip_comment,
 )
+
+# What a program file may hold beside numbered lines (_program_lines): the
+# settings and definitions SAVE writes, and those of the same kind.
+_FILE_SETTINGS = frozenset("""
+    QUBITS SHOTS METHOD PRECISION DISPLAY OPTION SEED NOISE DEVICE COUPLING LAYOUT BASIS MITIGATE LQUBITS LOCC
+    TYPE DEF UNITARY REG LET DIM CONST DEFINT DEFLNG DEFSNG DEFDBL DEFSTR CIRCUIT_DEF HAMILTONIAN CHANNEL
+    SET_STATE SET_DENSITY INCLUDE IMPORT
+""".split())
 
 # ---------------------------------------------------------------------------
 # QUBASIC program editing commands: LIST, NEW, DELETE, RENUM, DEF, TYPE, CIRCUIT_DEF, REG, LET, UNDO.
@@ -87,7 +97,9 @@ class EditingMixin(LanguageHost):
 
     def cmd_new(self, *, silent: bool = False) -> None:
         """NEW — clear program, subroutines, registers, and variables."""
+        self._end_pause()
         self.clear()
+        self.editor.file = None
         if not silent:
             self.io.writeln("READY")
 
@@ -385,6 +397,7 @@ class EditorState:
     include_depth: int = 0
     include_stack: list[str] = field(default_factory=list)          # the files INCLUDE is inside
     imported: set[int] = field(default_factory=set)                 # lines a .bas import numbered
+    file: str | None = None                                         # the file the program was loaded from or saved to
 
 
 class ProgramMgmtMixin(LanguageHost):
@@ -661,8 +674,12 @@ class ProgramMgmtMixin(LanguageHost):
         if not os.path.isfile(path):
             self.io.writeln(f"?FILE NOT FOUND: {path}")
             return
-        with open(path, 'r', encoding='utf-8-sig') as f:
-            lines = [l.rstrip('\n\r') for l in f.readlines()]
+        try:
+            with open(path, 'r', encoding='utf-8-sig') as f:
+                lines = self._program_lines(f.read().splitlines(), path)
+        except (OSError, ValueError) as e:
+            self.io.writeln(f"?MERGE ERROR: {explain(e)}")
+            return
         existing_before = set(self.program.keys())
         count = self._load_lines_with_defs(
             lines, lambda line: self.process(line, track_undo=False))
@@ -860,6 +877,20 @@ def _around_numbers(entries: list[tuple[int | None, str]]) -> list[tuple[int, st
 class PersistenceMixin(LanguageHost):
     """Programs and session settings on disk."""
 
+    def _may_replace(self, path: str) -> bool:
+        """Whether SAVE may write `path`: a new file or the one this program
+        came from, or else after asking at a terminal, and with a note where
+        nobody can answer."""
+        if not os.path.exists(path) or os.path.realpath(path) == self.editor.file:
+            return True
+        if self._on_terminal() and sys.stdin is not None and sys.stdin.isatty():
+            try:
+                return self.io.read_line(f"{path} holds another program. Replace it (Y/N)? ").strip().upper()[:1] == 'Y'
+            except (EOFError, KeyboardInterrupt):
+                return False
+        self.io.writeln(f"  (replacing the {path} that was there)")
+        return True
+
     def cmd_save(self, rest: str) -> None:
         """SAVE <filename> — write program, config, and definitions to a .qb file."""
         if not rest:
@@ -874,6 +905,12 @@ class PersistenceMixin(LanguageHost):
         if checked is None:
             return
         path = checked
+        if not path.lower().endswith(('.bas', '.qb')):
+            path += '.qb'
+        if not self._may_replace(path):
+            self.io.writeln("NOT SAVED")
+            return
+        self.editor.file = os.path.realpath(path)
         if path.lower().endswith('.bas'):
             imported_bas: set[int] = self.editor.imported
             lines = [n for n in sorted(self.program) if n not in imported_bas]
@@ -885,8 +922,6 @@ class PersistenceMixin(LanguageHost):
             except OSError as e:
                 self.io.writeln(f"?SAVE ERROR: {explain(e)}")
             return
-        if not path.endswith('.qb'):
-            path += '.qb'
         try:
             with open(path, 'w', encoding='utf-8') as f:
                 # Save config
@@ -1009,6 +1044,60 @@ class PersistenceMixin(LanguageHost):
         return next((p for p in (path, *(path + ext for ext in ('.qb', '.bas', '.BAS'))) if os.path.isfile(p)),
                     path + '.qb')
 
+    def _program_lines(self, lines: list[str], path: str) -> list[str]:
+        """The lines of a program file that make a program: numbered lines,
+        comments, definitions, assignments and the settings SAVE writes. Any
+        other command in it is left out, and said to be, so that opening a
+        file never acts beyond the program; a file with a line that is no
+        QUBASIC at all is no program, which raises ValueError."""
+        kept: list[str] = []
+        left: list[str] = []
+        block = ''                                 # the TYPE or DEF being read
+
+        def first_word(text: str) -> str:
+            return re.split(r'[\s(=]', text, maxsplit=1)[0].upper()
+
+        def setting(text: str) -> bool:
+            """Whether a line sets or defines something, each of its statements if it has several."""
+            if first_word(text) in ('REM', 'DEF') or text[0] == "'":
+                return True                        # the colons are the comment's or the body's
+            return all(first_word(part) in _FILE_SETTINGS or RE_IMPLICIT_ASSIGN.match(part)
+                       for part in _split_colon_stmts(text))
+
+        for number, line in enumerate(lines, 1):
+            text = line.strip()
+            wrong = ValueError(f"{path} is not a program: line {number} is {text[:50]!r}")
+            if block == 'TYPE' and text and text[0] not in "#'":
+                if not re.match(r'\w+[$%!#&]?\s+AS\s+\w|END\s+TYPE$', text, re.IGNORECASE):
+                    raise wrong
+                block = '' if text.upper().startswith('END') else block
+                kept.append(line)
+            elif block == 'DEF':
+                block = '' if text.upper() in ('DEF END', 'END') else block
+                kept.append(line)
+            elif not text or text[0] == '#' or text[0].isdigit() or setting(text):
+                kept.append(line)
+                if re.match(r'TYPE\s+\w+$', text, re.IGNORECASE):
+                    block = 'TYPE'
+                elif re.match(r'DEF\s+BEGIN\s', text, re.IGNORECASE):
+                    if not RE_DEF_BEGIN.match(text):
+                        raise wrong
+                    block = 'DEF'
+            elif (self._is_command(first_word(text)) or first_word(text) in self._STMT_KEYWORDS
+                  or first_word(text) in BASIC_STATEMENTS or first_word(text) in GATE_TABLE or text[0] == '@'
+                  or first_word(text) in _FILE_SETTINGS or RE_IMPLICIT_ASSIGN.match(text)):
+                left.append(f"  (line {number} left out: {text[:50]})")
+            else:
+                raise wrong
+        for note in left[:5]:
+            self.io.writeln(note)
+        if len(left) > 5:
+            self.io.writeln(f"  ({len(left) - 5} more commands left out)")
+        if left:
+            self.io.writeln("  (a file is loaded for its program and settings; qubasic <file> at the system prompt "
+                            "runs its commands)")
+        return kept
+
     def _replace_program(self, path: str, keep: bool = False) -> None:
         """Put the program of a file in place of the stored one: BASIC source
         (.bas) with its unnumbered lines numbered, or the lines of a .qb file,
@@ -1019,7 +1108,7 @@ class PersistenceMixin(LanguageHost):
                 lines = [f"{num} {text}" for num, text in number_source(source_lines(f.read()))]
         else:
             with open(path, encoding='utf-8-sig') as text_file:
-                lines = text_file.read().splitlines()
+                lines = self._program_lines(text_file.read().splitlines(), path)
         if keep:
             self.variables.update(self.variables.copy())           # all of them the next RUN's
             self.arrays.update(self.arrays.copy())
@@ -1044,6 +1133,7 @@ class PersistenceMixin(LanguageHost):
         except Exception as e:
             self.io.writeln(f"?LOAD ERROR: {explain(e)}")
             return False
+        self.editor.file = os.path.realpath(path)
         if say:
             self.io.writeln(f"LOADED {path} ({len(self.program)} lines)")
             for word, old, new in zip(('QUBITS', 'SHOTS'), before, (self.num_qubits, self.shots)):
@@ -1064,9 +1154,8 @@ class PersistenceMixin(LanguageHost):
 
         Depth-limited to MAX_INCLUDE_DEPTH to prevent infinite recursion.
         Cycle detection via _include_stack prevents A->B->A loops.
-        SAVE, LOAD, and INCLUDE are blocked inside included files so that
-        an included script cannot write arbitrary files or recurse further
-        without the user's direct interaction.
+        Only the file's program lines, definitions and settings are taken
+        (_program_lines); any other command in it is left out.
         """
         if self.editor.include_depth >= MAX_INCLUDE_DEPTH:
             self.io.writeln(f"?INCLUDE DEPTH LIMIT ({MAX_INCLUDE_DEPTH}) — possible recursion")
@@ -1089,17 +1178,11 @@ class PersistenceMixin(LanguageHost):
         self.editor.include_stack.append(resolved)
         try:
             with open(path, 'r', encoding='utf-8-sig') as f:
-                for line in f:
-                    line = line.rstrip('\n\r')
-                    if not line or line.startswith('#'):
-                        continue
-                    # Block file-writing commands inside includes
-                    first_word = line.split(None, 1)[0].upper() if line.strip() else ''
-                    if first_word in ('SAVE', 'LOAD', 'EXPORT', 'CSV'):
-                        self.io.writeln(f"  ?BLOCKED IN INCLUDE: {first_word}")
-                        continue
-                    self.process(line, track_undo=False)
-                    count += 1
+                lines = self._program_lines(f.read().splitlines(), path)
+            count = self._load_lines_with_defs(lines, lambda line: self.process(line, track_undo=False))
+        except (OSError, ValueError) as e:
+            self.io.writeln(f"?INCLUDE ERROR: {explain(e)}")
+            return
         finally:
             self.editor.include_stack.pop()
             self.editor.include_depth -= 1
