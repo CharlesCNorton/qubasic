@@ -2642,8 +2642,8 @@ class LiveState(_ShotState):
         if sv.size <= _CHUNK_AMPS or self.paths is not None and size <= self.paths.room:
             probs = np.abs(sv) ** 2
             probs /= probs.sum()
-            cdf = probs.astype(float).cumsum()
-            cdf /= cdf[-1]
+            reach = np.cumsum(probs, dtype=float)
+            cdf = reach / reach[-1]
         else:                                         # a chunk at a time, while the state lasts
             size = np.inf
 
