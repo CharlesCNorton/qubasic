@@ -298,7 +298,7 @@ def product_subset(checks: list[list[int]], target: list[int], n: int) -> list[i
         hits = np.nonzero(aug[row:, col])[0]
         if hits.size == 0:
             continue
-        piv = row + hits[0]
+        piv = row + int(hits[0])
         if piv != row:
             aug[[row, piv]] = aug[[piv, row]]
         mask = aug[:, col].astype(bool)
@@ -621,7 +621,7 @@ def _osd0(H: np.ndarray, syndrome: np.ndarray, Lq: np.ndarray) -> np.ndarray:
         hits = np.nonzero(Hw[row:, col])[0]
         if hits.size == 0:
             continue
-        piv = row + hits[0]
+        piv = row + int(hits[0])
         if piv != row:
             Hw[[row, piv]] = Hw[[piv, row]]
         mask = Hw[:, col].astype(bool)
