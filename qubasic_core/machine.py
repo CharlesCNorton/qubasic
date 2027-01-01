@@ -23,6 +23,7 @@ from qubasic_core.engine import MAX_QUBITS, RAM_BUDGET_FRACTION, QubasicRangeErr
 from qubasic_core.expression import round_half_even
 from qubasic_core.host import SimulationHost
 from qubasic_core.parser import RE_POKE
+from qubasic_core.simtools import trial_seed
 
 # ---------------------------------------------------------------------------
 # QUBASIC configuration commands: QUBITS, SHOTS, METHOD, PRECISION, COUPLING, BASIS, STATUS, SEED, VERSION.
@@ -397,8 +398,8 @@ class ConfigMixin(SimulationHost):
             self.io.writeln("SEED OFF (non-deterministic)")
             return
         s = int(rest.strip())
-        self._seed = s
         np.random.seed(s)
+        self._seed = s
         self._restart_rnd()
         self.io.writeln(f"SEED = {s}")
 
@@ -1088,11 +1089,11 @@ class ProfilerMixin(SimulationHost):
         base_seed = self._seed
         try:
             for trial in range(n):
-                # A fixed SEED would make every trial identical, so vary it per
-                # trial (and invalidate the cache) while keeping reproducibility.
+                # Under a fixed SEED each trial runs on a seed of its own, so
+                # the trials differ and the whole repeats.
                 if base_seed is not None:
-                    self._seed = base_seed + trial
-                    np.random.seed(base_seed + trial)
+                    self._seed = trial_seed(base_seed, trial)
+                    np.random.seed(self._seed)
                     self._circuit_cache_key = None
                 sys.stdout = devnull
                 try:

@@ -118,6 +118,7 @@ from qubasic_core.simtools import (
     _measure_inplace,
     _np_gate_matrix,
     _sample_counts,
+    aer_seed,
     clifford_table,
     is_mixed,
     pauli_mixture,
@@ -1049,13 +1050,9 @@ class RunPipelineMixin(SimulationHost):
         if method in ('unitary', 'superop'):           # these return a matrix, not shots
             method = 'automatic'
         backend = self._make_backend(method, include_noise=noise, precision=precision)
-        kw: dict = {'shots': self.shots if shots is None else shots}
-        if seed is None:
-            seed = self._seed
-        if seed is not None:
-            kw['seed_simulator'] = seed
         return backend.run(self._compile_all(batch, backend, route=route, level=level, noise=noise, layout=layout),
-                           **kw).result()
+                           shots=self.shots if shots is None else shots,
+                           seed_simulator=aer_seed(self._seed if seed is None else seed)).result()
 
     def _program_circuit(self) -> tuple[QuantumCircuit, bool]:
         """The circuit RUN builds from the program and whether it ends in a
@@ -1103,11 +1100,8 @@ class RunPipelineMixin(SimulationHost):
         return attach_defects(qc, self.noise.defects) if self.noise.defects else qc
 
     def _run_kwargs(self) -> dict:
-        """Build keyword args for backend.run() with optional seed."""
-        kw: dict = {'shots': self.shots}
-        if self._seed is not None:
-            kw['seed_simulator'] = self._seed
-        return kw
+        """SHOTS and SEED as Aer's options for a run."""
+        return {'shots': self.shots, 'seed_simulator': aer_seed(self._seed)}
 
     def _select_method(self, qc: QuantumCircuit, *, noise: bool = True) -> tuple[str, str]:
         """Choose (method, precision) for a run.
@@ -1199,10 +1193,7 @@ class RunPipelineMixin(SimulationHost):
             q2 = qc_sv.copy()
             q2.save_statevector(label='qb_state')
             backend = self._make_backend('statevector', include_noise=True, precision=precision)
-            kw: dict = {'shots': 1}
-            if seed is not None:
-                kw['seed_simulator'] = seed
-            res = backend.run(self._compile(q2, backend), **kw).result()
+            res = backend.run(self._compile(q2, backend), shots=1, seed_simulator=aer_seed(seed)).result()
             return np.asarray(res.data()['qb_state'].data)
         except Exception as e:
             self.io.writeln(f"  (statevector unavailable: {e})")
@@ -1231,9 +1222,9 @@ class RunPipelineMixin(SimulationHost):
         q2 = _without_saves(qc_sv)
         q2.save_density_matrix(list(range(q2.num_qubits)), label='rho')
         backend = self._make_backend('density_matrix', include_noise=True)
-        kw = {} if self._seed is None else {'seed_simulator': self._seed}
         try:
-            return np.asarray(backend.run(self._compile(q2, backend, route=True), **kw).result().data(0)['rho'])
+            return np.asarray(backend.run(self._compile(q2, backend, route=True),
+                                          seed_simulator=aer_seed(self._seed)).result().data(0)['rho'])
         except Exception:
             return None
 
@@ -1298,10 +1289,8 @@ class RunPipelineMixin(SimulationHost):
                 q2 = qc_sv.copy()
                 q2.save_statevector(label='qb_state')
                 sv_backend = self._make_backend('statevector', include_noise=True, precision=prec)
-                kw: dict = {'shots': 1}
-                if self._seed is not None:
-                    kw['seed_simulator'] = self._seed
-                sv_result = sv_backend.run(self._compile(q2, sv_backend), **kw).result()
+                sv_result = sv_backend.run(self._compile(q2, sv_backend), shots=1,
+                                           seed_simulator=aer_seed(self._seed)).result()
                 self.last_sv = np.asarray(sv_result.data()['qb_state'].data)
                 ensemble = self._ensemble_saves(qc_sv, prec)
                 self._extract_save_results(ensemble if ensemble is not None else sv_result)
@@ -1356,11 +1345,9 @@ class RunPipelineMixin(SimulationHost):
             return None
         method, shots = how
         backend = self._make_backend(method, include_noise=True, precision=precision)
-        kw: dict = {'shots': shots}
-        if self._seed is not None:
-            kw['seed_simulator'] = self._seed
         try:
-            return backend.run(self._compile(qc, backend, route=True), **kw).result()
+            return backend.run(self._compile(qc, backend, route=True), shots=shots,
+                               seed_simulator=aer_seed(self._seed)).result()
         except Exception:
             return None
 
@@ -1385,10 +1372,7 @@ class RunPipelineMixin(SimulationHost):
             run = fold_circuit(run, scale)
             run.save_expectation_value(op, where, label='exp')
         run = self._ready([run], backend, noise)[0]
-        kw: dict = {'shots': shots}
-        if self._seed is not None:
-            kw['seed_simulator'] = self._seed
-        return _expectation(backend.run(run, **kw).result().data(0)['exp'])
+        return _expectation(backend.run(run, shots=shots, seed_simulator=aer_seed(self._seed)).result().data(0)['exp'])
 
     def _add_final_measurement(self, qc: QuantumCircuit) -> None:
         """Append the program's final measurement: its MEASURE subset into a
@@ -1797,7 +1781,7 @@ class RunPipelineMixin(SimulationHost):
                 qc_t = self._compile(qc, backend, route=True)
                 opts.update({name: getattr(backend.options, name) for name in _SET_BY_COMPILING})
                 from qiskit_aer.primitives import SamplerV2
-                sampler = SamplerV2(default_shots=shots, seed=self._seed,
+                sampler = SamplerV2(default_shots=shots, seed=aer_seed(self._seed),
                                     options={'backend_options': opts})
                 pub_result = sampler.run([qc_t]).result()[0]
                 register = 'sub' if self._measure_subset else 'meas'

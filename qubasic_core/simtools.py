@@ -208,6 +208,22 @@ def fmt_gb(b: float | int | None) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Seeds
+# ---------------------------------------------------------------------------
+
+def aer_seed(seed: int | None) -> int | None:
+    """Aer's seed for a run under QUBASIC's SEED (0 to 2^32 - 1). Aer draws
+    shot i of a noisy or dynamic circuit from its seed plus i, so each SEED has
+    2^31 of Aer's seeds to itself and no two share a shot."""
+    return None if seed is None else seed << 31
+
+
+def trial_seed(seed: int, trial: int) -> int:
+    """The SEED of one of several runs made under one SEED."""
+    return int(np.random.SeedSequence((seed, trial)).generate_state(1)[0])
+
+
+# ---------------------------------------------------------------------------
 # Gate matrices, builders, and numpy simulation primitives.
 # ---------------------------------------------------------------------------
 

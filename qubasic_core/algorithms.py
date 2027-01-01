@@ -16,6 +16,7 @@ import numpy as np
 from qubasic_core.engine import explain
 from qubasic_core.host import ApplicationsHost
 from qubasic_core.parser import split_operands
+from qubasic_core.simtools import aer_seed, trial_seed
 
 if TYPE_CHECKING:
     from qiskit import QuantumCircuit
@@ -405,10 +406,7 @@ class OptimizeMixin(ApplicationsHost):
         binding = {ctx['pmap'][p]: float(v) for p, v in zip(params, vec)
                    if p in ctx['pmap']}
         bound = ctx['qc'].assign_parameters(binding)
-        kw: dict = {'shots': ctx['shots']}
-        if self._seed is not None:
-            kw['seed_simulator'] = self._seed
-        result = ctx['backend'].run(bound, **kw).result()
+        result = ctx['backend'].run(bound, shots=ctx['shots'], seed_simulator=aer_seed(self._seed)).result()
         for name, val in zip(params, vec):
             self.variables[name] = float(val)
         self._extract_save_results(result)
@@ -686,7 +684,7 @@ class EstimationMixin(ApplicationsHost):
                 qc.p(-2 * np.pi * fb, anc)
                 qc.h(anc)
                 qc.measure(anc, 0)
-                seed = self._seed + k if self._seed is not None else None
+                seed = trial_seed(self._seed, k) if self._seed is not None else None
                 counts = self._aer(qc, 400, seed=seed).get_counts()
                 phase_bits[k] = 1 if counts.get('1', 0) > counts.get('0', 0) else 0
             phase = sum(b / 2 ** (i + 1) for i, b in enumerate(phase_bits))
@@ -2066,10 +2064,7 @@ class FactoringMixin(ApplicationsHost):
         t = 2 * N.bit_length()
         sim = self._make_backend('statevector')
         qt = self._compile(qc, sim, level=2, noise=False)
-        kw: dict = {'shots': shots}
-        if self._seed is not None:
-            kw['seed_simulator'] = self._seed
-        counts = sim.run(qt, **kw).result().get_counts()
+        counts = sim.run(qt, shots=shots, seed_simulator=aer_seed(self._seed)).result().get_counts()
         self.io.writeln(f"\n  Shor: N={N}, a={a}: modular-arithmetic circuit, {qc.num_qubits} qubits "
                         f"(2n+3), {qt.size()} operations, {shots} shots")
         tally: dict = {}

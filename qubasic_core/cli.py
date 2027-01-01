@@ -115,7 +115,10 @@ def main() -> None:
     i = 0
     while i < len(args):
         if args[i] == '--seed' and i + 1 < len(args):
-            seed_val = int(args[i + 1])
+            seed_val = int(args[i + 1]) if args[i + 1].isdecimal() else -1
+            if not 0 <= seed_val < 2**32:
+                print(f"?--seed takes a whole number from 0 to 4294967295, not {args[i + 1]}")
+                sys.exit(1)
             i += 2
         else:
             filtered.append(args[i])

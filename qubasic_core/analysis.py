@@ -23,7 +23,7 @@ from qubasic_core.engine import RAM_BUDGET_FRACTION, explain
 from qubasic_core.host import PresentationHost
 from qubasic_core.noise import delay_us
 from qubasic_core.parser import GATE_ALIASES, GATE_TABLE, _split_colon_stmts, parse_stmt
-from qubasic_core.simtools import written_out
+from qubasic_core.simtools import aer_seed, written_out
 
 # ---------------------------------------------------------------------------
 # QUBASIC analysis mixin — EXPECT, ENTROPY, DENSITY, BENCH, RAM.
@@ -512,8 +512,7 @@ class AnalysisMixin(PresentationHost):
             for q in range(n):
                 probe.append(UnitaryGate(prepare[kinds[n - 1 - q]]), [probe.qubits[wires[q]]])
             probes.append(probe.compose(run, probe.qubits, probe.clbits))
-        kw = {} if self._seed is None else {'seed_simulator': self._seed}
-        result = backend.run(probes, shots=shots, **kw).result()
+        result = backend.run(probes, shots=shots, seed_simulator=aer_seed(self._seed)).result()
         out = np.array([np.asarray(result.data(k)['rho']) for k in range(len(probes))])
         # I, X, Y and Z as combinations of the four states prepared.
         one = np.array([[1, 1, 0, 0], [-1, -1, 2, 0], [-1, -1, 0, 2], [1, -1, 0, 0]])

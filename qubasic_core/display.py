@@ -892,10 +892,7 @@ class SweepMixin(PresentationHost):
                     if pctx is not None:
                         bound = pctx['qc'].assign_parameters(
                             {next(iter(pctx['pmap'].values())): float(val)})
-                        _kw = {'shots': self.shots}
-                        if self._seed is not None:
-                            _kw['seed_simulator'] = self._seed
-                        counts = dict(pctx['backend'].run(bound, **_kw).result().get_counts())
+                        counts = dict(pctx['backend'].run(bound, **self._run_kwargs()).result().get_counts())
                     else:
                         counts = self._counts_of_run()
                     sweep_ys.append(self._sweep_row(var, val, counts))

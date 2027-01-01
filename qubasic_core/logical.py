@@ -14,6 +14,7 @@ from qubasic_core import qec as S
 from qubasic_core.engine import explain
 from qubasic_core.host import ApplicationsHost
 from qubasic_core.noise import NoiseChannel
+from qubasic_core.simtools import aer_seed
 
 if TYPE_CHECKING:
     from qiskit import ClassicalRegister, QuantumCircuit
@@ -105,10 +106,8 @@ class LatticeMixin(ApplicationsHost):
         from qiskit import transpile
         from qiskit_aer import AerSimulator
         sim = AerSimulator(method='stabilizer')
-        kw: dict = {'shots': shots, 'memory': True}
-        if self._seed is not None:
-            kw['seed_simulator'] = self._seed
-        mem = sim.run(transpile(qc, sim), **kw).result().get_memory()
+        mem = sim.run(transpile(qc, sim), shots=shots, memory=True,
+                      seed_simulator=aer_seed(self._seed)).result().get_memory()
         return [list(reversed(word.split())) for word in mem]
 
     def _merge_circuit(self, sg: S.Surgery, a: str, b: str) -> tuple[QuantumCircuit, list[list[int]], list[int]]:
@@ -595,10 +594,8 @@ class EncodedMixin(ApplicationsHost):
         for j, q in enumerate(targets):
             qc.measure(q, j)
         sim = AerSimulator(method='stabilizer')
-        kw: dict = {'shots': shots, 'memory': True}
-        if self._seed is not None:
-            kw['seed_simulator'] = self._seed
-        mem = sim.run(transpile(qc, sim), **kw).result().get_memory()
+        mem = sim.run(transpile(qc, sim), shots=shots, memory=True,
+                      seed_simulator=aer_seed(self._seed)).result().get_memory()
         k = len(targets)
         return np.array([[int(word[k - 1 - j]) for j in range(k)] for word in mem], dtype=np.uint8)
 
@@ -963,10 +960,7 @@ class LogicalMixin(ApplicationsHost):
                 if flip is not None:
                     enc.append(flip, [7 * l + i])
                 enc.measure(7 * l + i, out[7 * j + i])
-        kw: dict = {'shots': self.shots}
-        if self._seed is not None:
-            kw['seed_simulator'] = self._seed
-        raw = AerSimulator(method='stabilizer').run(enc, **kw).result().get_counts()
+        raw = AerSimulator(method='stabilizer').run(enc, **self._run_kwargs()).result().get_counts()
         counts: dict[str, int] = {}
         width = 7 * len(targets)
         for key, c in raw.items():

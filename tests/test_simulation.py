@@ -1882,6 +1882,39 @@ class TestStatsAndProfile(unittest.TestCase):
                 os.chdir(cwd)
         self.assertIn('STATS CLEARED', feed(t, 'STATS CLEAR'))
 
+    def test_runs_under_a_seed_are_independent(self):
+        """Aer draws shot i of a noisy run from its seed plus i: the trials of
+        STATS and the runs of SEEDs side by side spread as independent ones."""
+        for method in ('statevector', 'stabilizer'):
+            with self.subTest(method=method):
+                t = term(shots=400, seed=None)
+                feed(t, f'METHOD {method}', 'NOISE depolarizing 0.2', '10 H 0', '20 CX 0, 1', '30 MEASURE')
+
+                def spread(runs):
+                    p = np.array([[run.get(k, 0) for k in ('00', '01', '10', '11')] for run in runs]) / 400
+                    mean = p.mean(axis=0)
+                    return float(np.sum((p - mean) ** 2) / (len(runs) - 1) / np.sum(mean * (1 - mean) / 400))
+
+                feed(t, 'SEED 1', 'STATS 30')
+                trials = [dict(run) for run in t.machine.runs]
+                self.assertTrue(0.5 < spread(trials) < 1.7, spread(trials))
+                feed(t, 'STATS CLEAR', 'STATS 30')
+                self.assertEqual(t.machine.runs, trials)
+                seeds = []
+                for n in range(30):
+                    feed(t, f'SEED {n}', 'RUN')
+                    seeds.append(dict(t.last_counts))
+                self.assertTrue(0.5 < spread(seeds) < 1.7, spread(seeds))
+
+    def test_every_seed_reaches_aer(self):
+        t = term(1, shots=10)
+        feed(t, '10 H 0', '20 MEASURE')
+        for n in (0, 2**32 - 1):
+            self.assertNotIn('ERROR', feed(t, f'SEED {n}', 'RUN', 'IQPE 2', 'STATS 2'))
+        out = feed(t, 'SEED 3', 'SEED -1', f'SEED {2**32}')
+        self.assertEqual(out.count('?'), 2, out)
+        self.assertEqual(t._seed, 3)
+
     def test_profile(self):
         t = term(agent=True)
         feed(t, '10 H 0', '20 CX 0, 1', '30 MEASURE')
