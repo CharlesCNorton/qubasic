@@ -57,7 +57,7 @@ _EARLIER_NAMES = {
 }
 __all__ += list(_EARLIER_NAMES)
 
-__version__ = '0.36.2'
+__version__ = '0.36.3'
 
 def __getattr__(name: str) -> Any:
     """Lazy import heavy modules on first access."""
